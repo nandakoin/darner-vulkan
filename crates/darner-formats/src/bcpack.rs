@@ -12,6 +12,7 @@
 //! the BC7 control codes and the dictionaries are constants of the format,
 //! kept in `bcpack-tables.bin` beside this file ([`Tables::builtin`]).
 
+use std::cell::RefCell;
 use std::fmt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -534,6 +535,12 @@ const BC3: Widths = widths([5, 6, 5, 5, 6, 5, 8, 8], 16, 16, true);
 const BC4: Widths = widths([8, 8, 0, 0, 0, 0, 0, 0], 16, 0, false);
 const BC5: Widths = widths([8, 8, 8, 8, 0, 0, 0, 0], 32, 0, true);
 
+thread_local! {
+    static PLAIN_HISTORY: RefCell<Vec<Plain>> = RefCell::new(vec![Plain::default(); HISTORY]);
+    static BC7_HISTORY: RefCell<Vec<(Bc7Ep, Bc7Ix)>> = RefCell::new(vec![(Bc7Ep::default(), Bc7Ix::default()); HISTORY]);
+    static BC6_HISTORY: RefCell<Vec<(Bc6Ep, Bc6Ix)>> = RefCell::new(vec![(Bc6Ep::default(), Bc6Ix::default()); HISTORY]);
+}
+
 fn plain<'a>(
     records: impl Iterator<Item = &'a [u8]>,
     out: impl Iterator<Item = &'a mut [u8]>,
@@ -542,12 +549,26 @@ fn plain<'a>(
     residual: impl Fn(&[u8]) -> Plain,
     pack: fn(&Plain, &mut [u8]),
 ) -> Result<(), Error> {
-    let mut history = vec![Plain::default(); HISTORY];
+    PLAIN_HISTORY.with(|cell| {
+        let mut history = cell.borrow_mut();
+        plain_with(records, out, dictionary, w, residual, pack, &mut history)
+    })
+}
+
+fn plain_with<'a>(
+    records: impl Iterator<Item = &'a [u8]>,
+    out: impl Iterator<Item = &'a mut [u8]>,
+    dictionary: &[Plain],
+    w: &Widths,
+    residual: impl Fn(&[u8]) -> Plain,
+    pack: fn(&Plain, &mut [u8]),
+    history: &mut [Plain],
+) -> Result<(), Error> {
     let zero = Plain::default();
     for (i, (s, block)) in records.zip(out).enumerate() {
         let (ep_ref, ix_ref) = references(s, w.paired);
-        let ep_ref = &pick(i, ep_ref, &history, dictionary, &zero).ep;
-        let ix_ref = &pick(i, ix_ref, &history, dictionary, &zero).ix;
+        let ep_ref = &pick(i, ep_ref, history, dictionary, &zero).ep;
+        let ix_ref = &pick(i, ix_ref, history, dictionary, &zero).ix;
         let mut v = residual(s);
         for ((v, r), bits) in v.ep.iter_mut().zip(ep_ref).zip(w.ep) {
             *v = v.wrapping_add(*r) & ((1u16 << bits) - 1) as u8;
@@ -770,7 +791,18 @@ fn bc7<'a>(
     out: impl Iterator<Item = &'a mut [u8]>,
     t: &Tables,
 ) -> Result<(), Error> {
-    let mut history = vec![(Bc7Ep::default(), Bc7Ix::default()); HISTORY];
+    BC7_HISTORY.with(|cell| {
+        let mut history = cell.borrow_mut();
+        bc7_with(records, out, t, &mut history)
+    })
+}
+
+fn bc7_with<'a>(
+    records: impl Iterator<Item = &'a [u8]>,
+    out: impl Iterator<Item = &'a mut [u8]>,
+    t: &Tables,
+    history: &mut [(Bc7Ep, Bc7Ix)],
+) -> Result<(), Error> {
     let zero = (Bc7Ep::default(), Bc7Ix::default());
     for (i, (s, block)) in records.zip(out).enumerate() {
         let (ep_ref, ix_ref) = references(s, true);
@@ -807,7 +839,7 @@ fn bc7<'a>(
                 0,
             ],
         ];
-        let r = &pick(i, ep_ref, &history, &t.bc7, &zero).0;
+        let r = &pick(i, ep_ref, history, &t.bc7, &zero).0;
         let mut ep = Bc7Ep {
             ctrl,
             ..Default::default()
@@ -830,7 +862,7 @@ fn bc7<'a>(
             }
         }
         let bits = BC7_INDEX[mode];
-        let rx = &pick(i, ix_ref, &history, &t.bc7, &zero).1;
+        let rx = &pick(i, ix_ref, history, &t.bc7, &zero).1;
         let mut ix = Bc7Ix {
             bits,
             ..Default::default()
@@ -1070,7 +1102,18 @@ fn bc6<'a>(
     out: impl Iterator<Item = &'a mut [u8]>,
     dictionary: &[(Bc6Ep, Bc6Ix)],
 ) -> Result<(), Error> {
-    let mut history = vec![(Bc6Ep::default(), Bc6Ix::default()); HISTORY];
+    BC6_HISTORY.with(|cell| {
+        let mut history = cell.borrow_mut();
+        bc6_with(records, out, dictionary, &mut history)
+    })
+}
+
+fn bc6_with<'a>(
+    records: impl Iterator<Item = &'a [u8]>,
+    out: impl Iterator<Item = &'a mut [u8]>,
+    dictionary: &[(Bc6Ep, Bc6Ix)],
+    history: &mut [(Bc6Ep, Bc6Ix)],
+) -> Result<(), Error> {
     let zero = (
         Bc6Ep::default(),
         Bc6Ix {
@@ -1102,7 +1145,7 @@ fn bc6<'a>(
         } else {
             (e0, e1)
         };
-        let r = &pick(i, ep_ref, &history, dictionary, &zero).0;
+        let r = &pick(i, ep_ref, history, dictionary, &zero).0;
         let mut ep = Bc6Ep::default();
         // Endpoint 0 at the base precision, the others per channel; the
         // reference is cut by the mask after the sum.
@@ -1126,7 +1169,7 @@ fn bc6<'a>(
             }
             ep.e[3] = ep.e[1];
         }
-        let rx = &pick(i, ix_ref, &history, dictionary, &zero).1;
+        let rx = &pick(i, ix_ref, history, dictionary, &zero).1;
         let bits = bc6_index_bits(mode);
         let mut ix = Bc6Ix {
             mode,
