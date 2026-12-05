@@ -29,6 +29,14 @@
 //! than 1440 lines or a shape taller than 16:9 with these patches: such
 //! outputs (1920x1080, 1280x720) are left as CNF has them.
 //!
+//! On Series S nothing above is done (its preset lays the interface out
+//! itself), but its UI memory pool is sized for its stock 1920x1080 output:
+//! two 3840x2160 legacy surfaces and two 1920x1080 targets, 82 MiB. With
+//! another `resolution` the targets are another size, and the title stops at
+//! start: 2560x1440 or 3840x2160 do not fit, 1280x720 or 1664x936 leave more
+//! than 0x1FFFFF over (`int3` at `0x247AF2D`). So on Series S the pool is
+//! sized for the output's targets ([`install_series_s`]).
+//!
 //! Every place is compared with the stock bytes (by length and BLAKE3 hash,
 //! no bytes of the title kept here) before anything is written; another
 //! build, or one place that differs, and nothing is changed.
@@ -52,6 +60,10 @@ const LEGACY_UI_HEIGHT: u32 = 2160;
 /// 0x4000000`, the Series X value.
 const UI_POOL: usize = 0x0247_ad4a;
 const STOCK_UI_POOL: [u8; 5] = [0xb9, 0, 0, 0, 4];
+/// The same pool's Series S size, five bytes before: `mov eax, 0x5200000`
+/// (82 MiB), which a `cmovne` on the title's Series S check takes.
+const UI_POOL_S: usize = 0x0247_ad45;
+const STOCK_UI_POOL_S: [u8; 5] = [0xb8, 0, 0, 0x20, 5];
 /// The settings collection's copy (`0x1D70750`), which every settings store
 /// goes through: its last store of the video block and the `vzeroupper`
 /// after it (11 bytes). The video settings start at collection `+0x450`, so
@@ -226,6 +238,7 @@ fn wanted() -> Option<(u32, u32)> {
 /// settings are loaded (`darner_hle::settings::load`) and before the title
 /// runs.
 pub fn install(blake3_hex: &str, base: usize) {
+    install_series_s(blake3_hex, base);
     let Some(output) = wanted() else { return };
     if !blake3_hex.eq_ignore_ascii_case(RETAIL_BUILD) {
         println!("display        the interface layout for {}x{} is only known for the retail build; left out", output.0, output.1);
@@ -283,9 +296,59 @@ pub fn install(blake3_hex: &str, base: usize) {
     );
 }
 
+/// The Series S UI pool for an output of `output`'s size, if it is not the
+/// stock one (1920x1080) and is one of the title's listed sizes.
+fn series_s_pool(output: (u32, u32)) -> Option<u32> {
+    (output != (1920, 1080) && LISTED_MODES[..4].iter().chain([&(3840, 2160)]).any(|&m| m == output))
+        .then(|| ui_pool_bytes(output))
+}
+
+/// On Series S, the UI memory pool sized for the `resolution` option's
+/// output (two 3840x2160 legacy surfaces and two output-sized targets, as
+/// [`ui_pool_bytes`]), in the image mapped at `base`, if it is the retail
+/// build and the output is not the stock 1920x1080.
+fn install_series_s(blake3_hex: &str, base: usize) {
+    if darner_hle::console::current() != darner_hle::console::Console::SeriesS
+        || std::env::var("DARNER_UI_LAYOUT").as_deref() == Ok("0")
+    {
+        return;
+    }
+    let Some(output) = darner_hle::settings::output_size() else { return };
+    let Some(size) = series_s_pool(output) else { return };
+    if !blake3_hex.eq_ignore_ascii_case(RETAIL_BUILD) {
+        println!("display        the Series S UI pool for {}x{} is only known for the retail build; left out", output.0, output.1);
+        return;
+    }
+    // SAFETY: the image is mapped at `base` (the retail build); no title
+    // code runs yet.
+    let pool = unsafe { at(base, UI_POOL_S, 5) };
+    if pool[..] != STOCK_UI_POOL_S {
+        println!("display        the image's Series S UI pool is not the stock one; left out");
+        return;
+    }
+    let mut new = pool.clone();
+    new[1..].copy_from_slice(&size.to_le_bytes());
+    // SAFETY: as above; the place's bytes were compared with the stock ones.
+    if let Err(e) = unsafe { darner_loader::patch(base + UI_POOL_S, &pool, &new) } {
+        tracing::warn!("display: Series S UI pool at title+{UI_POOL_S:#x} not patched: {e}");
+        return;
+    }
+    println!("display        Series S output {}x{}: UI pool {} MiB (stock 82 MiB is for 1920x1080)", output.0, output.1, size >> 20);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_series_s_pool_fits_the_output() {
+        assert_eq!(series_s_pool((1920, 1080)), None);
+        assert_eq!(series_s_pool((2560, 1440)), Some(0x5e0_0000));
+        assert_eq!(series_s_pool((3840, 2160)), Some(0x800_0000));
+        assert_eq!(series_s_pool((1280, 720)), Some(72 << 20));
+        assert_eq!(series_s_pool((1664, 936)), Some(ui_pool_bytes((1664, 936))));
+        assert_eq!(series_s_pool((3440, 1440)), None);
+    }
 
     #[test]
     fn each_aspect_is_its_shape_at_1440_lines() {
