@@ -1660,6 +1660,39 @@ pub(crate) fn host() -> Option<&'static Host> {
     .as_ref()
 }
 
+fn pick_high_performance_adapter() -> Option<IDXGIAdapter1> {
+    // SAFETY: plain DXGI factory creation and adapter enumeration.
+    unsafe {
+        let factory: IDXGIFactory6 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+        let mut index = 0;
+        while let Ok(adapter) = factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(
+            index,
+            DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+        ) {
+            index += 1;
+            let Ok(desc) = adapter.GetDesc1() else {
+                continue;
+            };
+            if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+                continue;
+            }
+            let len = desc
+                .Description
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(desc.Description.len());
+            let name = String::from_utf16_lossy(&desc.Description[..len]);
+            tracing::info!(
+                adapter = %name,
+                vendor = format_args!("{:#06x}", desc.VendorId),
+                "host device: selected high-performance adapter"
+            );
+            return Some(adapter);
+        }
+        None
+    }
+}
+
 fn create() -> windows::core::Result<Host> {
     // Before the device: vkd3d-proton reads its options when it is made.
     crate::pipeline::prepare_host();
@@ -1710,8 +1743,10 @@ fn create() -> windows::core::Result<Host> {
                 dred.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
             }
         }
+        let adapter_unk = pick_high_performance_adapter()
+            .and_then(|a| a.cast::<windows::core::IUnknown>().ok());
         let mut device: Option<ID3D12Device> = None;
-        D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+        D3D12CreateDevice(adapter_unk.as_ref(), D3D_FEATURE_LEVEL_12_0, &mut device)?;
         let device = device.ok_or_else(windows::core::Error::empty)?;
         #[cfg(feature = "aftermath")]
         crate::aftermath::initialize(&device);
