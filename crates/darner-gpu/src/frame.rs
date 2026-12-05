@@ -217,14 +217,10 @@ pub(crate) extern "system" fn wait(
         wait = Duration::ZERO;
     }
     crate::framewaits::slept(wait.min(limit).as_micros() as u64);
-    let hr = if wait > limit {
-        std::thread::sleep(limit);
-        TIMEOUT
-    } else {
-        std::thread::sleep(wait);
+    let (hr, advanced) = sleep_until_tick(wait, limit);
+    if advanced {
         last(kind).fetch_max(tick, Ordering::Relaxed);
-        S_OK
-    };
+    }
     #[cfg(feature = "diagnostics")]
     {
         use crate::copystat::{C, add};
@@ -259,6 +255,24 @@ pub(crate) extern "system" fn wait(
     hr
 }
 
+/// Sleeps for `min(wait, limit)` when non-zero; returns `(S_OK, true)` if the
+/// tick was reached (`wait <= limit`), or `(TIMEOUT, false)` if it timed out.
+/// Skipping `std::thread::sleep(Duration::ZERO)` avoids yielding the OS quantum
+/// on zero-timeout polls and already-passed ticks (ported from Darner PR #538).
+fn sleep_until_tick(wait: Duration, limit: Duration) -> (HRESULT, bool) {
+    if wait > limit {
+        if !limit.is_zero() {
+            std::thread::sleep(limit);
+        }
+        (TIMEOUT, false)
+    } else {
+        if !wait.is_zero() {
+            std::thread::sleep(wait);
+        }
+        (S_OK, true)
+    }
+}
+
 /// Device method: no statistics are kept, so none are returned.
 pub(crate) extern "system" fn statistics(
     _: This,
@@ -272,4 +286,16 @@ pub(crate) extern "system" fn statistics(
         unsafe { count.write(0) };
     }
     S_OK
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_wait_and_zero_limit_do_not_block() {
+        assert_eq!(sleep_until_tick(Duration::ZERO, Duration::from_millis(16)), (S_OK, true));
+        assert_eq!(sleep_until_tick(Duration::ZERO, Duration::ZERO), (S_OK, true));
+        assert_eq!(sleep_until_tick(Duration::from_millis(16), Duration::ZERO), (TIMEOUT, false));
+    }
 }
