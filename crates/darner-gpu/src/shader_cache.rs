@@ -146,15 +146,11 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
         self.ran.store(true, Ordering::Relaxed);
-        let shader = (self.translate)(&input[KEYED..]).map_err(anyhow::Error::msg)?;
+        let shader = (self.translate)(input).map_err(anyhow::Error::msg)?;
         let _zone = darner_tracy::zone!("shader cache: encode");
         Ok(encode(&shader))
     }
 }
-
-/// The key's bytes before the container: the build, the host wave mode, the
-/// diagnostics mark and the rules.
-const KEYED: usize = 32 + 1 + 1 + 32;
 
 /// `diagnostics`: whether this build's translation of the container is one a
 /// build without the diagnostics feature does not make
@@ -172,8 +168,6 @@ fn cached(
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
-    let input = [&build[..], &[u8::from(wave32)], &[u8::from(diagnostics)], &rules[..], container].concat();
-    debug_assert_eq!(input.len(), KEYED + container.len());
     let converter = Translate {
         id,
         translate,
@@ -181,7 +175,11 @@ fn cached(
     };
     for _ in 0..2 {
         let path = cache
-            .get_or_convert(&converter, &input)
+            .get_or_convert_keyed(
+                &converter,
+                &[&build[..], &[u8::from(wave32)], &[u8::from(diagnostics)], &rules[..], container],
+                container,
+            )
             .map_err(|e| format!("{e:#}"))?;
         let read = {
             let _zone = darner_tracy::zone!("shader cache: read");
