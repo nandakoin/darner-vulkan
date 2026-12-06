@@ -1,10 +1,12 @@
 //! The replacement shaders built into darner.exe (`build.rs` `embed`): when
-//! neither `DARNER_SHADER_REPLACE` nor a `shader-replace` folder beside the
+//! neither `DARNER_SHADER_REPLACE` (set, not empty) nor a `shader-replace` folder beside the
 //! executable (or `..\..\shader-replace`, the repository's layout) is there,
 //! they are unpacked into `%LOCALAPPDATA%\darner\shader-replace\<build>` and
 //! `DARNER_SHADER_REPLACE` names that folder, so the executable alone runs.
 
 use std::path::{Path, PathBuf};
+
+use darner_hle::modules::d3d12x::shader_replace;
 
 mod list {
     include!(concat!(env!("OUT_DIR"), "/embedded_shaders.rs"));
@@ -13,7 +15,7 @@ mod list {
 /// Before anything reads the replacements (at the top of `main`, no other
 /// thread yet). Any failure is printed and leaves the old behaviour.
 pub fn ensure() {
-    if std::env::var_os("DARNER_SHADER_REPLACE").is_some() || list::FILES.is_empty() {
+    if shader_replace::named_folder().is_some() || list::FILES.is_empty() {
         return;
     }
     let beside = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf));

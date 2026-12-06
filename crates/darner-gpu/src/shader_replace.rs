@@ -2,7 +2,7 @@
 //! the title program's hash (the binding contract: `shaders/replace/README.md`).
 //!
 //! The folder ([`folder`]) is `DARNER_SHADER_REPLACE=<folder>` when that is
-//! set, else the first that exists of `shader-replace` in the executable's
+//! set and not empty, else the first that exists of `shader-replace` in the executable's
 //! folder (a distribution's layout) and `..\..\shader-replace` from it (the
 //! build tree: the executable is `target\<target>\<profile>\darner.exe`,
 //! and the build compiles the replacements into `target\shader-replace`).
@@ -40,6 +40,7 @@
 //! ([`without_translation`]).
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -198,12 +199,26 @@ fn files() -> &'static HashMap<(String, &'static str), File> {
     FOLDER.get().and_then(|f| f.as_ref().ok()).expect("shader_replace::open succeeded at the start")
 }
 
-/// The replacements' folder: `DARNER_SHADER_REPLACE` when set, else the
-/// first that exists of `<executable's folder>\shader-replace` and
+/// The folder `DARNER_SHADER_REPLACE` names, if any ([`named`]). `darner`'s
+/// built-in replacements read it too, so both take the same values as unset.
+pub fn named_folder() -> Option<PathBuf> {
+    named(std::env::var_os("DARNER_SHADER_REPLACE"))
+}
+
+/// The folder a value of `DARNER_SHADER_REPLACE` names: none when it is
+/// unset or empty. An empty value counts as unset, as for `DARNER_AFTERMATH`
+/// and `DARNER_LOG_FILE`: taken as a folder, it is none that can be read.
+fn named(value: Option<OsString>) -> Option<PathBuf> {
+    value.filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
+/// The replacements' folder: the one `DARNER_SHADER_REPLACE` names when it
+/// is set and not empty ([`named_folder`]), else the first that exists of
+/// `<executable's folder>\shader-replace` and
 /// `<executable's folder>\..\..\shader-replace`.
 fn folder() -> Result<PathBuf, String> {
-    if let Some(dir) = std::env::var_os("DARNER_SHADER_REPLACE") {
-        return Ok(PathBuf::from(dir));
+    if let Some(dir) = named_folder() {
+        return Ok(dir);
     }
     let exe = std::env::current_exe()
         .map_err(|e| format!("no replacement shaders: the executable's folder is not known ({e})"))?;
@@ -830,4 +845,20 @@ pub(crate) fn report() {
          from the layout), files refused (when the folder was read or at the program's first use), files for \
          programs that do not translate"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_empty_folder_variable_counts_as_unset() {
+        // `read_dir("")` fails, so an empty value taken as the folder stopped
+        // `darner run` and `translate` at their start, and `darner`'s built-in
+        // replacements were not unpacked for it.
+        assert_eq!(named(Some(OsString::new())), None);
+        assert_eq!(named(None), None);
+        let dir = r"C:\replace";
+        assert_eq!(named(Some(OsString::from(dir))), Some(PathBuf::from(dir)));
+    }
 }
