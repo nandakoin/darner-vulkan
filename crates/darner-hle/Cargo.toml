@@ -13,6 +13,7 @@ darner-loader.workspace = true
 darner-pe.workspace = true
 darner-formats.workspace = true
 darner-game.workspace = true
+darner-simd.workspace = true
 opus-pure.workspace = true
 zlib-rs.workspace = true
 blake3.workspace = true

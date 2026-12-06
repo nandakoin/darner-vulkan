@@ -232,6 +232,7 @@ dependencies = [
  "darner-gpu",
  "darner-loader",
  "darner-pe",
+ "darner-simd",
  "darner-tracy",
  "opus-pure",
  "tracing",
@@ -284,6 +285,13 @@ dependencies = [
  "windows",
  "windows-sys",
  "zlib-rs",
+]
+
+[[package]]
+name = "darner-simd"
+version = "0.1.0"
+dependencies = [
+ "tracing",
 ]
 
 [[package]]

@@ -21,6 +21,7 @@ darner-formats = { path = "crates/darner-formats" }
 darner-pipeline = { path = "crates/darner-pipeline" }
 darner-game = { path = "crates/darner-game" }
 darner-tracy = { path = "crates/darner-tracy" }
+darner-simd = { path = "crates/darner-simd" }
 
 # External crates
 anyhow = "1.0.104"
