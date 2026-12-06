@@ -234,6 +234,9 @@ struct Progress {
     total: u64,
     /// When the step's first count came, for the time left.
     since: Option<Instant>,
+    /// `done` at `since`: made before it (while the list was read and queued, or in step 2
+    /// before its first poll), so not in the pace.
+    done_at_since: u64,
     /// When the step began, for the time in it.
     step_since: Option<Instant>,
     /// When the count last changed.
@@ -241,7 +244,7 @@ struct Progress {
 }
 
 impl Progress {
-    const NEW: Progress = Progress { step: 0, done: 0, total: 0, since: None, step_since: None, changed: None };
+    const NEW: Progress = Progress { step: 0, done: 0, total: 0, since: None, done_at_since: 0, step_since: None, changed: None };
 }
 
 static PROGRESS: Mutex<Progress> = Mutex::new(Progress::NEW);
@@ -269,6 +272,7 @@ fn update() {
     }
     if p.since.is_none() && counts.made > 0 && step == 2 {
         p.since = Some(now);
+        p.done_at_since = counts.made;
     }
     if (p.done, p.total) != (counts.made, counts.of) {
         p.changed = Some(now);
@@ -292,13 +296,15 @@ fn grouped(n: u64) -> String {
     out
 }
 
-/// "about 32 min left" from the step's own pace, once there is enough of it to go by.
+/// "about 32 min left" from the step's own pace, once there is enough of it to go by:
+/// those made since its first count over the time since, not those made before it.
 fn time_left(p: &Progress, now: Instant) -> Option<String> {
     let secs = now.duration_since(p.since?).as_secs_f64();
-    if secs < 8.0 || p.done == 0 || p.total <= p.done {
+    let made = p.done.saturating_sub(p.done_at_since);
+    if secs < 8.0 || made == 0 || p.total <= p.done {
         return None;
     }
-    let left = secs * (p.total - p.done) as f64 / p.done as f64;
+    let left = secs * (p.total - p.done) as f64 / made as f64;
     Some(if left < 90.0 { "about a minute left".to_owned() } else { format!("about {:.0} min left", left / 60.0) })
 }
 
@@ -698,5 +704,15 @@ mod tests {
         let (step, count, _) = lines(&p, now);
         assert_eq!(step, "Step 2 of 2: Building pipelines");
         assert_eq!(count, "21,000 of 84,000 pipelines  (25 %)  about 30 min left");
+    }
+
+    #[test]
+    fn the_time_left_leaves_out_what_was_made_before_its_first_count() {
+        // 2,000 made while the list was read, 1,000 in the 600 s since: 81,000 left
+        // at 1,000 per 600 s is 810 min, not the 270 min of 3,000 per 600 s.
+        let now = Instant::now();
+        let since = now.checked_sub(Duration::from_secs(600));
+        let p = Progress { step: 2, done: 3000, done_at_since: 2000, total: 84000, since, ..Progress::NEW };
+        assert_eq!(time_left(&p, now).as_deref(), Some("about 810 min left"));
     }
 }
