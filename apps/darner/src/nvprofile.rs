@@ -9,9 +9,12 @@
 //! past 3,400 pipelines and 38 minutes. Testers set it with NVIDIA Profile Inspector; this
 //! writes the same setting through NVAPI's driver settings (DRS), into a profile of its own
 //! ([`PROFILE`]) holding the exe names given, and removes that profile again. Writing needs an
-//! administrator prompt; reading does not. Nothing here runs unless asked.
+//! administrator prompt; reading does not. Nothing is written unless asked: a start of `darner
+//! play` on an NVIDIA card only reads the setting and says in one line whether it is set
+//! ([`check_at_start`]).
 
 use std::ffi::c_void;
+use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 
@@ -93,6 +96,12 @@ fn zeroed<T>() -> Box<T> {
 /// The value written for `mb` MiB, and back.
 pub fn bytes_of(mb: u32) -> u32 {
     mb << 20
+}
+
+/// Whether a profile's heap value is large enough: 1 GiB or more, the smallest size
+/// [`install`] writes. Not set, or smaller, the heap is the driver's 512 MiB or less.
+pub fn heap_is_set(value: Option<u32>) -> bool {
+    value.is_some_and(|bytes| bytes >= bytes_of(SIZES_MB[0]))
 }
 
 /// The exe names a profile is made for: `darner.exe`, this program's own name (a renamed copy of
@@ -335,6 +344,40 @@ pub fn status(exes: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// At a start of `darner play` on an NVIDIA card: whether the profile the driver applies to
+/// `program` (this program's path) gives the shader heap 1 GiB or more, said in one line. It
+/// only reads: writing needs an administrator prompt, which a start does not have, so a heap
+/// that is not set gets the command that sets it.
+pub fn check_at_start(program: &Path) {
+    let exe = program
+        .file_name()
+        .map_or_else(|| "darner.exe".into(), |name| name.to_string_lossy());
+    let read = Drs::open().and_then(|drs| match drs.profile_of(&program.to_string_lossy())? {
+        Some((handle, profile)) => Ok(Some((profile, drs.heap(handle)?))),
+        None => Ok(None),
+    });
+    match read {
+        Ok(Some((profile, value))) if heap_is_set(value) => {
+            tracing::info!(
+                "NVIDIA shader heap: {} in the driver profile \"{profile}\"",
+                describe(value)
+            );
+        }
+        Ok(found) => {
+            let (place, value) = match found {
+                Some((profile, value)) => (format!(" in the driver profile \"{profile}\""), value),
+                None => (format!(", {exe} is in no driver profile"), None),
+            };
+            tracing::warn!(
+                "NVIDIA shader heap: {}{place}; a full heap loses the device (0x887A0005). Run `{exe} nv-profile` once \
+                 from an administrator prompt",
+                describe(value)
+            );
+        }
+        Err(e) => tracing::info!("NVIDIA shader heap: not read from the driver: {e:#}"),
+    }
+}
+
 /// Sets the heap to `mb` MiB for `exes`: in [`PROFILE`] (made if missing), or, for an exe
 /// already in another profile (one made with Profile Inspector, say), in that profile.
 pub fn install(mb: u32, exes: &[String]) -> Result<()> {
@@ -388,6 +431,18 @@ mod tests {
     fn the_heap_value_is_the_size_in_bytes() {
         assert_eq!(bytes_of(1024), 0x4000_0000);
         assert_eq!(bytes_of(2048), 0x8000_0000);
+    }
+
+    #[test]
+    fn a_heap_of_1_gib_or_more_is_set() {
+        assert!(!heap_is_set(None));
+        assert!(!heap_is_set(Some(0)));
+        assert!(!heap_is_set(Some(0x2000_0000)));
+        assert!(!heap_is_set(Some(0x3FFF_FFFF)));
+        assert!(heap_is_set(Some(0x4000_0000)));
+        assert!(heap_is_set(Some(0x8000_0000)));
+        // Every size `install` writes counts as set.
+        assert!(SIZES_MB.iter().all(|&mb| heap_is_set(Some(bytes_of(mb)))));
     }
 
     #[test]

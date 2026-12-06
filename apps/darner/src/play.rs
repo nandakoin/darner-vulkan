@@ -39,6 +39,9 @@
 //!   Darner's preload window with Play now and Quit (`preload.rs`); the
 //!   title is not held at its menu for them. `DARNER_PRELOAD=0` leaves the
 //!   window out, `DARNER_PRELOAD=1` shows it at every start.
+//! - On an NVIDIA card, the shader heap the driver's profile gives this
+//!   program is read (never written) and said in one line, with the command
+//!   that sets it where it is not set (`nvprofile.rs`).
 
 use std::collections::BTreeMap;
 use std::io::{IsTerminal, Write};
@@ -309,6 +312,11 @@ fn prepare(o: &Play) -> Result<Ready> {
     if !s.is_empty() {
         let line: Vec<String> = s.iter().map(|(k, v)| format!("{k}={v}")).collect();
         println!("switches       {}", line.join(" "));
+    }
+    // NVIDIA's shader heap for this program, read (never written) from the driver's profiles once
+    // the environment is set. Not under Wine, whose driver keeps no profiles.
+    if nvidia == Some(true) && !on_wine() {
+        crate::nvprofile::check_at_start(&program);
     }
     // After the switches file and `--set`: their `DARNER_UPDATE_CHECK=0` counts too.
     check_for_update(std::env::var(UPDATE_CHECK).is_ok_and(|v| v.trim() == "0"));
