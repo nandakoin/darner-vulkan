@@ -60,6 +60,10 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 /// committed, as before).
 const HEAP: u64 = 128 << 20;
 const MOST: u64 = 32 << 20;
+/// Smaller heaps for CPU-mapped card buffers (`Kind::CardMapped`) so the
+/// kept spare takes half the VRAM.
+const CARD_MAPPED_HEAP: u64 = 64 << 20;
+const CARD_MAPPED_MOST: u64 = 16 << 20;
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
 const STEP: u64 = 64 << 10;
 
@@ -76,12 +80,42 @@ pub(crate) enum Kind {
     /// System memory the CPU maps (write-back) and shaders read and write
     /// (`Host::shared_buffer`'s).
     Shared = 3,
+    /// The card's memory, CPU-mapped via ReBAR (`D3D12_HEAP_TYPE_GPU_UPLOAD`).
+    CardMapped = 4,
 }
 
 impl Kind {
+    fn from_index(i: usize) -> Option<Self> {
+        match i {
+            0 => Some(Self::Card),
+            1 => Some(Self::Upload),
+            2 => Some(Self::ReadBack),
+            3 => Some(Self::Shared),
+            4 => Some(Self::CardMapped),
+            _ => None,
+        }
+    }
+
+    fn heap_bytes(self) -> u64 {
+        match self {
+            Self::CardMapped => CARD_MAPPED_HEAP,
+            _ => HEAP,
+        }
+    }
+
+    fn most_bytes(self) -> u64 {
+        match self {
+            Self::CardMapped => CARD_MAPPED_MOST,
+            _ => MOST,
+        }
+    }
+
     /// Where its heaps lie, for `crate::hostmem`.
     fn place(self) -> crate::hostmem::Place {
-        if self == Kind::Card { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc }
+        match self {
+            Kind::Card | Kind::CardMapped => crate::hostmem::Place::Card,
+            Kind::Upload | Kind::ReadBack | Kind::Shared => crate::hostmem::Place::Pc,
+        }
     }
 }
 
@@ -94,8 +128,8 @@ struct Heap {
 }
 
 impl Heap {
-    fn empty(&self) -> bool {
-        self.free_bytes == HEAP
+    fn empty(&self, heap_bytes: u64) -> bool {
+        self.free_bytes == heap_bytes
     }
 }
 
@@ -109,7 +143,8 @@ struct Pool {
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool {}
 
-static POOLS: Mutex<[Pool; 4]> = Mutex::new([
+static POOLS: Mutex<[Pool; 5]> = Mutex::new([
+    Pool { heaps: Vec::new(), refused: false },
     Pool { heaps: Vec::new(), refused: false },
     Pool { heaps: Vec::new(), refused: false },
     Pool { heaps: Vec::new(), refused: false },
@@ -120,7 +155,7 @@ static POOLS: Mutex<[Pool; 4]> = Mutex::new([
 /// private data), heaps released.
 static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
+fn pools() -> std::sync::MutexGuard<'static, [Pool; 5]> {
     POOLS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -166,8 +201,9 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             return None;
         }
     }
+    let heap_bytes = kind.heap_bytes();
     let desc = D3D12_HEAP_DESC {
-        SizeInBytes: HEAP,
+        SizeInBytes: heap_bytes,
         Properties: match kind {
             Kind::Card => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
@@ -178,6 +214,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
                 MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
                 ..Default::default()
             },
+            Kind::CardMapped => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() },
         },
         Alignment: 0,
         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
@@ -194,14 +231,14 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         }
         return None;
     };
-    crate::made::at("heap of placed buffers", HEAP);
-    crate::hostmem::heap_of_pieces(kind.place(), HEAP);
+    crate::made::at("heap of placed buffers", heap_bytes);
+    crate::hostmem::heap_of_pieces(kind.place(), heap_bytes);
     crate::host::name(&heap, || "a heap of placed buffers".into());
     let mut free = BTreeMap::new();
-    if HEAP > len {
-        free.insert(len, HEAP - len);
+    if heap_bytes > len {
+        free.insert(len, heap_bytes - len);
     }
-    let made = Heap { heap: heap.clone(), free, free_bytes: HEAP - len };
+    let made = Heap { heap: heap.clone(), free, free_bytes: heap_bytes - len };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
     let number = match pool.heaps.iter().position(Option::is_none) {
@@ -227,6 +264,8 @@ fn give(kind: usize, heap: usize, at: u64, len: u64) {
 /// leaves empty is released unless it is its kind's spare (module comment,
 /// "Heaps go back").
 fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
+    let Some(kind_enum) = Kind::from_index(kind) else { return };
+    let heap_bytes = kind_enum.heap_bytes();
     let released = {
         let mut pools = pools();
         let pool = &mut pools[kind];
@@ -244,8 +283,13 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
             len += n;
         }
         h.free.insert(at, len);
-        let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
-        if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() {
+        let other_empty = || {
+            pool.heaps
+                .iter()
+                .enumerate()
+                .any(|(i, h)| i != heap && h.as_ref().is_some_and(|h| h.empty(heap_bytes)))
+        };
+        if pool.heaps[heap].as_ref().is_some_and(|h| h.empty(heap_bytes)) && other_empty() {
             pool.heaps[heap].take()
         } else {
             None
@@ -253,8 +297,7 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
     };
     // Dropped outside the lock: the host's release of the heap.
     if let Some(h) = released {
-        let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
-        crate::hostmem::heap_of_pieces_gone(place, HEAP);
+        crate::hostmem::heap_of_pieces_gone(kind_enum.place(), heap_bytes);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
     }
@@ -336,7 +379,7 @@ pub(crate) fn buffer(
     flags: D3D12_RESOURCE_FLAGS,
 ) -> Option<ID3D12Resource> {
     let len = size.max(1).next_multiple_of(STEP);
-    if len > MOST {
+    if len > kind.most_bytes() {
         return None;
     }
     let (heap, number, at) = take(device, kind, len)?;
@@ -439,7 +482,7 @@ impl Drop for Tiles {
 /// of a heap of `kind` for `pool`, with no buffer in it; `None` where it is larger or no heap
 /// has room and none can be made.
 pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Pool, len: u64) -> Option<Tiles> {
-    if len == 0 || !len.is_multiple_of(STEP) || len > MOST {
+    if len == 0 || !len.is_multiple_of(STEP) || len > kind.most_bytes() {
         return None;
     }
     let (heap, number, at) = take(device, kind, len)?;
@@ -458,4 +501,26 @@ pub(crate) fn counts() -> [u64; 5] {
         heaps,
         COUNT[3].load(Ordering::Relaxed),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn card_mapped_kind_invariants() {
+        assert_eq!(Kind::CardMapped.place(), crate::hostmem::Place::Card);
+        assert_eq!(Kind::Card.place(), crate::hostmem::Place::Card);
+        assert_eq!(Kind::Upload.place(), crate::hostmem::Place::Pc);
+        assert_eq!(Kind::ReadBack.place(), crate::hostmem::Place::Pc);
+        assert_eq!(Kind::Shared.place(), crate::hostmem::Place::Pc);
+        assert_eq!(Kind::CardMapped.heap_bytes(), 64 << 20);
+        assert_eq!(Kind::CardMapped.most_bytes(), 16 << 20);
+        assert_eq!(Kind::Card.heap_bytes(), 128 << 20);
+        assert_eq!(Kind::Card.most_bytes(), 32 << 20);
+        for (i, kind) in [Kind::Card, Kind::Upload, Kind::ReadBack, Kind::Shared, Kind::CardMapped].into_iter().enumerate() {
+            assert!(Kind::from_index(i) == Some(kind));
+        }
+        assert!(Kind::from_index(5).is_none());
+    }
 }

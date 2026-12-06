@@ -136,6 +136,8 @@ pub(crate) struct Shadow {
     /// write-combined heap's buffers), and at which generation
     /// (`crate::finals`).
     held: crate::finals::Held,
+    /// Serializes direct ReBAR CPU writes into `data` for owned copies.
+    direct_upload: Mutex<()>,
 }
 
 /// The host heap a copy's buffer is placed over, whole, and the buffers
@@ -1763,6 +1765,7 @@ impl Shadow {
             uploaded: None,
             readback: None,
             held: Default::default(),
+            direct_upload: Mutex::new(()),
         }
     }
 
@@ -1801,25 +1804,35 @@ impl Shadow {
     /// console, and it is not zeroed.
     fn owned_copy(start: u64, len: u64, window: bool) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
+        let host = host()?;
         let pooled = if window { None } else { crate::poolheap::buffer(start as usize, size) }.and_then(|(heap, offset)| {
-            let buffer = host()?.uav_buffer_from(&heap, offset, size).filter(|buffer| crate::poolheap::hold(buffer, &heap));
+            let buffer = host.uav_buffer_from(&heap, offset, size).filter(|buffer| crate::poolheap::hold(buffer, &heap));
             if buffer.is_none() {
                 crate::poolheap::refused();
             }
             buffer
         });
-        let buffer = match pooled {
-            Some(buffer) => buffer,
-            None => host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?,
+        let taken = !window && crate::regions::in_taken(start as usize, len as usize);
+        let readback = if taken { crate::copyback::readbacks::of(start as usize, len as usize) } else { None };
+        let (buffer, data) = match pooled {
+            Some(buffer) => (buffer, std::ptr::null_mut()),
+            None if taken && readback.is_none() && crate::host::rebar_direct() => {
+                match host.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true) {
+                    Some((buffer, data)) => (buffer, data),
+                    None => (host.uav_buffer(crate::hostmem::Pool::Copies, size)?, std::ptr::null_mut()),
+                }
+            }
+            None => (host.uav_buffer(crate::hostmem::Pool::Copies, size)?, std::ptr::null_mut()),
         };
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}, the GPU's"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-        let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
+        let mut shadow = Shadow::new(buffer, data, gpu, start, len);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
         shadow.owned = true;
-        shadow.taken = !window && crate::regions::in_taken(start as usize, len as usize);
+        shadow.taken = taken;
+        shadow.readback = readback;
         OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         OWNED_LIVE[1].fetch_add(size, Ordering::Relaxed);
         if window {
@@ -1828,7 +1841,6 @@ impl Shadow {
         if shadow.taken {
             TAKEN_LIVE[0].fetch_add(1, Ordering::Relaxed);
             TAKEN_LIVE[1].fetch_add(size, Ordering::Relaxed);
-            shadow.readback = crate::copyback::readbacks::of(start as usize, len as usize);
         }
         tracing::trace!(
             start = format_args!("{start:#x}"),
@@ -1848,22 +1860,34 @@ impl Shadow {
         self.owned && self.uploaded.is_none() && !self.fed
     }
 
+    /// Pointer to the persistent ReBAR mapping of an owned copy (`Shadow::owned`
+    /// backed by `D3D12_HEAP_TYPE_GPU_UPLOAD`), if this copy uses direct CPU
+    /// writes instead of staging + copy queue.
+    pub(crate) fn direct_mapping(&self) -> Option<*mut u8> {
+        (self.owned && !self.data.is_null()).then_some(self.data)
+    }
+
     /// The title's graphics heap fed (`crate::heapfeed`): a buffer in the
     /// card's memory of the heap's title buffer's size on 64 KiB, made
-    /// zeroed, that no CPU maps, placed over a host heap of its own
-    /// ([`Shadow::on_element`] places more in it). Shaped as [`Shadow::owned_copy`]'s, so that
-    /// everything that binds, views or keeps a copy works on it unchanged:
-    /// nothing refreshes it, guards it, compares it or copies it back
-    /// ([`Shadow::refresh`], [`Shadow::gpu_writes`], [`Shadow::update`]);
-    /// its bytes go up from title memory through the feed. Not counted with
-    /// the copies of memory the GPU owns.
+    /// zeroed, placed over a host heap of its own (`Shadow::on_element` places
+    /// more in it). When ReBAR direct writes are enabled, uses a `GPU_UPLOAD`
+    /// heap mapped persistently for direct CPU writes; otherwise uses a
+    /// `DEFAULT` heap fed through the copy queue.
     fn fed_copy(start: u64, len: u64) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
-        let (buffer, heap) = host()?.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size)?;
+        let host = host()?;
+        let (buffer, data, heap) = if crate::host::rebar_direct()
+            && let Some((buffer, data, heap)) = host.card_mapped_buffer_in_heap(crate::hostmem::Pool::FedHeap, size)
+        {
+            (buffer, data, heap)
+        } else {
+            let (buffer, heap) = host.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size)?;
+            (buffer, std::ptr::null_mut(), heap)
+        };
         crate::host::name(&buffer, || format!("the title's graphics heap {start:#x}+{len:#x}, fed in the card's memory"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-        let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
+        let mut shadow = Shadow::new(buffer, data, gpu, start, len);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.fed = true;
@@ -1979,11 +2003,23 @@ impl Shadow {
     fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
-        let buffer = host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?;
+        let host = host()?;
+        let (buffer, data) = if crate::host::rebar_direct()
+            && let Some((buffer, data)) = host.card_mapped_scratch(crate::hostmem::Pool::Copies, size, true)
+        {
+            if size > len {
+                // Placed buffers are not zeroed; keep the 64 KiB padding tail zeroed.
+                // SAFETY: `data` maps `size` bytes of `GPU_UPLOAD` memory.
+                unsafe { std::ptr::write_bytes(data.add(len as usize), 0, (size - len) as usize) };
+            }
+            (buffer, data)
+        } else {
+            (host.uav_buffer(crate::hostmem::Pool::Copies, size)?, std::ptr::null_mut())
+        };
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-        let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
+        let mut shadow = Shadow::new(buffer, data, gpu, start, len);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.uploaded = Some(object);
@@ -2858,7 +2894,11 @@ impl Shadow {
         }
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.data.add(from - start) };
-        crate::host::copy_mapped(at, from as *const u8, to - from, false);
+        if self.mapped {
+            crate::host::copy_mapped_wc(at, from as *const u8, to - from);
+        } else {
+            crate::host::copy_mapped(at, from as *const u8, to - from, false);
+        }
         self.card_changed(from - start, to - start);
         to - from
     }
@@ -3633,14 +3673,65 @@ fn first_sends(
     Ok((sends, piece))
 }
 
+/// Direct ReBAR uploads currently in flight across threads, dirty WC flag, and stats:
+/// buffer objects (count, bytes), taken buffers (count, bytes).
+static DIRECT_IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static DIRECT_WC_DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static DIRECT_UPLOADS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+struct DirectUploadGuard {
+    dirty: bool,
+}
+
+impl DirectUploadGuard {
+    #[inline]
+    fn enter() -> Self {
+        DIRECT_IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
+        Self { dirty: false }
+    }
+}
+
+impl Drop for DirectUploadGuard {
+    #[inline]
+    fn drop(&mut self) {
+        if self.dirty {
+            DIRECT_WC_DIRTY.store(true, Ordering::Release);
+            crate::host::flush_wc();
+        }
+        DIRECT_IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Waits for any in-flight direct ReBAR uploads of buffer objects or taken
+/// buffers to finish and drains write-combining buffers before GPU submission.
+pub(crate) fn direct_uploads_flush() {
+    while DIRECT_IN_FLIGHT.load(Ordering::Acquire) != 0 {
+        std::hint::spin_loop();
+    }
+    if DIRECT_WC_DIRTY.swap(false, Ordering::AcqRel) {
+        crate::host::flush_wc();
+    }
+}
+
+/// Direct ReBAR uploads since the last call: buffer objects (count, bytes)
+/// and taken buffers (count, bytes).
+pub(crate) fn direct_upload_stats() -> [u64; 4] {
+    std::array::from_fn(|i| DIRECT_UPLOADS[i].swap(0, Ordering::Relaxed))
+}
+
 /// The bytes of title memory under the copy `shadow` (a taken buffer's, a
 /// buffer object's), now, into upload memory that goes to the copy on the
 /// card ahead of the next submission's lists ([`owned_sends`];
-/// `Host::small_send`). The piece is cut, the bytes read and the upload
-/// queued in one section of [`OWNED_SENDS`]: a later upload holds later
-/// bytes, whichever threads make them. Upload memory is made with the lock
-/// let go (`crate::staging`): the submitting thread waits for this lock.
+/// `Host::small_send`), or directly into its ReBAR `GPU_UPLOAD` mapping when
+/// available.
 fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
+    if let Some(data) = shadow.direct_mapping() {
+        let mut in_flight = DirectUploadGuard::enter();
+        let _guard = shadow.direct_upload.lock().unwrap_or_else(|e| e.into_inner());
+        direct_upload_held(shadow, data, why);
+        in_flight.dirty = true;
+        return;
+    }
     let mut made: Option<crate::staging::Made> = None;
     loop {
         let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
@@ -3680,19 +3771,11 @@ fn no_upload(shadow: &Shadow) {
     }
 }
 
-/// [`owned_upload`] with [`OWNED_SENDS`] held already (`sends`) and the
-/// piece of upload memory cut in that same section (`piece`, of
-/// `shadow.len` bytes at least).
-fn owned_upload_held(
-    mut sends: std::sync::MutexGuard<'static, Sends>,
-    piece: crate::staging::Piece,
-    shadow: &Arc<Shadow>,
-    why: Upload,
-) {
+/// Copies `shadow`'s title bytes into `into` (either staging upload memory or
+/// a direct ReBAR mapping) and updates `bufobj`/`OWNED_UPLOADS` accounting.
+fn write_owned_bytes(shadow: &Shadow, into: &mut [u8], why: Upload, wc: bool) {
     let len = shadow.len;
-    let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
-    // SAFETY: the upload memory's mapping, `len` bytes at least.
-    let into = unsafe { std::slice::from_raw_parts_mut(data, len as usize) };
+    let read = if wc { crate::host::read_title_wc } else { crate::host::read_title };
     match &shadow.uploaded {
         Some(object) => {
             let why = match why {
@@ -3712,7 +3795,7 @@ fn owned_upload_held(
             }
             #[cfg(not(feature = "diagnostics"))]
             {
-                if !crate::host::read_title(shadow.start as *const u8, into) {
+                if !read(shadow.start as *const u8, into) {
                     into.fill(0);
                 }
                 crate::bufobj::sent(object, why, into);
@@ -3728,7 +3811,7 @@ fn owned_upload_held(
                 }
                 into.copy_from_slice(&beside);
                 crate::copyback::readbacks::sent_up(rb, &beside);
-            } else if !crate::host::read_title(shadow.start as *const u8, into) {
+            } else if !read(shadow.start as *const u8, into) {
                 // A page not readable reads as zeros.
                 into.fill(0);
             }
@@ -3739,6 +3822,34 @@ fn owned_upload_held(
             }
         }
     }
+}
+
+/// Writes `shadow`'s title bytes directly into its persistent ReBAR `GPU_UPLOAD`
+/// mapping (`data`) while the caller holds `DirectUploadGuard` and `shadow.direct_upload`.
+fn direct_upload_held(shadow: &Shadow, data: *mut u8, why: Upload) {
+    let len = shadow.len;
+    // SAFETY: `data` maps `len` (at least) bytes of `GPU_UPLOAD` VRAM, serialized by `shadow.direct_upload`.
+    let into = unsafe { std::slice::from_raw_parts_mut(data, len as usize) };
+    write_owned_bytes(shadow, into, why, true);
+    let base = if shadow.uploaded.is_some() { 0 } else { 2 };
+    DIRECT_UPLOADS[base].fetch_add(1, Ordering::Relaxed);
+    DIRECT_UPLOADS[base + 1].fetch_add(len, Ordering::Relaxed);
+}
+
+/// [`owned_upload`] with [`OWNED_SENDS`] held already (`sends`) and the
+/// piece of upload memory cut in that same section (`piece`, of
+/// `shadow.len` bytes at least).
+fn owned_upload_held(
+    mut sends: std::sync::MutexGuard<'static, Sends>,
+    piece: crate::staging::Piece,
+    shadow: &Arc<Shadow>,
+    why: Upload,
+) {
+    let len = shadow.len;
+    let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
+    // SAFETY: the upload memory's mapping, `len` bytes at least.
+    let into = unsafe { std::slice::from_raw_parts_mut(data, len as usize) };
+    write_owned_bytes(shadow, into, why, false);
     sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, arena });
     OWNED_WAITING.store(true, Ordering::Release);
 }
@@ -4334,6 +4445,37 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             // submission, queued before another thread can find the copy
             // ([`first_sends`]).
             let first = copy.uploaded.is_some() || (entry.taken && entry.upload && copy.taken);
+            if first && let Some(data) = copy.direct_mapping() {
+                let mut in_flight = DirectUploadGuard::enter();
+                let _direct = copy.direct_upload.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(object) = &copy.uploaded {
+                    object.first_use();
+                }
+                if let Some(rb) = &copy.readback {
+                    rb.copy_made(&copy);
+                }
+                if copy.uploaded.is_none() {
+                    entry.upload = false;
+                }
+                let old = if stale { entry.shadow.take() } else { None };
+                if old.is_some() {
+                    crate::descriptor::stage::changed(key.0, entry.end);
+                }
+                entry.shadow = Some(copy.clone());
+                drop(map);
+                direct_upload_held(&copy, data, Upload::First);
+                in_flight.dirty = true;
+                drop(_direct);
+                drop(in_flight);
+                if let Some(old) = old {
+                    crate::host::retire(old);
+                }
+                if copy.card.is_some() {
+                    CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&copy));
+                }
+                note_small(&copy);
+                return Some(copy);
+            }
             let sends = if first && !no_memory {
                 match first_sends(copy.len, &mut upload) {
                     Ok(sends) => Some(sends),

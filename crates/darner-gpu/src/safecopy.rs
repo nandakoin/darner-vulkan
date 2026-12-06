@@ -70,6 +70,104 @@ std::arch::global_asm!(
     "pop rdi",
     "ret",
     ".seh_endproc",
+    ".p2align 4",
+    ".globl darner_read_in_place_wc",
+    ".def darner_read_in_place_wc; .scl 2; .type 32; .endef",
+    ".seh_proc darner_read_in_place_wc",
+    "darner_read_in_place_wc:",
+    "push rdi",
+    ".seh_pushreg rdi",
+    "push rsi",
+    ".seh_pushreg rsi",
+    ".seh_endprologue",
+    "mov rdi, rcx",
+    "mov rsi, rdx",
+    "mov rcx, r8",
+    ".globl darner_read_in_place_wc_start",
+    "darner_read_in_place_wc_start:",
+    "cmp rcx, 16384",
+    "jae 5f",
+    "cmp rcx, 128",
+    "jb 3f",
+    "2:",
+    "vmovdqu ymm0, ymmword ptr [rsi]",
+    "vmovdqu ymm1, ymmword ptr [rsi + 32]",
+    "vmovdqu ymm2, ymmword ptr [rsi + 64]",
+    "vmovdqu ymm3, ymmword ptr [rsi + 96]",
+    "vmovdqu ymmword ptr [rdi], ymm0",
+    "vmovdqu ymmword ptr [rdi + 32], ymm1",
+    "vmovdqu ymmword ptr [rdi + 64], ymm2",
+    "vmovdqu ymmword ptr [rdi + 96], ymm3",
+    "add rsi, 128",
+    "add rdi, 128",
+    "sub rcx, 128",
+    "cmp rcx, 128",
+    "jae 2b",
+    "3:",
+    "cmp rcx, 32",
+    "jb 4f",
+    "vmovdqu ymm0, ymmword ptr [rsi]",
+    "vmovdqu ymmword ptr [rdi], ymm0",
+    "add rsi, 32",
+    "add rdi, 32",
+    "sub rcx, 32",
+    "jmp 3b",
+    "4:",
+    "rep movsb",
+    "jmp 9f",
+    "5:",
+    "mov rax, rdi",
+    "and rax, 31",
+    "jz 6f",
+    "mov r9, 32",
+    "sub r9, rax",
+    "sub rcx, r9",
+    "mov rax, rcx",
+    "mov rcx, r9",
+    "rep movsb",
+    "mov rcx, rax",
+    "6:",
+    "cmp rcx, 128",
+    "jb 8f",
+    "7:",
+    "vmovdqu ymm0, ymmword ptr [rsi]",
+    "vmovdqu ymm1, ymmword ptr [rsi + 32]",
+    "vmovdqu ymm2, ymmword ptr [rsi + 64]",
+    "vmovdqu ymm3, ymmword ptr [rsi + 96]",
+    "vmovntdq ymmword ptr [rdi], ymm0",
+    "vmovntdq ymmword ptr [rdi + 32], ymm1",
+    "vmovntdq ymmword ptr [rdi + 64], ymm2",
+    "vmovntdq ymmword ptr [rdi + 96], ymm3",
+    "add rsi, 128",
+    "add rdi, 128",
+    "sub rcx, 128",
+    "cmp rcx, 128",
+    "jae 7b",
+    "8:",
+    "cmp rcx, 32",
+    "jb 4b",
+    "vmovdqu ymm0, ymmword ptr [rsi]",
+    "vmovntdq ymmword ptr [rdi], ymm0",
+    "add rsi, 32",
+    "add rdi, 32",
+    "sub rcx, 32",
+    "jmp 8b",
+    "9:",
+    ".globl darner_read_in_place_wc_end",
+    "darner_read_in_place_wc_end:",
+    "vzeroupper",
+    "xor eax, eax",
+    "pop rsi",
+    "pop rdi",
+    "ret",
+    ".globl darner_read_in_place_wc_fault",
+    "darner_read_in_place_wc_fault:",
+    "vzeroupper",
+    "mov eax, 1",
+    "pop rsi",
+    "pop rdi",
+    "ret",
+    ".seh_endproc",
 );
 
 #[cfg(target_arch = "x86_64")]
@@ -77,9 +175,14 @@ unsafe extern "C" {
     /// Copies `len` bytes from `src` to `dst`; 0 if done, 1 if a page
     /// faulted (part of `dst` may be written).
     fn darner_read_in_place(dst: *mut u8, src: *const u8, len: usize) -> u32;
+    /// AVX2 write-combining variant of [`darner_read_in_place`].
+    fn darner_read_in_place_wc(dst: *mut u8, src: *const u8, len: usize) -> u32;
     /// The copy instruction, and where a fault in it goes on.
     static darner_read_in_place_at: u8;
     static darner_read_in_place_fault: u8;
+    static darner_read_in_place_wc_start: u8;
+    static darner_read_in_place_wc_end: u8;
+    static darner_read_in_place_wc_fault: u8;
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -98,13 +201,20 @@ fn install() {
                 return EXCEPTION_CONTINUE_SEARCH;
             }
             let context = &mut *(*info).ContextRecord;
-            if context.Rip as usize != std::ptr::addr_of!(darner_read_in_place_at) as usize {
-                return EXCEPTION_CONTINUE_SEARCH;
+            let rip = context.Rip as usize;
+            if rip == std::ptr::addr_of!(darner_read_in_place_at) as usize {
+                // Not expected (the source is known readable, the destination
+                // is ours): the kernel reads the range, as it would have.
+                context.Rip = std::ptr::addr_of!(darner_read_in_place_fault) as u64;
+                return EXCEPTION_CONTINUE_EXECUTION;
             }
-            // Not expected (the source is known readable, the destination
-            // is ours): the kernel reads the range, as it would have.
-            context.Rip = std::ptr::addr_of!(darner_read_in_place_fault) as u64;
-            EXCEPTION_CONTINUE_EXECUTION
+            let wc_start = std::ptr::addr_of!(darner_read_in_place_wc_start) as usize;
+            let wc_end = std::ptr::addr_of!(darner_read_in_place_wc_end) as usize;
+            if rip >= wc_start && rip < wc_end {
+                context.Rip = std::ptr::addr_of!(darner_read_in_place_wc_fault) as u64;
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+            EXCEPTION_CONTINUE_SEARCH
         }
     }
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -270,13 +380,46 @@ pub(crate) fn steps_line(frames: f64) {
 /// faulted (the vectored handler's backstop; part of `dst` may be
 /// written): the caller then reads through the kernel or gives up. `dst`
 /// is mapped writable memory of ours of `len` bytes.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn copy_in_place(dst: *mut u8, src: *const u8, len: usize, wc: bool) -> bool {
+    static AVX2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let use_wc = wc && len >= 256 && *AVX2.get_or_init(|| std::arch::is_x86_feature_detected!("avx2"));
+    // SAFETY: caller guarantees `dst` is writable for `len` bytes; faults on `src`
+    // are caught by `on_fault` and diverted to return 1.
+    unsafe {
+        if use_wc {
+            darner_read_in_place_wc(dst, src, len) == 0
+        } else {
+            darner_read_in_place(dst, src, len) == 0
+        }
+    }
+}
+
 pub(crate) fn copy_known(src: *const u8, dst: *mut u8, len: usize) -> bool {
     #[cfg(target_arch = "x86_64")]
     {
         install();
         // SAFETY: `dst` is the caller's mapped writable memory of `len`
         // bytes; a fault reading the source goes to the failure return.
-        unsafe { darner_read_in_place(dst, src, len) == 0 }
+        unsafe { copy_in_place(dst, src, len, false) }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (src, dst, len);
+        false
+    }
+}
+
+/// [`copy_known`] optimized for write-combined (`GPU_UPLOAD`) destinations:
+/// uses AVX2 `vmovdqu` / `vmovntdq` stores when available and `len >= 256`.
+/// Caller must flush WC buffers (`_mm_sfence`) before GPU reads.
+pub(crate) fn copy_known_wc(src: *const u8, dst: *mut u8, len: usize) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        install();
+        // SAFETY: `dst` is the caller's mapped WC memory of `len` bytes.
+        unsafe { copy_in_place(dst, src, len, true) }
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
@@ -310,6 +453,15 @@ pub(crate) fn copy_known(src: *const u8, dst: *mut u8, len: usize) -> bool {
 /// faults, the vectored handler sends it to the failure return, and the
 /// kernel reads the range (counted as "the copy faulted").
 pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
+    read_with(src, dst, len, false)
+}
+
+/// [`read`] optimized for write-combined (`GPU_UPLOAD`) destinations.
+pub(crate) fn read_wc(src: *const u8, dst: *mut u8, len: usize) -> bool {
+    read_with(src, dst, len, true)
+}
+
+fn read_with(src: *const u8, dst: *mut u8, len: usize, wc: bool) -> bool {
     #[cfg(target_arch = "x86_64")]
     {
         install();
@@ -321,7 +473,7 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
             // bytes; the source is committed readable memory of the
             // title's for the run (a fault goes to the failure return).
             let done = crate::vmcalls::timed(
-                || unsafe { darner_read_in_place(dst, src, len) } == 0,
+                || unsafe { copy_in_place(dst, src, len, wc) },
                 |_| crate::vmcalls::Vm::ReadInPlace,
             );
             step_read(if done { how::HEAPS } else { how::FAULTED });
@@ -354,7 +506,7 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
         // hand, or shown by views the runtime mapped committed, and stay
         // committed while `_held` is held.
         let done = crate::vmcalls::timed(
-            || unsafe { darner_read_in_place(dst, src, len) } == 0,
+            || unsafe { copy_in_place(dst, src, len, wc) },
             |_| crate::vmcalls::Vm::ReadInPlace,
         );
         step_read(if done { taken } else { how::FAULTED });
@@ -362,7 +514,81 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
-        let _ = (src, dst, len);
+        let _ = (src, dst, len, wc);
         false
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copy_known_wc_sizes_and_alignments() {
+        let sizes = [0usize, 1, 15, 64, 255, 256, 257, 1024, 4096, 16383, 16384, 65536, 70000];
+        let max_len = 70000 + 64;
+        let src: Vec<u8> = (0..max_len).map(|i| ((i * 73 + 19) & 0xff) as u8).collect();
+        let mut dst = vec![0xAAu8; max_len];
+
+        for &dst_align in &[0usize, 1, 7, 17, 31] {
+            for &src_align in &[0usize, 3, 16] {
+                for &sz in &sizes {
+                    dst.fill(0xAA);
+                    let ok = copy_known_wc(
+                        src[src_align..].as_ptr(),
+                        dst[dst_align..].as_mut_ptr(),
+                        sz,
+                    );
+                    // SAFETY: drain streaming stores before verifying bytes.
+                    unsafe { std::arch::x86_64::_mm_sfence() };
+                    assert!(ok, "copy_known_wc failed for sz={sz}");
+                    assert_eq!(
+                        &dst[dst_align..dst_align + sz],
+                        &src[src_align..src_align + sz],
+                        "mismatch for sz={sz}, src_align={src_align}, dst_align={dst_align}"
+                    );
+                    assert!(dst[..dst_align].iter().all(|&b| b == 0xAA), "underflow overwrite");
+                    assert!(dst[dst_align + sz..].iter().all(|&b| b == 0xAA), "overflow overwrite");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn copy_known_wc_recovers_from_page_fault() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        // Allocate 2 pages: first readable/writable, second NOACCESS to trigger fault mid-copy.
+        // SAFETY: plain VirtualAlloc/VirtualFree of test pages.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as *mut u8;
+        assert!(!base.is_null());
+        // SAFETY: valid page protection change on second page.
+        let mut old = 0u32;
+        let protected = unsafe {
+            windows_sys::Win32::System::Memory::VirtualProtect(base.add(4096).cast(), 4096, PAGE_NOACCESS, &mut old)
+        };
+        assert_ne!(protected, 0);
+
+        let mut dst = vec![0u8; 8192];
+        // Crosses from page 0 into NOACCESS page 1 at offset 4096 (triggers VEH inside WC loop).
+        let ok = copy_known_wc(base, dst.as_mut_ptr(), 8192);
+        assert!(!ok, "copy_known_wc must catch fault and return false");
+
+        // Also test >= 16384 path faulting at a 20 KiB boundary.
+        let big = unsafe { VirtualAlloc(std::ptr::null(), 24576, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as *mut u8;
+        assert!(!big.is_null());
+        let p2 = unsafe {
+            windows_sys::Win32::System::Memory::VirtualProtect(big.add(20480).cast(), 4096, PAGE_NOACCESS, &mut old)
+        };
+        assert_ne!(p2, 0);
+        let mut big_dst = vec![0u8; 24576];
+        let ok_big = copy_known_wc(big, big_dst.as_mut_ptr(), 24576);
+        assert!(!ok_big, "copy_known_wc (>=16 KiB NT path) must catch fault and return false");
+
+        unsafe {
+            VirtualFree(base.cast(), 0, MEM_RELEASE);
+            VirtualFree(big.cast(), 0, MEM_RELEASE);
+        }
     }
 }

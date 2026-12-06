@@ -298,6 +298,16 @@ fn copy_runs(copies: &[(usize, u64, u64)]) -> Vec<Vec<usize>> {
 /// submissions put behind it ([`Host::behind_copies`]) with those it had
 /// not reached. Said only when there is something to say.
 pub(crate) fn copy_line(frames: f64) {
+    let direct = crate::shadow::direct_upload_stats();
+    if direct.iter().any(|&v| v > 0) {
+        tracing::debug!(
+            "direct ReBAR uploads per frame (zero copy-queue traffic): buffer objects {:.1} ({:.2} MB), taken buffers {:.1} ({:.2} MB)",
+            direct[0] as f64 / frames,
+            direct[1] as f64 / 1e6 / frames,
+            direct[2] as f64 / frames,
+            direct[3] as f64 / 1e6 / frames,
+        );
+    }
     let c: [u64; 2 * COPY_CLASSES + 2] = std::array::from_fn(|i| COPY_COUNTS[i].swap(0, Ordering::Relaxed));
     let waits = COPY_WAITS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
     if c.iter().all(|&v| v == 0) && waits == [0, 0] {
@@ -2395,11 +2405,31 @@ const SPARE_MOST: u64 = 128 << 20;
 /// Scratch chunks made in the card's memory, and their bytes.
 pub(crate) static SCRATCH_ON_CARD: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Whether direct CPU writes into ReBAR (`D3D12_HEAP_TYPE_GPU_UPLOAD`)
+/// are used for the fed graphics heap, buffer objects and taken buffers.
+/// On by default when `GPUUploadHeapSupported` is true; `DARNER_REBAR_DIRECT=0`
+/// forces the legacy staging + copy-queue path.
+pub(crate) fn rebar_direct() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DARNER_REBAR_DIRECT").as_deref() != Ok("0"))
+}
+
+/// Flushes the CPU write-combining store buffers so direct writes into
+/// `GPU_UPLOAD` VRAM are globally visible to the GPU before submission.
+#[inline]
+pub(crate) fn flush_wc() {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: `sfence` serializes store-combining buffers with no memory side effects.
+    unsafe {
+        std::arch::x86_64::_mm_sfence();
+    }
+}
+
 /// A buffer of `size` bytes for scratch memory: in the card's memory
 /// ([`SCRATCH_ON_CARD`]) if the host can, else upload memory.
 #[track_caller]
 fn scratch_buffer(host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-    if let Some(made) = host.card_mapped_buffer(Pool::Bind, size) {
+    if let Some(made) = host.card_mapped_scratch(Pool::Bind, size, false) {
         crate::made::at("card-mapped buffer", size);
         SCRATCH_ON_CARD[0].fetch_add(1, Ordering::Relaxed);
         SCRATCH_ON_CARD[1].fetch_add(size, Ordering::Relaxed);
@@ -8795,6 +8825,10 @@ impl Host {
         if crate::heapfeed::queued() {
             crate::heapfeed::send(self, this_submission);
         }
+        // Drain any direct ReBAR writes (buffer objects, taken buffers, and
+        // the fed graphics heap) before card_before / ExecuteCommandLists.
+        crate::shadow::direct_uploads_flush();
+        crate::heapfeed::direct_flush();
         // Tile mappings of reserved buffers (`crate::sparse`): the memory of
         // what the lists of this submission and later ones use, on the
         // graphics queue ahead of them.
@@ -11164,6 +11198,17 @@ impl Batch {
 /// tables to the region's end), which made copies run at 100-200 MB/s.
 #[track_caller]
 pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: bool) {
+    copy_mapped_with(dst, src, len, title_dst, false);
+}
+
+/// [`copy_mapped`] into write-combined (`GPU_UPLOAD`) host memory.
+#[track_caller]
+pub(crate) fn copy_mapped_wc(dst: *mut u8, src: *const u8, len: usize) {
+    copy_mapped_with(dst, src, len, false, true);
+}
+
+#[track_caller]
+fn copy_mapped_with(dst: *mut u8, src: *const u8, len: usize, title_dst: bool, wc: bool) {
     let _zone = darner_tracy::zone_fine!("copy of title memory");
     // A title copy to or from a piece's address (`crate::pieces`) is made
     // on the card (`crate::list` `copy_owned`); here it is refused.
@@ -11210,7 +11255,7 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     // Into title memory: through the kernel (its protection is the
     // title's, or ours just given back; `crate::safecopy` reads in place
     // only into memory of ours).
-    let whole = read_to(src, dst, len, !title_dst);
+    let whole = read_to_with(src, dst, len, !title_dst, wc);
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::MoveUs, moved.elapsed().as_micros() as u64);
     if whole {
@@ -11450,7 +11495,14 @@ pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
 pub(crate) fn read_title(src: *const u8, dst: &mut [u8]) -> bool {
     #[cfg(feature = "diagnostics")]
     crate::regions::read_any(src as usize, dst.len());
-    read(src, dst.as_mut_ptr(), dst.len())
+    read_to_with(src, dst.as_mut_ptr(), dst.len(), true, false)
+}
+
+/// [`read_title`] into write-combined (`GPU_UPLOAD`) memory.
+pub(crate) fn read_title_wc(src: *const u8, dst: &mut [u8]) -> bool {
+    #[cfg(feature = "diagnostics")]
+    crate::regions::read_any(src as usize, dst.len());
+    read_to_with(src, dst.as_mut_ptr(), dst.len(), true, true)
 }
 
 /// Copies `len` bytes from `src` to `dst` unless a source page is not
@@ -11459,14 +11511,18 @@ fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     read_to(src, dst, len, true)
 }
 
+fn read_to(src: *const u8, dst: *mut u8, len: usize, in_place: bool) -> bool {
+    read_to_with(src, dst, len, in_place, false)
+}
+
 /// [`read`]; in place ([`crate::safecopy`]) only with `in_place` (the
 /// destination is memory of ours) and where the source is known readable.
-fn read_to(src: *const u8, dst: *mut u8, len: usize, in_place: bool) -> bool {
+fn read_to_with(src: *const u8, dst: *mut u8, len: usize, in_place: bool, wc: bool) -> bool {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     // In place, with no call into the system (`crate::safecopy`), where
     // the source is known readable; else the kernel, as before.
-    if in_place && crate::safecopy::read(src, dst, len) {
+    if in_place && if wc { crate::safecopy::read_wc(src, dst, len) } else { crate::safecopy::read(src, dst, len) } {
         return true;
     }
     if !in_place {
@@ -12914,6 +12970,23 @@ impl Host {
         }
     }
 
+    /// Whether the host supports `D3D12_HEAP_TYPE_GPU_UPLOAD` (Resizable BAR).
+    pub(crate) fn card_mapped_supported(&self) -> bool {
+        static SUPPORTED: OnceLock<bool> = OnceLock::new();
+        *SUPPORTED.get_or_init(|| {
+            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+            // SAFETY: a plain query into a struct of its size.
+            let asked = unsafe {
+                self.device.CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS16,
+                    (&raw mut options).cast(),
+                    size_of_val(&options) as u32,
+                )
+            };
+            asked.is_ok() && options.GPUUploadHeapSupported.as_bool()
+        })
+    }
+
     /// A buffer in the card's memory that the CPU maps (write-combined, over
     /// the bus: the CPU should write it and not read it) and shaders read,
     /// if the host has such heaps (`GPUUploadHeapSupported`; a large BAR).
@@ -12930,20 +13003,7 @@ impl Host {
         size: u64,
         uav: bool,
     ) -> Option<(ID3D12Resource, *mut u8)> {
-        static SUPPORTED: OnceLock<bool> = OnceLock::new();
-        let supported = *SUPPORTED.get_or_init(|| {
-            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
-            // SAFETY: a plain query into a struct of its size.
-            let asked = unsafe {
-                self.device.CheckFeatureSupport(
-                    D3D12_FEATURE_D3D12_OPTIONS16,
-                    (&raw mut options).cast(),
-                    size_of_val(&options) as u32,
-                )
-            };
-            asked.is_ok() && options.GPUUploadHeapSupported.as_bool()
-        });
-        if !supported {
+        if !self.card_mapped_supported() {
             return None;
         }
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() };
@@ -12982,6 +13042,82 @@ impl Host {
                 None
             }
         }
+    }
+
+    /// A buffer in the card's memory that the CPU maps, placed in a pooled
+    /// `GPU_UPLOAD` heap (`crate::heaps::Kind::CardMapped`) when it fits and
+    /// falling back to a committed one (`Host::card_mapped_buffer_as`). Not
+    /// zeroed when placed: for callers that fill every byte they read.
+    #[track_caller]
+    pub(crate) fn card_mapped_scratch(
+        &self,
+        pool: Pool,
+        size: u64,
+        uav: bool,
+    ) -> Option<(ID3D12Resource, *mut u8)> {
+        if !self.card_mapped_supported() {
+            return None;
+        }
+        let flags = if uav { D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS } else { D3D12_RESOURCE_FLAG_NONE };
+        if let Some(buffer) = crate::heaps::buffer(
+            &self.device,
+            crate::heaps::Kind::CardMapped,
+            pool,
+            size,
+            D3D12_RESOURCE_STATE_COMMON,
+            flags,
+        ) {
+            let mut data = std::ptr::null_mut();
+            // SAFETY: a live GPU_UPLOAD buffer, mapped whole.
+            if unsafe { buffer.Map(0, None, Some(&mut data)) }.is_ok() {
+                note_buffer("mapped in the card's memory", &buffer, size);
+                return Some((buffer, data.cast()));
+            }
+        }
+        self.card_mapped_buffer_as(pool, size, uav)
+    }
+
+    /// A buffer as [`Host::uav_buffer_in_heap`]'s of `size` bytes (a multiple
+    /// of 64 KiB) placed over a `GPU_UPLOAD` heap of its own and mapped for
+    /// direct CPU writes, with the heap. Zeroed as a new heap is.
+    #[track_caller]
+    pub(crate) fn card_mapped_buffer_in_heap(
+        &self,
+        pool: Pool,
+        size: u64,
+    ) -> Option<(ID3D12Resource, *mut u8, ID3D12Heap)> {
+        if !self.card_mapped_supported() {
+            return None;
+        }
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: size.max(1),
+            Properties: D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_GPU_UPLOAD,
+                ..Default::default()
+            },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain creation.
+        let made = unsafe { self.device.CreateHeap(&desc, &mut heap) };
+        let heap = match made.ok().and(heap) {
+            Some(heap) => heap,
+            None => {
+                tracing::warn!(size, "host buffers: no GPU_UPLOAD heap in the card's memory");
+                return None;
+            }
+        };
+        crate::hostmem::heap(pool, &heap);
+        let buffer = self.uav_buffer_from(&heap, 0, size)?;
+        let mut data = std::ptr::null_mut();
+        // SAFETY: a live GPU_UPLOAD buffer placed at 0, mapped whole.
+        if let Err(e) = unsafe { buffer.Map(0, None, Some(&mut data)) } {
+            tracing::warn!(error = %e, size, "host buffers: GPU_UPLOAD heap buffer could not be mapped");
+            return None;
+        }
+        note_buffer("mapped unordered access, over a heap of its own", &buffer, size);
+        Some((buffer, data.cast(), heap))
     }
 
     /// A device-local buffer shaders may write (unordered access) and indirect
