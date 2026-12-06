@@ -370,11 +370,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
 fn waits_for_all() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let budget_override = std::env::var_os("DARNER_PIPELINE_WAIT_MS").is_some_and(|v| !v.is_empty());
-        let on = HEARTBEAT.load(Ordering::Relaxed) != 0 && !budget_override;
+        let on = HEARTBEAT.load(Ordering::Relaxed) != 0;
         tracing::info!(
             on,
-            budget_override,
             "pipelines: draws and dispatches wait for every pipeline being made, however long (where the title's \
              watchdog is fed)"
         );
@@ -994,6 +992,12 @@ const HOLD_EMPTY: Duration = Duration::from_secs(3);
 /// fed meanwhile, [`feeder`]).
 static AT_PHASES: AtomicBool = AtomicBool::new(false);
 
+/// Also wait at `wait_until_all_made` when running via `darner play` (`DARNER_FULL_WARMUP=1`).
+fn full_warmup() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_FULL_WARMUP").is_some_and(|v| v == "1"))
+}
+
 /// Returns when no pipeline is queued or being made: called on the
 /// title's thread where the title itself waits for all its pipeline jobs,
 /// at the end of the routine that builds its render phases
@@ -1007,7 +1011,7 @@ static AT_PHASES: AtomicBool = AtomicBool::new(false);
 /// returns at once; in a first run the title stands on its loading screen
 /// until the batch is made, the count at the top ([`progress`]).
 pub fn wait_until_all_made() {
-    if no_warmup() || PLAY_PATH.load(Ordering::Relaxed) {
+    if no_warmup() || (PLAY_PATH.load(Ordering::Relaxed) && !full_warmup()) {
         return;
     }
     let began = Instant::now();

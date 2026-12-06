@@ -153,6 +153,18 @@ struct File {
 /// The usable files of the folder, or why the folder was not read.
 static FOLDER: OnceLock<Result<HashMap<(String, &'static str), File>, String>> = OnceLock::new();
 
+/// The usable files of the folder's `nvidia-od` subfolder: versions of some
+/// replacements compiled for NVIDIA Blackwell GPUs (`build.rs`, `-Od`), so
+/// the RTX 50 drivers avoid ptxas OOM and pixelated/black shadow corruption.
+/// Empty when the subfolder does not exist; selected when the host adapter is
+/// one (`crate::host::is_nvidia_blackwell`).
+static NVIDIA_OD: OnceLock<HashMap<(String, &'static str), File>> = OnceLock::new();
+
+/// The usable files of the `nvidia-od` subfolder, read by [`open`] at the start.
+fn nvidia_od_files() -> &'static HashMap<(String, &'static str), File> {
+    NVIDIA_OD.get().expect("shader_replace::open succeeded at the start")
+}
+
 /// Programs replaced; files refused (when the folder was read, or at a
 /// program's first use); files whose program does not translate.
 static REPLACED: AtomicU64 = AtomicU64::new(0);
@@ -181,9 +193,16 @@ struct Interface {
     samplers: Vec<([u32; 4], bool)>,
 }
 
-/// The usable file for program `hash` of `stage`.
+/// The usable file for program `hash` of `stage`: when the host adapter is an
+/// NVIDIA Blackwell GPU and the folder has one compiled for it (the
+/// `nvidia-od` subfolder), that, else the regular one.
 fn file(hash: &str, stage: &str) -> Option<&'static File> {
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
+    if crate::host::is_nvidia_blackwell() {
+        if let Some(file) = nvidia_od_files().get(&(hash.to_owned(), stage)) {
+            return Some(file);
+        }
+    }
     files().get(&(hash.to_owned(), stage))
 }
 
@@ -256,6 +275,31 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
             }
         }
     }
+    // The subfolder's replacements (`nvidia-od`) are compiled for NVIDIA Blackwell GPUs and
+    // selected at first use when the host adapter is one; read them once, like the folder.
+    let od_dir = dir.join("nvidia-od");
+    if od_dir.is_dir() {
+        let mut od = HashMap::new();
+        for path in std::fs::read_dir(&od_dir)
+            .map_err(|e| format!("the replacement shaders' subfolder {} cannot be read: {e}", od_dir.display()))?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file())
+        {
+            match load(&path) {
+                Ok((key, file)) => {
+                    od.insert(key, file);
+                }
+                Err(why) => {
+                    refused += 1;
+                    tracing::warn!(file = %path.display(), "shader replacement refused: {why}; the translation is used");
+                }
+            }
+        }
+        let _ = NVIDIA_OD.set(od);
+    } else {
+        let _ = NVIDIA_OD.set(HashMap::new());
+    }
     for path in declarations {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
         let declared = key(name, ".views").ok_or_else(|| {
@@ -313,6 +357,7 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
         usable = files.len(),
         with_structure_views = files.values().filter(|f| !f.views.is_empty()).count(),
         with_interface = files.values().filter(|f| f.interface.is_some()).count(),
+        nvidia_od = nvidia_od_files().len(),
         refused,
         "shader replacements: folder read"
     );

@@ -587,8 +587,10 @@ fn shape_indexed(shape: &Shape, h: u64) -> Result<u32, usize> {
     }
 }
 
-/// Places of a thread's [`SHAPE_NUMBERS`].
-const SHAPE_NUMBERS_KEPT: usize = 1 << 12;
+/// Places of a thread's [`SHAPE_NUMBERS`]: 1024 compact `(hash, shape + 1)`
+/// entries (16 KiB/thread) so the cache stays L1-resident across all
+/// recording threads while `shape_at(n)` verifies exact shape equality.
+const SHAPE_NUMBERS_KEPT: usize = 1 << 10;
 
 /// Shapes numbered, by where the number was had: the thread's own list,
 /// [`SHAPE_INDEX`], under [`VIEWS`]' lock (diagnostics builds).
@@ -607,10 +609,12 @@ pub(crate) fn shapes_line(frames: f64) {
 }
 
 thread_local! {
-    /// The numbers of the shapes the thread named last, each at the place
-    /// its words hash to: a shape's number never changes, so the title's
-    /// creates of placed views mostly find it here, with no lock.
-    static SHAPE_NUMBERS: std::cell::RefCell<Vec<Option<(Shape, u32)>>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The numbers of the shapes the thread named last, each `(hash, n + 1)`
+    /// at the place its words hash to: a shape's number never changes, so the
+    /// title's creates of placed views mostly find it here, with no lock and
+    /// an L1-sized footprint.
+    static SHAPE_NUMBERS: [std::cell::Cell<(u64, u32)>; SHAPE_NUMBERS_KEPT] =
+        const { [const { std::cell::Cell::new((0, 0)) }; SHAPE_NUMBERS_KEPT] };
 }
 
 /// The number of `shape` ([`Views::shape`]): from the thread's own list
@@ -620,15 +624,12 @@ fn shape_number(shape: Shape) -> Option<u32> {
     #[cfg(feature = "diagnostics")]
     let had = |by: usize| SHAPES_NUMBERED[by].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let h = shape_hash(&shape);
-    let at = h as usize % SHAPE_NUMBERS_KEPT;
-    let known = SHAPE_NUMBERS.with_borrow(|kept| match kept.get(at) {
-        Some(Some((s, n))) if *s == shape => Some(*n),
-        _ => None,
-    });
-    if known.is_some() {
+    let at = (h as usize) & (SHAPE_NUMBERS_KEPT - 1);
+    let (cached_h, cached_n) = SHAPE_NUMBERS.with(|kept| kept[at].get());
+    if cached_n != 0 && cached_h == h && shape_at(cached_n as usize - 1) == Some(&shape) {
         #[cfg(feature = "diagnostics")]
         had(0);
-        return known;
+        return Some(cached_n - 1);
     }
     let n = match shape_indexed(&shape, h) {
         Ok(n) => {
@@ -642,12 +643,7 @@ fn shape_number(shape: Shape) -> Option<u32> {
             VIEWS.lock().unwrap_or_else(|e| e.into_inner()).shape(shape, h)?
         }
     };
-    SHAPE_NUMBERS.with_borrow_mut(|kept| {
-        if kept.is_empty() {
-            kept.resize(SHAPE_NUMBERS_KEPT, None);
-        }
-        kept[at] = Some((shape, n));
-    });
+    SHAPE_NUMBERS.with(|kept| kept[at].set((h, n + 1)));
     Some(n)
 }
 
@@ -784,8 +780,8 @@ impl Views {
 
 /// The two words that name `view` in a record: the view itself where its
 /// kind allows ([`Views`]), else its table entry.
-fn words_for(view: View) -> [u32; 2] {
-    match &view {
+fn words_for(view: &View) -> [u32; 2] {
+    match view {
         View::Constant(address, size) => {
             if let Some(words) = constant_words(*address, *size) {
                 #[cfg(feature = "diagnostics")]
@@ -810,7 +806,7 @@ fn words_for(view: View) -> [u32; 2] {
         }
         _ => {}
     }
-    VIEWS.lock().unwrap_or_else(|e| e.into_inner()).entry(view)
+    VIEWS.lock().unwrap_or_else(|e| e.into_inner()).entry(view.clone())
 }
 
 /// For the memory line: the distinct views kept ([`Views`]), those of them
@@ -1035,7 +1031,7 @@ fn write_record(handle: u64, view: View) -> bool {
     // A sampler's slot is 16 bytes; a view's 32, whose words past the
     // record carry nothing.
     let carried = (!matches!(view, View::Sampler(_) | View::ConsoleSampler(_))).then_some([0; 5]);
-    let [i, generation] = words_for(view);
+    let [i, generation] = words_for(&view);
     write_words(handle, i, generation, carried);
     true
 }
@@ -1324,6 +1320,16 @@ pub(crate) fn named(handle: u64) -> Named {
     view_at(i, generation).map_or(Named::Ended, Named::View)
 }
 
+/// The view recorded in already-read 32-byte slot `words`, if one is (and
+/// its resource is alive).
+pub(crate) fn view_from(words: [u32; 8]) -> Option<View> {
+    let [tag, i, generation, ..] = words;
+    if tag != VIEW_TAG {
+        return None;
+    }
+    view_at(i, generation)
+}
+
 /// The view recorded at `handle`, if one is (and its resource is alive).
 pub(crate) fn view(handle: u64) -> Option<View> {
     if handle == 0 {
@@ -1358,14 +1364,20 @@ pub(crate) struct Record {
     pub(crate) carried: [u32; 5],
 }
 
+/// The staged-view record in already-read 32-byte slot `words` (not a
+/// constant buffer view).
+pub(crate) fn staged_record_from(words: [u32; 8]) -> Option<Record> {
+    let [tag, i, generation, a, b, c, d, e] = words;
+    (tag == VIEW_TAG && generation >> KIND_SHIFT != CONSTANT).then_some(Record { i, generation, carried: [a, b, c, d, e] })
+}
+
 /// The record at `handle` (a slot of a view heap), if it names a view that
 /// is no constant buffer view (those name host memory of the draw's own):
 /// what a staged view is found by (`stage`).
 pub(crate) fn staged_record(handle: u64) -> Option<Record> {
     // (The handle is a view's descriptor slot the title passes back, 32
     // bytes.)
-    let [tag, i, generation, a, b, c, d, e] = read_record::<8>(handle);
-    (tag == VIEW_TAG && generation >> KIND_SHIFT != CONSTANT).then_some(Record { i, generation, carried: [a, b, c, d, e] })
+    staged_record_from(read_record::<8>(handle))
 }
 
 /// A description of `N` words, if the title passes one.
@@ -1377,6 +1389,7 @@ fn words<const N: usize>(desc: *const [u32; N]) -> Option<[u32; N]> {
 /// Device method.
 pub(crate) extern "system" fn create_cbv(_: This, desc: *const [u32; 4], handle: u64) {
     let _zone = darner_tracy::zone_fine!("views: the title creates a view");
+    let _rec = crate::framewaits::rec(crate::framewaits::Rec::ViewCreate);
     if let Some([lo, hi, size, _]) = words(desc) {
         let address = u64::from(lo) | u64::from(hi) << 32;
         record(handle, View::Constant(address, size));
@@ -1391,6 +1404,7 @@ pub(crate) extern "system" fn create_srv(
     handle: u64,
 ) {
     let _zone = darner_tracy::zone_fine!("views: the title creates a view");
+    let _rec = crate::framewaits::rec(crate::framewaits::Rec::ViewCreate);
     record(handle, View::Shader(resource as usize, words(desc)));
 }
 
@@ -1403,6 +1417,7 @@ pub(crate) extern "system" fn create_uav(
     handle: u64,
 ) {
     let _zone = darner_tracy::zone_fine!("views: the title creates a view");
+    let _rec = crate::framewaits::rec(crate::framewaits::Rec::ViewCreate);
     let view = View::Unordered(resource as usize, counter as usize, words(desc));
     record(handle, view);
 }
@@ -1417,6 +1432,7 @@ pub(crate) extern "system" fn create_placed_srv(
     handle: u64,
 ) {
     let _zone = darner_tracy::zone_fine!("views: the title creates a view");
+    let _rec = crate::framewaits::rec(crate::framewaits::Rec::ViewCreate);
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
         // A mip handle where the address was: the view of the handle's
         // texture (`crate::mips`; the title's view writers call it directly).
@@ -1460,9 +1476,8 @@ pub(crate) fn write_mip_view(handle: u64, view: View) {
 /// under that lock ([`apart_from_makings`]), so a making reads both before
 /// the write or both after it.
 fn event_record(handle: u64, view: View) {
-    let host = view.clone();
-    let [i, generation] = words_for(view);
-    let carried = stage::carry(&host, i, generation);
+    let [i, generation] = words_for(&view);
+    let carried = stage::carry(&view, i, generation);
     #[cfg(feature = "diagnostics")]
     RECORDS[EVENT_WRITES].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     apart_from_makings(handle, || {
@@ -1479,12 +1494,12 @@ fn event_record(handle: u64, view: View) {
 /// `f` may take the texture registry's lock (after those, as every making
 /// does) and no lock of this module's.
 fn apart_from_makings<R>(handle: u64, f: impl FnOnce() -> R) -> R {
-    let Some((heap, _)) = shader_slot(handle) else {
+    let Some((heap, index)) = shader_slot(handle) else {
         return f();
     };
     if let Some(host) = heap.host.get() {
         return match host {
-            Some(host) => host.apart(f),
+            Some(host) => host.apart(index, f),
             None => f(),
         };
     }
@@ -1492,7 +1507,7 @@ fn apart_from_makings<R>(handle: u64, f: impl FnOnce() -> R) -> R {
     match heap.host.get() {
         Some(Some(host)) => {
             drop(pending);
-            host.apart(f)
+            host.apart(index, f)
         }
         _ => f(),
     }
@@ -1505,6 +1520,7 @@ pub(crate) extern "system" fn create_placed_uav(
     handle: u64,
 ) {
     let _zone = darner_tracy::zone_fine!("views: the title creates a view");
+    let _rec = crate::framewaits::rec(crate::framewaits::Rec::ViewCreate);
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
         placed_record(handle, View::Placed(true, resource, desc));
     }
@@ -1518,9 +1534,8 @@ fn placed_record(handle: u64, view: View) {
     if handle == 0 {
         return;
     }
-    let host = view.clone();
-    let [i, generation] = words_for(view);
-    let carried = stage::carry(&host, i, generation);
+    let [i, generation] = words_for(&view);
+    let carried = stage::carry(&view, i, generation);
     write_words(handle, i, generation, Some(carried));
     mirror(handle, host::By::Write);
 }
@@ -1542,6 +1557,7 @@ pub(crate) extern "system" fn create_sampler_x(_: This, desc: *const [u32; 27], 
 /// Device method: `count` descriptors of `kind` from `src` to `dst`.
 pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u64, kind: u32) {
     let _zone = darner_tracy::zone_fine!("views: the title copies views");
+    let _rec = crate::framewaits::rec(crate::framewaits::Rec::ViewCreate);
     let step = u64::from(increment(kind).unwrap_or(0));
     let len = u64::from(count) * step;
     if dst != 0 && src != 0 {
@@ -1713,3 +1729,27 @@ static FUNCTIONS: Table<24> = {
     f[10] = start as *const (); // 0x50 GPU
     Table(f)
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn staged_record_from_and_view_from_decode_inline_constant() {
+        let addr = 0x1234_5678_9AB0u64;
+        let size = 512u32;
+        let [i, generation] = constant_words(addr, size).expect("inline constant");
+        let words = [VIEW_TAG, i, generation, 1, 2, 3, 4, 5];
+        assert!(staged_record_from(words).is_none());
+        assert_eq!(view_from(words), Some(View::Constant(addr, size)));
+    }
+
+    #[test]
+    fn staged_record_from_keeps_non_constant_and_rejects_bad_tag() {
+        let words = [VIEW_TAG, 7, 11, 100, 200, 300, 400, 500];
+        let rec = staged_record_from(words).expect("non-constant tag should yield staged record");
+        assert_eq!((rec.i, rec.generation, rec.carried), (7, 11, [100, 200, 300, 400, 500]));
+        assert!(staged_record_from([0, 7, 11, 0, 0, 0, 0, 0]).is_none());
+        assert!(view_from([0, 7, 11, 0, 0, 0, 0, 0]).is_none());
+    }
+}

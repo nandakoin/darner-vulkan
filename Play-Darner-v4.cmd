@@ -2,12 +2,13 @@
 setlocal EnableExtensions DisableDelayedExpansion
 title Darner v4 (CNF Engine) - 1440p, DLSS Quality, Reflex Boost
 rem Branch "v4" on origin/post-merge (28a9b425, CNF engine + Darner player features)
-rem + post-merge PRs: #782/#781/#780 (preload), #774 (shader replace), #663 (discrete GPU),
-rem   #714 (XMA split locks), #712 (GPU hot paths), #702 (DSP conv),
-rem   #701/#700 (32-lane shadows & water), #668 (ReBAR direct GPU_UPLOAD),
+rem + post-merge PRs: #793 (recording CPU / sharded HostHeap / TRACK_TLS / LATE_MOST=512 / layout_hdr),
+rem   #782/#781/#780 (preload key/no-warmup/eta), #774 (shader replace),
+rem   #663 (discrete GPU), #714 (XMA split locks), #712 (GPU hot paths), #702 (DSP conv),
+rem   #701/#700 (32-lane shadows/water), #668 (ReBAR direct GPU_UPLOAD),
 rem   #662 (shader_cache zero-copy), #661 (bcpack rings), #659 (frame zero-sleep),
 rem   #671 (display res), #677/#678/#679 (stability)
-rem + APU worker-thread Opus decode & 46KB buffer reuse + DARNER_SHADER_BADGE + DARNER_PIPELINE_WAIT_MS + DARNER_SHADOW_LIFT
+rem + APU worker-thread Opus decode & 46KB buffer reuse + DARNER_SHADER_BADGE + DARNER_PIPELINE_WAIT_MS + DARNER_FULL_WARMUP
 if not defined DARNER_GAME_DIR set "DARNER_GAME_DIR=E:\games\GTA6"
 if not exist "%DARNER_GAME_DIR%\game_scarlett_master.exe" (
   echo Set DARNER_GAME_DIR to your dump folder containing game_scarlett_master.exe. 1>&2
@@ -31,6 +32,7 @@ if not defined DARNER_LOG if not defined RUST_LOG set "DARNER_LOG=info"
  --reflex boost ^
  --set DARNER_RT=off ^
  --set DARNER_PIPELINE_WAIT_MS=8 ^
+ --set DARNER_FULL_WARMUP=1 ^
  --set DARNER_SKIP_BINK=1
 echo.
 echo EXIT: %errorlevel%

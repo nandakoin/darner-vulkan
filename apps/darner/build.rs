@@ -183,9 +183,16 @@ fn dxc() -> PathBuf {
 /// One file compiled; written beside the output and renamed, so a reader
 /// never sees half a file, and on failure the old output stays.
 fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str) -> Result<(), String> {
+    compile_opt(dxc, from, to, profile, "-O3")
+}
+
+fn compile_opt(dxc: &Path, from: &Path, to: &Path, profile: &str, opt: &str) -> Result<(), String> {
+    if let Some(parent) = to.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
     let part = to.with_extension("dxil.part");
     let run = Command::new(dxc)
-        .args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect"])
+        .args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", opt, "-Qstrip_reflect"])
         .arg(from)
         .arg("-Fo")
         .arg(&part)
@@ -240,11 +247,20 @@ fn replacements() {
             continue;
         }
         let to = out.join(format!("{name}.dxil"));
-        if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
-            continue;
-        }
-        if let Err(e) = compile(compiler.get_or_insert_with(dxc), path, &to, profile) {
+        if !modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include)
+            && let Err(e) = compile(compiler.get_or_insert_with(dxc), path, &to, profile)
+        {
             failed.push(e);
+        }
+        // Build the NVIDIA Blackwell -Od sidecar for CS_ShadowRenderTiledCascades
+        // so RTX 50 drivers avoid ptxas OOM and pixelated/black shadow corruption.
+        if name == "191ecaed66eea3b1.compute" {
+            let od_to = out.join("nvidia-od").join("191ecaed66eea3b1.compute.dxil");
+            if !modified(&od_to).is_some_and(|made| Some(made) >= from && Some(made) >= include)
+                && let Err(e) = compile_opt(compiler.get_or_insert_with(dxc), path, &od_to, profile, "-Od")
+            {
+                failed.push(e);
+            }
         }
     }
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
@@ -263,6 +279,15 @@ fn embed(out: &Path) {
         .filter(|p| matches!(p.extension().and_then(|e| e.to_str()), Some("dxil" | "views" | "interface")))
         .filter_map(|p| Some((p.file_name()?.to_str()?.to_owned(), p)))
         .collect();
+    let od_dir = out.join("nvidia-od");
+    for entry in std::fs::read_dir(&od_dir).into_iter().flatten().flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|e| e.to_str()) == Some("dxil")
+            && let Some(file_name) = p.file_name().and_then(|s| s.to_str())
+        {
+            names.push((format!("nvidia-od/{file_name}"), p));
+        }
+    }
     names.sort();
     let mut code = String::from("pub static FILES: &[(&str, &[u8])] = &[\n");
     for (name, path) in &names {

@@ -51,6 +51,9 @@ fn unpack() -> Result<PathBuf, String> {
 fn write_files(dir: &Path, files: &[(&str, &[u8])]) -> Result<(), String> {
     for (name, bytes) in files {
         let to = dir.join(name);
+        if let Some(parent) = to.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
         if std::fs::read(&to).is_ok_and(|have| have == *bytes) {
             continue;
         }

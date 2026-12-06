@@ -13,6 +13,14 @@ names another. The mechanism, the folder's lookup and what it checks: `crates/da
   `main`).
 - Nothing derived from the title's files goes in this folder beyond what the HLSL itself states.
 
+## The `nvidia-od` subfolder
+
+Some replacements have a version for NVIDIA Blackwell GPUs (RTX 50) compiled with `-Od`, so the RTX 50
+drivers avoid ptxas OOM and pixelated/black shadow corruption. The build compiles it from the same HLSL
+source into `target/shader-replace/nvidia-od/` (`apps/darner/build.rs`). At runtime, when the host
+adapter is Blackwell (`crate::host::is_nvidia_blackwell`), that container replaces the regular one for
+the program; on any other GPU it is ignored. The "shader replacements" line counts it as `nvidia_od`.
+
 ## The one rule: you replace the code, not the interface
 
 The translation of the program still runs, and the host builds its root signature, fills its user data and
