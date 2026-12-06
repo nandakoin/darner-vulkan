@@ -20,6 +20,7 @@ mod mips;
 mod nvprofile;
 mod pieces;
 mod play;
+mod play_log;
 mod preload;
 mod run;
 mod shader;

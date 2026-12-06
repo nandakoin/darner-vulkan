@@ -165,6 +165,8 @@ fn home() -> Result<PathBuf> {
 /// `darner play`: one run at a time, the start prepared, the title run. An
 /// error of a start by double click stays on screen until Enter.
 pub(crate) fn start(o: &Play, bare: bool) -> Result<()> {
+    // The run's log in `<data>\logs` as well as on the console (`play_log.rs`).
+    crate::play_log::start();
     // The preload window before the title (`preload.rs`), in place of the
     // layer's hold at the title's menu.
     crate::preload::ask();

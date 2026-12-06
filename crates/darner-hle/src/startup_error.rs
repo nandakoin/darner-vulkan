@@ -18,7 +18,7 @@ pub fn record(error: &dyn std::fmt::Display, version: &str) {
     let write = || -> std::io::Result<PathBuf> {
         let home = crate::log_zip::home()
             .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no data folder (DARNER_DATA_DIR, LOCALAPPDATA)"))?;
-        let log = log_file(&home.join("logs"))?;
+        let log = log_file(&home.join("logs"), PREFIX)?;
         std::fs::write(&log, format!("# version={version}\r\nError preparing to run the title: {error}\r\n"))?;
         Ok(log)
     };
@@ -28,10 +28,19 @@ pub fn record(error: &dyn std::fmt::Display, version: &str) {
     }
 }
 
-/// A new log file's name under `logs`, the [`KEPT`] newest of ours kept (the
-/// oldest removed first). The process id is part of it: two starts in one
-/// second have different names.
-fn log_file(logs: &Path) -> std::io::Result<PathBuf> {
+/// A new log for a run of `darner play` in `<data>\logs`
+/// (`darner-play-<date>-<time>-<pid>.log`, the [`KEPT`] newest kept), where
+/// the logs zip finds it: the folder made, the file not.
+pub fn play_log() -> std::io::Result<PathBuf> {
+    let home = crate::log_zip::home()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no data folder (DARNER_DATA_DIR, LOCALAPPDATA)"))?;
+    log_file(&home.join("logs"), "darner-play-")
+}
+
+/// A new log file's name under `logs` starting `prefix`, the [`KEPT`] newest
+/// of those kept (the oldest removed first). The process id is part of it:
+/// two starts in one second have different names.
+fn log_file(logs: &Path, prefix: &str) -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(logs)?;
     let mut old: Vec<(String, PathBuf)> = std::fs::read_dir(logs)
         .into_iter()
@@ -39,7 +48,7 @@ fn log_file(logs: &Path) -> std::io::Result<PathBuf> {
         .flatten()
         .filter_map(|e| {
             let name = e.file_name().to_string_lossy().into_owned();
-            let stamp = name.strip_prefix(PREFIX)?.to_owned();
+            let stamp = name.strip_prefix(prefix)?.to_owned();
             Some((stamp, e.path()))
         })
         .collect();
@@ -47,7 +56,7 @@ fn log_file(logs: &Path) -> std::io::Result<PathBuf> {
     for (_, gone) in old.iter().rev().skip(KEPT - 1) {
         let _ = std::fs::remove_file(gone);
     }
-    Ok(logs.join(format!("{PREFIX}{}-{}.log", stamp(), std::process::id())))
+    Ok(logs.join(format!("{prefix}{}-{}.log", stamp(), std::process::id())))
 }
 
 /// The local time as it sorts in a name: `20261205-143012`.
