@@ -22,6 +22,8 @@ use windows::core::{Interface, PCWSTR, w};
 use crate::askwhy::{Ask, Who};
 use crate::hostmem::Pool;
 
+mod badge;
+
 /// Resource states without the console's own bits (compression hints from
 /// bit 25 up), which the host rejects.
 pub(crate) fn pc_state(state: u32) -> u32 {
@@ -12083,6 +12085,8 @@ struct Presenter {
     /// The colour space the swap chain shows (`crate::hdr`): the SDR one
     /// unless HDR output is on.
     color_space: DXGI_COLOR_SPACE_TYPE,
+    /// The top-right shader compiling badge (while pipelines are made).
+    badge: badge::Badge,
 }
 
 /// The profiler's plots (`darner_tracy`), at each present: the frame's
@@ -12805,6 +12809,7 @@ impl Host {
             // The layer's panel over the frame, if one shows.
             let overlay =
                 if crate::overlay::shown() { crate::overlay::record(self, list, &back, format, width, height) } else { None };
+            p.badge.draw(self, copy, &back, (width, height), format);
             #[cfg(feature = "diagnostics")]
             let probe = if slot.is_some() { None } else { crate::capture::probe(&self.device, list, texture) };
             // Diagnostics: rows for the pass recorder's flash detector.
@@ -12929,6 +12934,7 @@ impl Host {
                 hwnd,
                 meter: Meter::new(),
                 color_space: crate::hdr::new_swap_chain(),
+                badge: badge::Badge::new(),
             })
         }
     }
