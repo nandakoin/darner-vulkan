@@ -206,31 +206,32 @@ const FATAL: [i32; 6] = [
 /// a spin loop around them works with mwaitx as a yield.
 unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
     // SAFETY: the system passes valid exception pointers; the faulting
-    // instruction's bytes are readable, as the CPU just fetched them.
+    // instruction's bytes are readable within its page, as the CPU just fetched them.
     unsafe {
         let record = &*(*info).ExceptionRecord;
         let context = &mut *(*info).ContextRecord;
         if record.ExceptionCode != EXCEPTION_ILLEGAL_INSTRUCTION {
             return false;
         }
+        // Only bytes inside the faulting instruction's page are read: the next page may
+        // not be mapped.
         let code = context.Rip as *const u8;
-        match code.cast::<[u8; 3]>().read_unaligned() {
-            [0x0f, 0x01, 0xfc] => ((context.Rax & !63) as *mut u8).write_bytes(0, 64),
-            [0x0f, 0x01, 0xfa] => {}
-            [0x0f, 0x01, 0xfb] => std::thread::yield_now(),
+        let room = 0x1000 - (context.Rip as usize & 0xfff);
+        let mut bytes = [0u8; 32];
+        let n = room.min(bytes.len());
+        std::ptr::copy_nonoverlapping(code, bytes.as_mut_ptr(), n);
+        let bytes = &bytes[..n];
+        match bytes.get(..3) {
+            Some([0x0f, 0x01, 0xfc]) => ((context.Rax & !63) as *mut u8).write_bytes(0, 64),
+            Some([0x0f, 0x01, 0xfa]) => {}
+            Some([0x0f, 0x01, 0xfb]) => std::thread::yield_now(),
             _ => {
-                // Only bytes inside the faulting instruction's page are read: the next page may
-                // not be mapped.
-                let room = 0x1000 - (context.Rip as usize & 0xfff);
-                let mut bytes = [0u8; 32];
-                let n = room.min(bytes.len());
-                std::ptr::copy_nonoverlapping(code, bytes.as_mut_ptr(), n);
-                if let Some(pass) = clwb_loop(&bytes[..n]) {
+                if let Some(pass) = clwb_loop(bytes) {
                     // A whole write-back loop in one exception (see `clwb_loop`).
                     let limit = *gpr(context, pass.limit);
                     let base = gpr(context, pass.base);
                     *base = if *base <= limit {
-                        base.wrapping_add(((limit - *base) / 64 + 1) * 64)
+                        base.wrapping_add(((limit - *base) / 64 + 1).wrapping_mul(64))
                     } else {
                         base.wrapping_add(64)
                     };
@@ -239,14 +240,12 @@ unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
                     context.Rip += pass.len as u64;
                     return true;
                 }
-                if n >= 15
-                    && let Some(len) = clwb_len(bytes[..15].try_into().unwrap_or([0; 15]))
-                {
+                if let Some(len) = clwb_len(bytes) {
                     // A write-back hint: the PC's memory is coherent, so it has nothing to do.
                     context.Rip += len as u64;
                     return true;
                 }
-                let Some(len) = sse4a(code, &mut context.Anonymous.FltSave.XmmRegisters) else {
+                let Some(len) = sse4a(bytes, &mut context.Anonymous.FltSave.XmmRegisters) else {
                     return false;
                 };
                 context.Rip += len as u64;
@@ -260,12 +259,15 @@ unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
 
 /// `clwb m8` (`66 [rex] 0f ae /6`, a memory operand), which Intel CPUs before
 /// Ice Lake lack: its length, or `None` for any other instruction.
-fn clwb_len(code: [u8; 15]) -> Option<usize> {
-    let at = if code[1] & 0xf0 == 0x40 { 2 } else { 1 };
-    if code[0] != 0x66 || code[at] != 0x0f || code[at + 1] != 0xae {
+fn clwb_len(code: &[u8]) -> Option<usize> {
+    if *code.first()? != 0x66 {
         return None;
     }
-    let modrm = code[at + 2];
+    let at = if *code.get(1)? & 0xf0 == 0x40 { 2 } else { 1 };
+    if code.get(at..at + 2)? != [0x0f, 0xae] {
+        return None;
+    }
+    let modrm = *code.get(at + 2)?;
     let (mode, rm) = (modrm >> 6, modrm & 7);
     if mode == 3 || (modrm >> 3) & 7 != 6 {
         return None;
@@ -273,7 +275,7 @@ fn clwb_len(code: [u8; 15]) -> Option<usize> {
     let mut len = at + 3;
     let mut base = rm;
     if rm == 4 {
-        base = code[len] & 7;
+        base = *code.get(len)? & 7;
         len += 1;
     }
     len += match mode {
@@ -282,7 +284,7 @@ fn clwb_len(code: [u8; 15]) -> Option<usize> {
         2 => 4,
         _ => 0,
     };
-    Some(len)
+    (len <= code.len()).then_some(len)
 }
 
 /// A `clwb` write-back loop as the title's compilers build it, one cache line a
@@ -379,32 +381,31 @@ const CMP_FLAGS: u32 = 0x8d5;
 
 /// SSE4a's `extrq`/`insertq` (register forms, the only ones there are) on
 /// the saved XMM registers; returns the instruction's length.
-unsafe fn sse4a(code: *const u8, xmm: &mut [M128A; 16]) -> Option<usize> {
-    // SAFETY: the caller's code bytes are readable up to the instruction's end.
-    let b = |i: usize| unsafe { code.add(i).read() };
-    let prefix = b(0);
-    let (rex, at) = if b(1) & 0xf0 == 0x40 {
-        (b(1), 2)
-    } else {
-        (0, 1)
-    };
-    if !matches!(prefix, 0x66 | 0xf2) || b(at) != 0x0f || !matches!(b(at + 1), 0x78 | 0x79) {
+fn sse4a(code: &[u8], xmm: &mut [M128A; 16]) -> Option<usize> {
+    let prefix = *code.first()?;
+    let b1 = *code.get(1)?;
+    let (rex, at) = if b1 & 0xf0 == 0x40 { (b1, 2) } else { (0, 1) };
+    let op = *code.get(at + 1)?;
+    if !matches!(prefix, 0x66 | 0xf2) || *code.get(at)? != 0x0f || !matches!(op, 0x78 | 0x79) {
         return None;
     }
-    let modrm = b(at + 2);
+    let modrm = *code.get(at + 2)?;
     if modrm >> 6 != 3 {
         return None;
     }
     let dst = usize::from((modrm >> 3) & 7 | (rex & 4) << 1);
     let src = usize::from(modrm & 7 | (rex & 1) << 3);
-    let immediate = b(at + 1) == 0x78;
+    let immediate = op == 0x78;
     let (fields, len) = if immediate {
-        ((b(at + 3), b(at + 4)), at + 5)
+        ((*code.get(at + 3)?, *code.get(at + 4)?), at + 5)
     } else {
         // extrq reads its fields from src's low half, insertq from its high.
         let f = if prefix == 0x66 { xmm[src].Low } else { xmm[src].High as u64 };
         ((f as u8, (f >> 8) as u8), at + 3)
     };
+    if len > code.len() {
+        return None;
+    }
     let (n, at_bit) = (u32::from(fields.0 & 63), u32::from(fields.1 & 63));
     let bits = if n == 0 { 64 } else { n };
     let mask = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
@@ -499,6 +500,33 @@ fn read_memory(at: u64, buf: &mut [u8]) -> bool {
     ok && read == buf.len()
 }
 
+fn read_u32(at: usize) -> Option<u32> {
+    let mut buf = [0u8; 4];
+    read_memory(at as u64, &mut buf).then(|| u32::from_le_bytes(buf))
+}
+
+fn read_usize(at: usize) -> Option<usize> {
+    let mut buf = [0u8; size_of::<usize>()];
+    read_memory(at as u64, &mut buf).then(|| usize::from_le_bytes(buf))
+}
+
+fn read_cstr(at: usize) -> Option<String> {
+    const MAX_LEN: usize = 256;
+    let mut bytes = Vec::new();
+    for offset in 0..MAX_LEN {
+        let addr = at.checked_add(offset)?;
+        let mut b = 0u8;
+        if !read_memory(addr as u64, std::slice::from_mut(&mut b)) {
+            return None;
+        }
+        if b == 0 {
+            return Some(String::from_utf8_lossy(&bytes).into_owned());
+        }
+        bytes.push(b);
+    }
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 /// The label for the instruction bytes a report gives for this exception,
 /// if it gives them: a refused instruction's, or a breakpoint's (an `int3`
 /// and what follows it tell an assertion from padding).
@@ -517,40 +545,52 @@ const CPP_MAGIC: usize = 0x1993_0520;
 /// What a C++ throw threw: the decorated name of its type, then its value
 /// where that names the cause (an integer, e.g. an HRESULT; a standard
 /// exception's message).
-///
-/// # Safety
-/// `p` are the parameters of a live MSVC throw (`p[0]` the magic).
-unsafe fn thrown(p: &[usize]) -> String {
-    // SAFETY: the throw's ThrowInfo, its RVAs relative to `p[3]`: catchable
-    // type array at +12 (count, then type RVAs), each type's descriptor at
-    // +4, whose decorated name starts at +16; the object is at `p[1]`.
-    unsafe {
-        let rva = |at: usize| (at as *const u32).read_unaligned() as usize;
-        let types = p[3] + rva(p[2] + 12);
-        let name = |i: usize| {
-            let descriptor = p[3] + rva(p[3] + rva(types + 4 + 4 * i) + 4);
-            std::ffi::CStr::from_ptr((descriptor + 16) as *const std::ffi::c_char)
-                .to_string_lossy()
-        };
-        let first = name(0);
-        let value = match &*first {
-            // int, unsigned, long (HRESULT), unsigned long
-            ".H" | ".I" | ".J" | ".K" if p[1] != 0 => {
-                format!(" = {:#010x}", (p[1] as *const u32).read_unaligned())
-            }
-            // std::exception keeps its message after the table pointer.
-            _ if (0..rva(types)).any(|i| name(i) == ".?AVexception@std@@") => {
-                let message = (p[1] as *const *const std::ffi::c_char).add(1).read();
-                if message.is_null() {
-                    String::new()
-                } else {
-                    format!(": {}", std::ffi::CStr::from_ptr(message).to_string_lossy())
-                }
-            }
-            _ => String::new(),
-        };
-        format!("{first}{value}")
+fn thrown(p: &[usize]) -> String {
+    thrown_inner(p).unwrap_or_else(|| "unknown".into())
+}
+
+fn thrown_inner(p: &[usize]) -> Option<String> {
+    if p.len() < 4 || p[2] == 0 {
+        return None;
     }
+    // ThrowInfo's RVAs are relative to `p[3]`: catchable type array at +12
+    // (count, then type RVAs), each type's descriptor at +4, whose decorated
+    // name starts at +16; the object is at `p[1]`.
+    let types_rva = read_u32(p[2].checked_add(12)?)? as usize;
+    let types = p[3].checked_add(types_rva)?;
+    let count = read_u32(types)? as usize;
+    if count == 0 {
+        return None;
+    }
+    let name = |i: usize| -> Option<String> {
+        let slot = types.checked_add(4)?.checked_add(i.checked_mul(4)?)?;
+        let ct_rva = read_u32(slot)? as usize;
+        let ct = p[3].checked_add(ct_rva)?;
+        let td_rva = read_u32(ct.checked_add(4)?)? as usize;
+        let descriptor = p[3].checked_add(td_rva)?;
+        read_cstr(descriptor.checked_add(16)?)
+    };
+    let first = name(0)?;
+    let value = match &*first {
+        // int, unsigned, long (HRESULT), unsigned long
+        ".H" | ".I" | ".J" | ".K" if p[1] != 0 => {
+            read_u32(p[1]).map_or_else(String::new, |v| format!(" = {v:#010x}"))
+        }
+        // std::exception keeps its message after the table pointer.
+        _ if p[1] != 0
+            && (first == ".?AVexception@std@@"
+                || (1..count.min(64))
+                    .any(|i| name(i).as_deref() == Some(".?AVexception@std@@"))) =>
+        {
+            p[1].checked_add(size_of::<usize>())
+                .and_then(read_usize)
+                .filter(|&ptr| ptr != 0)
+                .and_then(read_cstr)
+                .map_or_else(String::new, |msg| format!(": {msg}"))
+        }
+        _ => String::new(),
+    };
+    Some(format!("{first}{value}"))
 }
 
 /// # Safety
@@ -569,8 +609,7 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         };
         format!(" ({kind} {:#x}: {})", p[1], memory_at(p[1]))
     } else if code == CPP_EXCEPTION && record.NumberParameters >= 4 && p[0] == CPP_MAGIC {
-        // SAFETY: a live MSVC throw.
-        format!(" (C++ {} thrown)", unsafe { thrown(&p) })
+        format!(" (C++ {} thrown)", thrown(&p))
     } else if let Some(label) = faulting_instruction_label(code)
         && let Some(bytes) = instruction_bytes(at)
     {
@@ -686,7 +725,7 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
     while frames.len() < MAX_FRAMES {
         // Stop where reading the stack would fault inside this handler.
         let rsp = context.Rsp as usize;
-        if rsp < low || rsp + 8 > high {
+        if rsp < low || rsp.checked_add(8).is_none_or(|end| end > high) {
             break;
         }
         let mut image = 0;
@@ -819,5 +858,152 @@ fn memory_at(address: usize) -> String {
     match module_of(address) {
         Some(module) if info.Type == MEM_IMAGE => format!("{protect}, in {module}"),
         _ => protect,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::mem::offset_of;
+
+    #[test]
+    fn unwind_into_stops_cleanly_when_rsp_near_usize_max() {
+        // SAFETY: zeroed CONTEXT is valid for test input.
+        let mut context: CONTEXT = unsafe { std::mem::zeroed() };
+        context.Rip = 0x1234_5678;
+        context.Rsp = u64::MAX - 4;
+
+        let mut frames = Vec::with_capacity(MAX_FRAMES);
+        unwind_into(context, 0, usize::MAX, &mut frames);
+        assert_eq!(frames, [0x1234_5678]);
+
+        context.Rsp = u64::MAX - 7;
+        frames.clear();
+        unwind_into(context, 0, usize::MAX, &mut frames);
+        assert_eq!(frames, [0x1234_5678]);
+    }
+
+    #[test]
+    fn clwb_len_and_sse4a_handle_short_page_tail_slices() {
+        // Empty and truncated prefixes must return None without panicking.
+        assert_eq!(clwb_len(&[]), None);
+        assert_eq!(clwb_len(&[0x66]), None);
+        assert_eq!(clwb_len(&[0x66, 0x0f]), None);
+        assert_eq!(clwb_len(&[0x66, 0x0f, 0xae]), None);
+        // Short 4-byte `clwb [rax]` near a page end (< 15 bytes) must decode.
+        assert_eq!(clwb_len(&[0x66, 0x0f, 0xae, 0x30]), Some(4));
+        // REX + `clwb [r8]` (5 bytes).
+        assert_eq!(clwb_len(&[0x66, 0x41, 0x0f, 0xae, 0x30]), Some(5));
+        // `clwb [rax + disp8]` truncated at 4 bytes -> None; complete 5 bytes -> Some(5).
+        assert_eq!(clwb_len(&[0x66, 0x0f, 0xae, 0x70]), None);
+        assert_eq!(clwb_len(&[0x66, 0x0f, 0xae, 0x70, 0x10]), Some(5));
+        // `clwb [rsp]` (SIB) truncated at 4 bytes -> None; complete 5 bytes -> Some(5).
+        assert_eq!(clwb_len(&[0x66, 0x0f, 0xae, 0x34]), None);
+        assert_eq!(clwb_len(&[0x66, 0x0f, 0xae, 0x34, 0x24]), Some(5));
+        // `clwb [rsp + disp32]` truncated at 8 bytes -> None; complete 9 bytes -> Some(9).
+        assert_eq!(clwb_len(&[0x66, 0x0f, 0xae, 0x34, 0x25, 0, 0, 0]), None);
+        assert_eq!(clwb_len(&[0x66, 0x0f, 0xae, 0x34, 0x25, 0, 0, 0, 0]), Some(9));
+
+        let mut xmm = [M128A { Low: 0, High: 0 }; 16];
+        // Truncated SSE4a slices must return None without mutating xmm.
+        assert_eq!(sse4a(&[], &mut xmm), None);
+        assert_eq!(sse4a(&[0x66], &mut xmm), None);
+        assert_eq!(sse4a(&[0x66, 0x0f], &mut xmm), None);
+        assert_eq!(sse4a(&[0x66, 0x0f, 0x78], &mut xmm), None);
+        assert_eq!(sse4a(&[0x66, 0x0f, 0x78, 0xc0], &mut xmm), None);
+        assert_eq!(sse4a(&[0x66, 0x0f, 0x78, 0xc0, 0x08], &mut xmm), None);
+
+        // Register `extrq xmm1, xmm0` (4 bytes): extract 8 bits at bit 4.
+        xmm[0].Low = 0x0408;
+        xmm[1].Low = 0x0ff0;
+        assert_eq!(sse4a(&[0x66, 0x0f, 0x79, 0xc8], &mut xmm), Some(4));
+        assert_eq!(xmm[1].Low, 0xff);
+
+        // Immediate `extrq xmm0, 8, 4` (6 bytes).
+        xmm[0].Low = 0x0ff0;
+        assert_eq!(sse4a(&[0x66, 0x0f, 0x78, 0xc0, 0x08, 0x04], &mut xmm), Some(6));
+        assert_eq!(xmm[0].Low, 0xff);
+
+        // Register `insertq xmm1, xmm0` (4 bytes): insert 8 bits at bit 8.
+        xmm[0] = M128A { Low: 0xab, High: 0x0808 };
+        xmm[1].Low = 0x0011_0022;
+        assert_eq!(sse4a(&[0xf2, 0x0f, 0x79, 0xc8], &mut xmm), Some(4));
+        assert_eq!(xmm[1].Low, 0x0011_ab22);
+    }
+
+    #[test]
+    fn thrown_handles_rethrow_and_invalid_pointers_safely() {
+        assert_eq!(thrown(&[]), "unknown");
+        assert_eq!(thrown(&[CPP_MAGIC, 0, 0]), "unknown");
+        // Rethrow (`p[2] == 0`).
+        assert_eq!(thrown(&[CPP_MAGIC, 0, 0, 0]), "unknown");
+        // Bogus unreadable ThrowInfo pointer.
+        assert_eq!(thrown(&[CPP_MAGIC, 0x1000, 0x1000, 0]), "unknown");
+
+        #[repr(C)]
+        struct MockThrow {
+            throw_info: [u32; 4],
+            catchable_array: [u32; 3],
+            ct0: [u32; 2],
+            ct1: [u32; 2],
+            td0: [u8; 48],
+            td1: [u8; 48],
+        }
+
+        let mut mock = MockThrow {
+            throw_info: [0, 0, 0, offset_of!(MockThrow, catchable_array) as u32],
+            catchable_array: [
+                0,
+                offset_of!(MockThrow, ct0) as u32,
+                offset_of!(MockThrow, ct1) as u32,
+            ],
+            ct0: [0, offset_of!(MockThrow, td0) as u32],
+            ct1: [0, offset_of!(MockThrow, td1) as u32],
+            td0: [0; 48],
+            td1: [0; 48],
+        };
+        let base = (&raw const mock) as usize;
+        let throw_info = base + offset_of!(MockThrow, throw_info);
+
+        // Zero catchable types -> "unknown".
+        assert_eq!(thrown(&[CPP_MAGIC, 0, throw_info, base]), "unknown");
+
+        // Integer throw (`.H`).
+        mock.catchable_array[0] = 1;
+        mock.td0[16..19].copy_from_slice(b".H\0");
+        let int_val: u32 = 0x1234_5678;
+        assert_eq!(
+            thrown(&[CPP_MAGIC, (&raw const int_val) as usize, throw_info, base]),
+            ".H = 0x12345678"
+        );
+        // Bogus object pointer still reports the type safely.
+        assert_eq!(thrown(&[CPP_MAGIC, 0x1000, throw_info, base]), ".H");
+
+        // `std::exception` subclass with valid, null, and unreadable `what()` pointers.
+        #[repr(C)]
+        struct MockStdException {
+            vptr: usize,
+            what: usize,
+        }
+        let runtime_err = b".?AVruntime_error@std@@\0";
+        let std_exc = b".?AVexception@std@@\0";
+        mock.catchable_array[0] = 2;
+        mock.td0[16..16 + runtime_err.len()].copy_from_slice(runtime_err);
+        mock.td1[16..16 + std_exc.len()].copy_from_slice(std_exc);
+
+        let exc = MockStdException {
+            vptr: 0,
+            what: c"boom".as_ptr() as usize,
+        };
+        assert_eq!(
+            thrown(&[CPP_MAGIC, (&raw const exc) as usize, throw_info, base]),
+            ".?AVruntime_error@std@@: boom"
+        );
+        assert_eq!(thrown(&[CPP_MAGIC, 0, throw_info, base]), ".?AVruntime_error@std@@");
+        let bad_exc = MockStdException { vptr: 0, what: 0x1000 };
+        assert_eq!(
+            thrown(&[CPP_MAGIC, (&raw const bad_exc) as usize, throw_info, base]),
+            ".?AVruntime_error@std@@"
+        );
     }
 }
