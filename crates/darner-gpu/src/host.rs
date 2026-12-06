@@ -3775,15 +3775,18 @@ fn flagged_pieces(flags: &[(usize, u32, bool)]) -> std::collections::HashSet<(us
 }
 
 /// The most host lists in the air before the submitting thread waits for
-/// fewer (128 stopped the submitting thread twice a frame for 92-103 ms in
-/// all while the card stood idle 64-113 ms a frame, in three runs;
-/// 32 settled the flights three times a
-/// frame in one run and 64 still 1.3-1.7 times in another, with 12,919 tables
-/// asked and none refused; watch "tables asked, N refused"): their dynamic
-/// descriptor slots, upload
-/// memory and scratch chunks are held until then, and a frame's lists held
-/// all at once ran the slots out before.
-const LATE_MOST: usize = 256;
+/// fewer (`DARNER_LATE_MOST`, default 512, clamped to 1..=1024).
+const LATE_MOST_DEFAULT: usize = 512;
+
+fn late_most() -> usize {
+    static VALUE: OnceLock<usize> = OnceLock::new();
+    *VALUE.get_or_init(|| {
+        std::env::var("DARNER_LATE_MOST")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map_or(LATE_MOST_DEFAULT, |v| v.clamp(1, 1024))
+    })
+}
 
 /// Per host copy, the ranges a submission's shaders may write, as declared
 /// (address, end).
@@ -8659,14 +8662,15 @@ impl Host {
                 sent_at: sent.sent_at,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes, mark)| Late::Write(at, what, bytes, mark)));
-            *flying >= LATE_MOST
+            *flying >= late_most()
         };
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
         crate::submitzones::to(crate::submitzones::Place::Most);
         if most {
             // Until there are fewer, not until there are none.
-            relay_wait(WHY_MOST, |line| line.lists < LATE_MOST);
+            let limit = late_most();
+            relay_wait(WHY_MOST, |line| line.lists < limit);
         } else {
             LINE_MOVED.notify_one();
         }
@@ -10643,7 +10647,7 @@ impl HostList {
     /// `len` bytes of upload memory (256-byte aligned) until the list is
     /// reset: the host GPU address and the CPU pointer.
     pub(crate) fn scratch(&self, len: u64) -> Option<(u64, *mut u8)> {
-        self.scratch_at(len, false).map(|(_, gpu, data)| (gpu, data))
+        self.scratch_at(len, 256, false).map(|(_, gpu, data)| (gpu, data))
     }
 
     /// As [`Self::scratch`], for a view of the bytes: the buffer they are
@@ -10659,15 +10663,30 @@ impl HostList {
     /// takes a count of its own (`InterfaceRef::to_owned`).
     #[allow(clippy::type_complexity)]
     pub(crate) fn scratch_view(&self, len: u64) -> Option<(windows::core::InterfaceRef<'_, ID3D12Resource>, u64, u64, *mut u8)> {
-        let (place, gpu, data) = self.scratch_at(len, true)?;
+        let (place, gpu, data) = self.scratch_at(len, 256, true)?;
+        let (buffer, offset) = place?;
+        Some((buffer, offset, gpu, data))
+    }
+
+    /// As [`Self::scratch_view`], packed on 16-byte alignment for descriptor
+    /// table lists (`SLOT_TABLES`, read as 4-byte dwords through a raw SRV).
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn scratch_tables(&self, len: u64) -> Option<(windows::core::InterfaceRef<'_, ID3D12Resource>, u64, u64, *mut u8)> {
+        let (place, gpu, data) = self.scratch_at(len, 16, true)?;
         let (buffer, offset) = place?;
         Some((buffer, offset, gpu, data))
     }
 
     /// [`Self::scratch`]; with `place`, also the buffer, lent as
-    /// [`Self::scratch_view`] says, and the offset in it.
+    /// [`Self::scratch_view`] says, and the offset in it. `align` is a power
+    /// of two (256 for constant/vertex views, 16 for raw table lists).
     #[allow(clippy::type_complexity)]
-    fn scratch_at(&self, len: u64, place: bool) -> Option<(Option<(windows::core::InterfaceRef<'_, ID3D12Resource>, u64)>, u64, *mut u8)> {
+    fn scratch_at(
+        &self,
+        len: u64,
+        align: u64,
+        place: bool,
+    ) -> Option<(Option<(windows::core::InterfaceRef<'_, ID3D12Resource>, u64)>, u64, *mut u8)> {
         // SAFETY: a buffer the list holds until its reset or release, which
         // a recording call that borrows the list does not see happen
         // ([`Self::scratch_view`]).
@@ -10676,19 +10695,20 @@ impl HostList {
         };
         let host = host()?;
         let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
-        let len = len.max(1).next_multiple_of(256);
+        let len = len.max(1).next_multiple_of(align);
         if len > SCRATCH_CHUNK {
-            let (buffer, data) = scratch_buffer(host, len)?;
-            name(&buffer, || format!("list scratch {len:#x}"));
+            let alloc = len.next_multiple_of(256);
+            let (buffer, data) = scratch_buffer(host, alloc)?;
+            name(&buffer, || format!("list scratch {alloc:#x}"));
             // SAFETY: a live buffer.
             let gpu = unsafe { buffer.GetGPUVirtualAddress() };
             let place = place.then(|| (lent(&buffer), 0));
-            self.deferred().hold_upload(buffer, len);
+            self.deferred().hold_upload(buffer, alloc);
             return Some((place, gpu, data));
         }
         // The chunk in use while `len` fits in what is left of it, else the
         // next one (a list's first chunk may be a small one).
-        while s.current < s.chunks.len() && s.used + len > s.chunks[s.current].1 {
+        while s.current < s.chunks.len() && s.used.next_multiple_of(align) + len > s.chunks[s.current].1 {
             (s.current, s.used) = (s.current + 1, 0);
         }
         if s.current == s.chunks.len() {
@@ -10702,8 +10722,8 @@ impl HostList {
             s.used = 0;
         }
         let (data, gpu) = (s.chunks[s.current].0.data, s.chunks[s.current].0.gpu);
-        let at = s.used;
-        s.used += len;
+        let at = s.used.next_multiple_of(align);
+        s.used = at + len;
         let place = place.then(|| (lent(&s.chunks[s.current].0.buffer), at));
         Some((place, gpu + at, (data + at as usize) as *mut u8))
     }
@@ -10777,7 +10797,6 @@ impl HostList {
     /// atomics, at least two in a row for every clamp; in mapped memory on
     /// a card of its own each of them crosses the bus.
     fn make_card_budget(&self) -> Option<ID3D12Resource> {
-        self.list.cast::<ID3D12GraphicsCommandList2>().ok()?;
         let buffer = host()?.uav_buffer(Pool::Bind, 256)?;
         name(&buffer, || "indirect budget".to_owned());
         Some(buffer)
@@ -10787,9 +10806,6 @@ impl HostList {
     /// copy of the budget: common, written as a copy, then left for
     /// unordered access until the list closes ([`HostList::card_budget_out`]).
     fn zero_card_budget(&self, card: &ID3D12Resource) {
-        let Ok(list2) = self.list.cast::<ID3D12GraphicsCommandList2>() else {
-            return;
-        };
         // SAFETY: a live buffer.
         let at = unsafe { card.GetGPUVirtualAddress() };
         let zeros = [0u64, 4, 8, 12, 16, 20, 24, 28, 32, 36].map(|offset| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
@@ -10804,7 +10820,7 @@ impl HostList {
                 D3D12_RESOURCE_STATE_COMMON,
                 D3D12_RESOURCE_STATE_COPY_DEST,
             )]);
-            list2.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
+            self.list7.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
             self.list.ResourceBarrier(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_DEST,
@@ -10977,6 +10993,28 @@ impl HostList {
     #[cfg(feature = "diagnostics")]
     pub(crate) fn holds_copy(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> bool {
         self.deferred().copies_held.contains_key(&(std::sync::Arc::as_ptr(shadow) as usize))
+    }
+
+    /// Keeps `pso` and `root` alive until the list is reset and notes `name`
+    /// the first time `pso` is seen on this list, under a single `deferred`
+    /// lock on repeated binds.
+    pub(crate) fn keep_pipeline(&self, pso: &impl Interface, root: &impl Interface, name: &str) {
+        let new_pso = {
+            let mut deferred = self.deferred();
+            let new_pso = deferred.kept_ids.insert(pso.as_raw() as usize);
+            if new_pso && let Ok(object) = pso.cast::<windows::core::IUnknown>() {
+                deferred.kept.push(object);
+            }
+            if deferred.kept_ids.insert(root.as_raw() as usize)
+                && let Ok(object) = root.cast::<windows::core::IUnknown>()
+            {
+                deferred.kept.push(object);
+            }
+            new_pso
+        };
+        if new_pso {
+            self.used_pipeline(name);
+        }
     }
 
     /// Keeps `object` alive until the list is reset.

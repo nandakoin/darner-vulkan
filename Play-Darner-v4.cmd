@@ -2,7 +2,8 @@
 setlocal EnableExtensions DisableDelayedExpansion
 title Darner v4 (CNF Engine) - 1440p, DLSS Quality, Reflex Boost
 rem Branch "v4" on origin/post-merge (28a9b425, CNF engine + Darner player features)
-rem + post-merge PRs: #782/#781/#780 (preload key/no-warmup/eta), #774 (shader replace),
+rem + post-merge PRs: #793 (recording CPU / sharded HostHeap / TRACK_TLS / LATE_MOST=512 / layout_hdr),
+rem   #782/#781/#780 (preload key/no-warmup/eta), #774 (shader replace),
 rem   #778/#779 (RT group clamp + empty geom), #663 (discrete GPU), #787 (range allocator),
 rem   #789 p3/p4/p6 (bounded descriptor spin, stack heaps, sweep-with-flights, Blackwell 6x MFG),
 rem   #714 (XMA split locks), #712 (GPU hot paths), #702 (DSP conv), #701/#700 (32-lane shadows/water),
