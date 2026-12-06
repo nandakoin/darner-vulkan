@@ -26,8 +26,11 @@
 //! - `DARNER_UI_LAYOUT=0`: nothing here is done.
 //!
 //! The title stops at start (its assert, `int3` at `0x247AF2D`) with fewer
-//! than 1440 lines or a shape taller than 16:9 with these patches: such
-//! outputs (1920x1080, 1280x720) are left as CNF has them.
+//! than 1440 lines or a shape taller than 16:9 from `DARNER_ASPECT`. The
+//! title's own smaller 16:9 sizes from the `resolution` option (1920x1080,
+//! 1664x936, 1280x720) get the same layout as Series S has at its 1080p: left
+//! as CNF had them, the pool stayed sized for 3840x2160 targets and the title
+//! stopped at that assert at start.
 //!
 //! On Series S nothing above is done (its preset lays the interface out
 //! itself), but its UI memory pool is sized for its stock 1920x1080 output:
@@ -56,6 +59,10 @@ const STOCK_SDR_MODE: &str = "abfb5438d8153b6a0b8d08f33f4f0066e5383925b55aacc5f6
 const LISTED_MODES: [(u32, u32); 5] = [(1280, 720), (1664, 936), (1920, 1080), (2560, 1440), (3840, 2160)];
 const LEGACY_UI_WIDTH: u32 = 3840;
 const LEGACY_UI_HEIGHT: u32 = 2160;
+/// The title's listed 16:9 sizes below 1440 lines: from the `resolution`
+/// option they get Series S's layout with that output, as Series S has at
+/// 1920x1080.
+const SMALLER: [(u32, u32); 3] = [(1280, 720), (1664, 936), (1920, 1080)];
 /// The UI memory pool's size in the UI setup at `0x247AD10`: `mov ecx,
 /// 0x4000000`, the Series X value.
 const UI_POOL: usize = 0x0247_ad4a;
@@ -218,7 +225,7 @@ fn wanted() -> Option<(u32, u32)> {
     if output == (3840, 2160) {
         return None;
     }
-    if !starts(output) {
+    if !starts(output) && !(aspect.is_none() && SMALLER.contains(&output)) {
         if aspect.is_some() {
             println!("display        DARNER_ASPECT: {}x{} does not start; left out", output.0, output.1);
         }
