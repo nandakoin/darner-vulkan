@@ -10,7 +10,7 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, VecDeque, hash_map::Entry};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
@@ -522,9 +522,15 @@ fn status(block: *mut AsyncBlock) -> HRESULT {
     words(block).0.load(Ordering::Acquire) as u32 as i32
 }
 
-fn release(block: *mut AsyncBlock) {
+fn release_call(block: *mut AsyncBlock, call: &Arc<Call>) {
     // Unlocked before the provider runs: it may call back into us.
-    let removed = lock(&CALLS).remove(&(block as usize));
+    let removed = {
+        let mut calls = lock(&CALLS);
+        match calls.entry(block as usize) {
+            Entry::Occupied(entry) if Arc::ptr_eq(entry.get(), call) => Some(entry.remove()),
+            _ => None,
+        }
+    };
     if let Some(call) = removed {
         call.provider(OP_CLEANUP, block, 0, std::ptr::null_mut());
     }
@@ -557,7 +563,7 @@ pub fn XAsyncBegin(
     // A failed begin fails the call, so the completion routine still runs.
     let hr = call.provider(OP_BEGIN, block, 0, std::ptr::null_mut());
     if hr < 0 {
-        XAsyncComplete(block, hr, 0);
+        complete_call(&call, block, hr, 0);
     }
     S_OK
 }
@@ -573,7 +579,7 @@ pub fn XAsyncSchedule(block: *mut AsyncBlock, delay_ms: u32) -> HRESULT {
             call.provider(OP_DO_WORK, block, 0, std::ptr::null_mut())
         };
         if hr != E_PENDING {
-            XAsyncComplete(block, hr, 0);
+            complete_call(&call, block, hr, 0);
         }
     }
     if block.is_null() || call(block).is_none() {
@@ -587,9 +593,9 @@ pub fn XAsyncSchedule(block: *mut AsyncBlock, delay_ms: u32) -> HRESULT {
     }
 }
 
-/// Records the result (the first one wins), wakes waiters and queues the
-/// completion routine on the block's completion port.
-pub fn XAsyncComplete(block: *mut AsyncBlock, result: HRESULT, required_size: usize) {
+/// Records the result for `call` (the first one wins), wakes waiters and
+/// queues the completion routine on the block's completion port.
+fn complete_call(call: &Arc<Call>, block: *mut AsyncBlock, result: HRESULT, required_size: usize) {
     extern "system" fn complete(block: *mut c_void, _canceled: bool) {
         let block = block.cast::<AsyncBlock>();
         // SAFETY: read before the status was published; see below.
@@ -597,7 +603,6 @@ pub fn XAsyncComplete(block: *mut AsyncBlock, result: HRESULT, required_size: us
             routine(block);
         }
     }
-    let Some(call) = call(block) else { return };
     if result == E_PENDING {
         return;
     }
@@ -611,7 +616,7 @@ pub fn XAsyncComplete(block: *mut AsyncBlock, result: HRESULT, required_size: us
     let (handle, routine) = unsafe { ((*block).queue, (*block).callback) };
     let (status, size) = words(block);
     if result < 0 || required_size == 0 {
-        release(block);
+        release_call(block, call);
     }
     size.store(required_size, Ordering::Release);
     status.store(result as u32 as usize, Ordering::Release);
@@ -624,6 +629,14 @@ pub fn XAsyncComplete(block: *mut AsyncBlock, result: HRESULT, required_size: us
             Some(queue) if queue.submit(COMPLETION, 0, task) == S_OK => {}
             _ => task.run(true),
         }
+    }
+}
+
+/// Records the result (the first one wins), wakes waiters and queues the
+/// completion routine on the block's completion port.
+pub fn XAsyncComplete(block: *mut AsyncBlock, result: HRESULT, required_size: usize) {
+    if let Some(call) = call(block) {
+        complete_call(&call, block, result, required_size);
     }
 }
 
@@ -657,7 +670,7 @@ pub fn XAsyncGetResultSize(block: *mut AsyncBlock, out: *mut usize) -> HRESULT {
 pub fn XAsyncCancel(block: *mut AsyncBlock) {
     if let Some(call) = call(block) {
         call.provider(OP_CANCEL, block, 0, std::ptr::null_mut());
-        XAsyncComplete(block, E_ABORT, 0);
+        complete_call(&call, block, E_ABORT, 0);
     }
 }
 
@@ -681,21 +694,25 @@ pub fn XAsyncGetResult(
         }
         return hr;
     }
-    let Some(call) = call(block) else {
-        return E_ILLEGAL_METHOD_CALL;
+    let call = {
+        let mut calls = lock(&CALLS);
+        let Entry::Occupied(entry) = calls.entry(block as usize) else {
+            return E_ILLEGAL_METHOD_CALL;
+        };
+        if entry.get().identity != identity as usize {
+            return E_INVALIDARG;
+        }
+        if buffer_size < size || buffer.is_null() {
+            return E_NOT_SUFFICIENT_BUFFER;
+        }
+        entry.remove()
     };
-    if call.identity != identity as usize {
-        return E_INVALIDARG;
-    }
-    if buffer_size < size || buffer.is_null() {
-        return E_NOT_SUFFICIENT_BUFFER;
-    }
     let hr = call.provider(OP_GET_RESULT, block, buffer_size, buffer);
     if !used.is_null() {
         // SAFETY: checked non-null.
         unsafe { used.write(size) };
     }
-    release(block);
+    call.provider(OP_CLEANUP, block, 0, std::ptr::null_mut());
     hr
 }
 
@@ -768,19 +785,30 @@ pub fn pending_with(
     identity: *const c_void,
     work: impl FnOnce() -> Result<Vec<u8>, HRESULT> + Send + 'static,
 ) -> HRESULT {
-    type Data = Mutex<(Option<Box<dyn FnOnce() -> Result<Vec<u8>, HRESULT> + Send>>, Vec<u8>)>;
+    type Data = Mutex<(
+        Option<Box<dyn FnOnce() -> Result<Vec<u8>, HRESULT> + Send>>,
+        Vec<u8>,
+    )>;
     extern "system" fn provider(op: u32, data: *const ProviderData) -> HRESULT {
-        // SAFETY: the runtime passes valid provider data; the context is the
-        // boxed state until cleanup frees it.
+        // SAFETY: the runtime passes valid provider data; the context is an
+        // `Arc<Data>` reference until cleanup drops it.
         let data = unsafe { &*data };
         let state = data.context.cast::<Data>();
         match op {
-            // SAFETY: boxed in `pending_with`; nothing runs after cleanup.
-            OP_CLEANUP => drop(unsafe { Box::from_raw(state) }),
+            // SAFETY: created via `Arc::into_raw` in `pending_with`; cleanup runs once.
+            OP_CLEANUP => drop(unsafe { Arc::from_raw(state) }),
             OP_BEGIN => {
-                // SAFETY: as above; cleanup waits for completion.
-                let work = unsafe { &*state }.lock().unwrap_or_else(|e| e.into_inner()).0.take();
-                let (block, state) = (data.block as usize, state as usize);
+                let Some(call) = call(data.block) else {
+                    return E_ABORT;
+                };
+                // SAFETY: `state` stays valid until `OP_CLEANUP`, which has not
+                // run while this call is active in `CALLS`.
+                let owned = unsafe {
+                    Arc::increment_strong_count(state);
+                    Arc::from_raw(state)
+                };
+                let work = lock(&owned).0.take();
+                let block = data.block as usize;
                 std::thread::spawn(move || {
                     darner_tracy::thread_name("xasync: asynchronous work");
                     // (Its completion can run the title's callback on this thread.)
@@ -791,16 +819,14 @@ pub fn pending_with(
                         Err(hr) => (*hr, 0),
                     };
                     if let Ok(bytes) = result {
-                        // SAFETY: the call is pending, so its state lives.
-                        let state = unsafe { &*(state as *const Data) };
-                        state.lock().unwrap_or_else(|e| e.into_inner()).1 = bytes;
+                        lock(&owned).1 = bytes;
                     }
-                    XAsyncComplete(block as *mut AsyncBlock, hr, len);
+                    complete_call(&call, block as *mut AsyncBlock, hr, len);
                 });
             }
             // SAFETY: as above; the runtime checked the buffer's size.
             OP_GET_RESULT => unsafe {
-                let state = (*state).lock().unwrap_or_else(|e| e.into_inner());
+                let state = lock(&*state);
                 data.buffer
                     .cast::<u8>()
                     .copy_from(state.1.as_ptr(), state.1.len());
@@ -809,12 +835,18 @@ pub fn pending_with(
         }
         S_OK
     }
-    let state: Box<Data> = Box::new(Mutex::new((Some(Box::new(work)), Vec::new())));
-    let context = Box::into_raw(state);
-    let hr = XAsyncBegin(block, context.cast(), identity, std::ptr::null(), Some(provider));
+    let state: Arc<Data> = Arc::new(Mutex::new((Some(Box::new(work)), Vec::new())));
+    let context = Arc::into_raw(state);
+    let hr = XAsyncBegin(
+        block,
+        context.cast_mut().cast(),
+        identity,
+        std::ptr::null(),
+        Some(provider),
+    );
     if hr < 0 {
         // SAFETY: refused before the call existed; still ours.
-        drop(unsafe { Box::from_raw(context) });
+        drop(unsafe { Arc::from_raw(context) });
     }
     hr
 }
@@ -1031,3 +1063,242 @@ static VTABLE: Methods<31> = Methods([
     m_check_thread as *const (),       // 0xe8
     missing::<30> as *const (),        // 0xf0
 ]);
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Barrier, mpsc};
+    use std::time::Instant;
+
+    use super::*;
+
+    fn empty_block() -> AsyncBlock {
+        AsyncBlock {
+            queue: std::ptr::null(),
+            context: std::ptr::null_mut(),
+            callback: None,
+            internal: [0; 4],
+        }
+    }
+
+    #[test]
+    fn pending_with_cancel_while_running_neither_uafs_nor_corrupts_reused_block() {
+        extern "system" fn noop_provider(_op: u32, _data: *const ProviderData) -> HRESULT {
+            S_OK
+        }
+
+        let mut block = empty_block();
+        let id1 = 0x1111usize as *const c_void;
+        let id2 = 0x2222usize as *const c_void;
+        let (started_tx, started_rx) = mpsc::channel();
+        let (unblock_tx, unblock_rx) = mpsc::channel();
+
+        let hr = pending_with(&raw mut block, id1, move || {
+            started_tx.send(()).unwrap();
+            unblock_rx.recv().unwrap();
+            Ok(vec![1, 2, 3, 4])
+        });
+        assert_eq!(hr, S_OK);
+        started_rx.recv().unwrap();
+
+        let first_call = call(&raw mut block).expect("first call should be active");
+        XAsyncCancel(&raw mut block);
+        assert_eq!(XAsyncGetStatus(&raw mut block, false), E_ABORT);
+        assert!(call(&raw mut block).is_none());
+
+        assert_eq!(
+            XAsyncBegin(
+                &raw mut block,
+                std::ptr::null_mut(),
+                id2,
+                std::ptr::null(),
+                Some(noop_provider),
+            ),
+            S_OK
+        );
+        assert_eq!(XAsyncGetStatus(&raw mut block, false), E_PENDING);
+
+        unblock_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Arc::strong_count(&first_call) > 1 {
+            assert!(
+                Instant::now() < deadline,
+                "worker thread did not drop first call in time"
+            );
+            std::thread::yield_now();
+        }
+
+        assert_eq!(XAsyncGetStatus(&raw mut block, false), E_PENDING);
+        let second_call = call(&raw mut block).expect("reused block call should remain active");
+        assert_eq!(second_call.identity, id2 as usize);
+
+        XAsyncCancel(&raw mut block);
+        assert_eq!(XAsyncGetStatus(&raw mut block, false), E_ABORT);
+        assert!(call(&raw mut block).is_none());
+    }
+
+    #[test]
+    fn pending_with_completes_and_delivers_payload() {
+        let mut block = empty_block();
+        let id = 0x3333usize as *const c_void;
+        let payload = vec![0x10, 0x20, 0x30, 0x40, 0x50];
+
+        let expected = payload.clone();
+        assert_eq!(pending_with(&raw mut block, id, move || Ok(expected)), S_OK);
+        assert_eq!(XAsyncGetStatus(&raw mut block, true), S_OK);
+
+        let mut size = 0;
+        assert_eq!(XAsyncGetResultSize(&raw mut block, &raw mut size), S_OK);
+        assert_eq!(size, payload.len());
+
+        let mut buf = vec![0u8; payload.len()];
+        let mut used = 0;
+        assert_eq!(
+            XAsyncGetResult(
+                &raw mut block,
+                id,
+                buf.len(),
+                buf.as_mut_ptr().cast(),
+                &raw mut used,
+            ),
+            S_OK
+        );
+        assert_eq!(used, payload.len());
+        assert_eq!(buf, payload);
+        assert!(call(&raw mut block).is_none());
+        assert_eq!(
+            XAsyncGetResult(
+                &raw mut block,
+                id,
+                buf.len(),
+                buf.as_mut_ptr().cast(),
+                &raw mut used,
+            ),
+            E_ILLEGAL_METHOD_CALL
+        );
+    }
+
+    #[test]
+    fn get_result_buffer_too_small_keeps_call_alive_and_concurrent_get_result_runs_once() {
+        struct Counters {
+            get_result: AtomicUsize,
+            cleanup: AtomicUsize,
+        }
+
+        const PAYLOAD: [u8; 8] = [0xAB; 8];
+
+        extern "system" fn provider(op: u32, data: *const ProviderData) -> HRESULT {
+            // SAFETY: `data` is passed by the runtime and `context` is `Arc<Counters>`.
+            let data = unsafe { &*data };
+            let counters = data.context.cast::<Counters>();
+            match op {
+                OP_BEGIN => XAsyncComplete(data.block, S_OK, PAYLOAD.len()),
+                OP_GET_RESULT => {
+                    // SAFETY: `counters` stays valid until `OP_CLEANUP`, which runs after this.
+                    unsafe { &*counters }
+                        .get_result
+                        .fetch_add(1, Ordering::SeqCst);
+                    // SAFETY: the runtime verified buffer length >= PAYLOAD.len().
+                    unsafe {
+                        data.buffer
+                            .cast::<u8>()
+                            .copy_from(PAYLOAD.as_ptr(), PAYLOAD.len());
+                    }
+                }
+                // SAFETY: `context` came from `Arc::into_raw`; cleanup runs once.
+                OP_CLEANUP => {
+                    let counters = unsafe { Arc::from_raw(counters) };
+                    counters.cleanup.fetch_add(1, Ordering::SeqCst);
+                }
+                _ => {}
+            }
+            S_OK
+        }
+
+        let counters = Arc::new(Counters {
+            get_result: AtomicUsize::new(0),
+            cleanup: AtomicUsize::new(0),
+        });
+        let mut block = empty_block();
+        let id = 0x4444usize as *const c_void;
+        let wrong_id = 0x5555usize as *const c_void;
+
+        assert_eq!(
+            XAsyncBegin(
+                &raw mut block,
+                Arc::into_raw(counters.clone()).cast_mut().cast(),
+                id,
+                std::ptr::null(),
+                Some(provider),
+            ),
+            S_OK
+        );
+
+        let mut full = [0u8; PAYLOAD.len()];
+        let mut small = [0u8; 4];
+        let mut used = 0;
+
+        assert_eq!(
+            XAsyncGetResult(
+                &raw mut block,
+                wrong_id,
+                full.len(),
+                full.as_mut_ptr().cast(),
+                &raw mut used,
+            ),
+            E_INVALIDARG
+        );
+        assert!(call(&raw mut block).is_some());
+
+        assert_eq!(
+            XAsyncGetResult(
+                &raw mut block,
+                id,
+                small.len(),
+                small.as_mut_ptr().cast(),
+                &raw mut used,
+            ),
+            E_NOT_SUFFICIENT_BUFFER
+        );
+        assert!(call(&raw mut block).is_some());
+        assert_eq!(counters.get_result.load(Ordering::SeqCst), 0);
+        assert_eq!(counters.cleanup.load(Ordering::SeqCst), 0);
+
+        const THREADS: usize = 4;
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let block_addr = (&raw mut block) as usize;
+        let id_addr = id as usize;
+        let handles: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; PAYLOAD.len()];
+                    let mut used = 0;
+                    barrier.wait();
+                    let hr = XAsyncGetResult(
+                        block_addr as *mut AsyncBlock,
+                        id_addr as *const c_void,
+                        buf.len(),
+                        buf.as_mut_ptr().cast(),
+                        &raw mut used,
+                    );
+                    (hr, used, buf)
+                })
+            })
+            .collect();
+
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let successes: Vec<_> = results.iter().filter(|(hr, _, _)| *hr == S_OK).collect();
+        let illegals: Vec<_> = results
+            .iter()
+            .filter(|(hr, _, _)| *hr == E_ILLEGAL_METHOD_CALL)
+            .collect();
+
+        assert_eq!(successes.len(), 1);
+        assert_eq!(illegals.len(), THREADS - 1);
+        assert_eq!(successes[0].1, PAYLOAD.len());
+        assert_eq!(successes[0].2, PAYLOAD);
+        assert_eq!(counters.get_result.load(Ordering::SeqCst), 1);
+        assert_eq!(counters.cleanup.load(Ordering::SeqCst), 1);
+        assert!(call(&raw mut block).is_none());
+    }
+}
