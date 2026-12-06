@@ -483,6 +483,8 @@ of F1 wins over the menu.
 | `DARNER_LOG` | The log's filter, e.g. `debug` |
 | `DARNER_D3D12_DRED` | `1`: Direct3D 12's device-removed data in the crash log after a device loss |
 | `DARNER_DLSS_LOG` | `1`: NVIDIA NGX's own log lines |
+| `DARNER_MEASURE_BASE_FRAMES` | `1`: log title presents and periodic cache sweep timings, with the corresponding targets enabled at `info`. The markers count base frames, before any generated frames are included. |
+| `DARNER_SWEEP_WITH_FLIGHTS` | `1`: trial the periodic cache sweep without waiting for all deferred GPU submissions. Off by default. |
 
 ## What this build is
 

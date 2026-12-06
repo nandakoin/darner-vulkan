@@ -723,6 +723,13 @@ fn sweep() {
     crate::shadow::let_go_idle();
 }
 
+/// One base-frame marker per title present and timing for the rare forced
+/// cache sweep. Off by default to avoid logging on the frame path.
+fn measure_pacing() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DARNER_MEASURE_BASE_FRAMES").is_some_and(|value| value == "1"))
+}
+
 /// The number of the last submission finished (waited for, or landed).
 pub(crate) fn finished() -> u64 {
     FINISHED.load(Ordering::Acquire)
@@ -8820,27 +8827,45 @@ impl Host {
         crate::submitzones::to(crate::submitzones::Place::Sweep);
         tick();
         let behind = late && flying();
-        // Before this submission counts as started: what the sweep lets go
-        // of is named by no list, and nothing runs now (behind flights the
-        // sweep waits for a submission that finds none in the air: there is
-        // one at every present).
+        // Sweep before this submission counts as started. Prefer a point
+        // at which no deferred submission is still in flight.
         static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         if !behind {
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
         } else if now_ms() > SWEPT.load(Ordering::Relaxed) + SWEEP_SETTLE_MS {
-            // With the present sent ahead nothing else brings a moment
-            // with nothing in the air: one is made for the sweep.
+            // Staged descriptors retire behind live list serials; loose
+            // windows kept by lists or slots are skipped and the rest retire
+            // behind the last started submission. As in larp 5b29228e, the
+            // periodic sweep can use those lifetimes without a GPU drain.
+            static WITH_FLIGHTS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let with_flights = *WITH_FLIGHTS.get_or_init(|| {
+                std::env::var_os("DARNER_SWEEP_WITH_FLIGHTS").is_some_and(|v| v == "1")
+            });
             #[cfg(feature = "diagnostics")]
-            let waiting = std::time::Instant::now();
-            self.settle(&mut submitted, WHY_SYNC);
-            #[cfg(feature = "diagnostics")]
-            {
-                READ_SETTLES[6].fetch_add(1, Ordering::Relaxed);
-                READ_SETTLES[7].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
+            let count_wait = !with_flights;
+            #[cfg(not(feature = "diagnostics"))]
+            let count_wait = false;
+            let measure = measure_pacing();
+            let waiting = (measure || count_wait).then(std::time::Instant::now);
+            if !with_flights {
+                self.settle(&mut submitted, WHY_SYNC);
+                #[cfg(feature = "diagnostics")]
+                {
+                    READ_SETTLES[6].fetch_add(1, Ordering::Relaxed);
+                    if let Some(waiting) = waiting {
+                        READ_SETTLES[7].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
+                    }
+                }
             }
+            let sweeping = measure.then(std::time::Instant::now);
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
+            if let (Some(waiting), Some(sweeping)) = (waiting, sweeping) {
+                tracing::info!(target: "darner_gpu::sweep_timing", with_flights,
+                    wait_us = sweeping.duration_since(waiting).as_micros() as u64,
+                    sweep_us = sweeping.elapsed().as_micros() as u64, "periodic cache sweep");
+            }
         }
         crate::submitzones::to(crate::submitzones::Place::Begin);
         let behind = late && flying();
@@ -12291,6 +12316,9 @@ impl Meter {
         let now = std::time::Instant::now();
         if let Some(before) = self.presented.replace(now) {
             self.intervals.push((now - before).as_micros().min(u128::from(u32::MAX)) as u32);
+        }
+        if measure_pacing() {
+            tracing::info!(target: "darner_gpu::base_present", "Base frame");
         }
         #[cfg(feature = "diagnostics")]
         tracing::trace!(target: "darner_gpu::frame", token = crate::frame::current(), "present: counted");

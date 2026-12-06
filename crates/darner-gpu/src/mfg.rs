@@ -34,6 +34,17 @@ static DECIDED: AtomicBool = AtomicBool::new(false);
 static OUTCOME: Mutex<String> = Mutex::new(String::new());
 /// The mod is loaded.
 static LOADED: AtomicBool = AtomicBool::new(false);
+/// Native six-times MFG was opted into on a GeForce RTX 50 at this start.
+static BLACKWELL_NATIVE: AtomicBool = AtomicBool::new(false);
+
+/// The maximum generated frames to offer for the current GPU and MFG choice.
+pub(crate) fn effective_max_generated(native_most: Option<u32>) -> u32 {
+    effective_max_generated_with(native_most, BLACKWELL_NATIVE.load(Relaxed))
+}
+
+fn effective_max_generated_with(native_most: Option<u32>, blackwell_native: bool) -> u32 {
+    if blackwell_native { 5 } else { native_most.unwrap_or(1).clamp(1, 3) }
+}
 
 /// The DLL's file name, as the mod's release names it.
 const DLL: &str = "MFGUnlocker.dll";
@@ -74,6 +85,17 @@ pub(crate) fn before_device() {
         said("Not loaded: the card's name could not be read.".to_owned());
         return;
     };
+    if ASKED.load(Relaxed) && geforce_rtx50(&card) {
+        if crate::dlssfg::asked_at_start() == 0 {
+            tracing::info!(card, "MFG Unlocker: native Blackwell MFG not enabled; DLSS frame generation was off at this start");
+            said("Not enabled: DLSS frame generation was off at this start; start again with DLSS frame generation on.".to_owned());
+            return;
+        }
+        BLACKWELL_NATIVE.store(true, Relaxed);
+        tracing::info!(card, "MFG Unlocker: native Blackwell multi-frame generation enabled (up to 6x)");
+        said(format!("Native Blackwell MFG enabled on {card}: up to 6x; no external DLL loaded."));
+        return;
+    }
     if forced && geforce_rtx40(&card) {
         tracing::info!(card, "MFG Unlocker: forced on a GeForce RTX 40 (DARNER_FORCE_MFG_RTX40=1)");
     } else if !older_rtx(&card) {
@@ -152,6 +174,11 @@ fn geforce_rtx40(name: &str) -> bool {
     rtx_generation(name).is_some_and(|(series, workstation)| !workstation && series == 40)
 }
 
+/// A GeForce RTX 50 card (Blackwell), where native MFG supports up to 6x.
+fn geforce_rtx50(name: &str) -> bool {
+    rtx_generation(name).is_some_and(|(series, workstation)| !workstation && series == 50)
+}
+
 /// A GeForce RTX of the 20 or 30 series ("NVIDIA GeForce RTX 3080", "... RTX
 /// 2060 SUPER"): DLSS runs, DLSS frame generation only with the mod. Not the
 /// workstation cards: an "RTX 2000 Ada Generation" runs it itself.
@@ -223,5 +250,19 @@ mod tests {
         assert!(!older_rtx("NVIDIA RTX A4500"));
         assert!(!older_rtx("Quadro RTX 5000"));
         assert!(!older_rtx("AMD Radeon RX 7900 XTX"));
+    }
+
+    #[test]
+    fn native_six_times_mfg_is_opt_in_for_blackwell() {
+        assert!(geforce_rtx50("NVIDIA GeForce RTX 5070 Ti"));
+        assert!(geforce_rtx50("NVIDIA GeForce RTX(TM) 5090"));
+        assert!(!geforce_rtx50("NVIDIA RTX PRO 5000 Blackwell"));
+        assert!(!geforce_rtx50("NVIDIA GeForce RTX 4080"));
+
+        assert_eq!(effective_max_generated_with(Some(3), false), 3);
+        assert_eq!(effective_max_generated_with(Some(5), false), 3);
+        assert_eq!(effective_max_generated_with(None, false), 1);
+        assert_eq!(effective_max_generated_with(Some(1), true), 5);
+        assert_eq!(effective_max_generated_with(Some(3), true), 5);
     }
 }

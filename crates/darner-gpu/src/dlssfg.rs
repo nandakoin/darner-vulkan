@@ -4,7 +4,7 @@
 //! the title's (none, or one, two or three: 2x to 4x) and by which
 //! generator are asked for at any time ([`ask`], [`ask_generator`], from the
 //! layer's settings: at the start and from its menu), within what the
-//! generator offers ([`offered`]: DLSS up to three, FSR one); off until
+//! generator offers ([`offered`]: DLSS up to five, FSR one); off until
 //! asked. Unless one is named, DLSS generates where NGX offers frame
 //! generation, else FSR where AMD's runtime does. Either generator works
 //! with either of the layer's upscalers: both answer the title's upscaler
@@ -98,8 +98,8 @@ use crate::object::This;
 /// `NVSDK_NGX_Feature_FrameGeneration`.
 const NGX_FEATURE_FRAME_GENERATION: i32 = 11;
 
-/// The most frames generated to one of the title's (a 4x rate).
-const MOST_GENERATED: u32 = 3;
+/// The most frames generated to one of the title's (a 6x rate).
+const MOST_GENERATED: u32 = 5;
 
 /// The state our input copies are in between the lists that use them.
 const INPUT_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -408,7 +408,7 @@ fn available_dlss() -> Result<u32, String> {
              {init_result:?}; the model nvngx_dlssg.dll is looked for in the model folder DARNER_DLSS_PATH)"
         ));
     }
-    Ok(most.unwrap_or(1).clamp(1, MOST_GENERATED))
+    Ok(crate::mfg::effective_max_generated(most).clamp(1, MOST_GENERATED))
 }
 
 /// The most frames FSR generates to one of the title's, or why it is not
