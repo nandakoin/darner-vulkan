@@ -1713,10 +1713,11 @@ fn block_counts() -> (u64, u64, u64, u64) {
 // Title view-heap slots that hold a structure view show, at the same host index, the host top
 // level at that view's address: for programs that pick their structure from the heap by an
 // index they read from memory. A top level's name is its card address and never changes, so
-// a slot shows our empty top level until the first build there has run ([`Remake`], once per
-// top level), and that address from then on; a build afterwards is in place and changes only
-// what the slot keeps ([`shown_built`]). (Before the first build the address holds no
-// structure D3D12 may trace; the title's window test leaves the view's address as it is.)
+// a slot shows our empty top level until the first build or copy there has run ([`Remake`],
+// once per top level), and that address from then on; a build or copy afterwards is in place
+// and changes only what the slot keeps ([`shown_built`]). (Before the first build or copy the
+// address holds no structure D3D12 may trace; the title's window test leaves the view's
+// address as it is.)
 
 /// A top level, as a heap slot shows it and keeps it: its buffer, the span of its bytes in a
 /// reserved block, and the bottom levels it holds.
@@ -1797,10 +1798,10 @@ pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> 
     Some(resource)
 }
 
-/// The top level at `dest` was built on `l` into `gpu` (its name), its bytes' span `span`: if
-/// the slots of `dest` do not show it yet (its first build), they show it once `l`'s
-/// submission has finished ([`Remake`]), the empty top level until then; else they keep what
-/// it holds now.
+/// The top level at `dest` was built (or copied) on `l` into `gpu` (its name), its bytes'
+/// span `span`: if the slots of `dest` do not show it yet (its first build or copy), they show
+/// it once `l`'s submission has finished ([`Remake`]), the empty top level until then; else
+/// they keep what it holds now.
 fn shown_built(
     l: &HostList,
     dest: u64,
@@ -2379,6 +2380,9 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         l.keep(&resource);
         keep_span(l, &from_span);
         keep_span(l, &span);
+        // A top level copied here: the heap slots of `dest` show it as they show a built one
+        // ([`shown_built`]), now that the copy is recorded.
+        let shown = top.then(|| (resource.clone(), span.clone(), holds.clone()));
         put(
             m,
             dest,
@@ -2398,6 +2402,9 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 updated,
             },
         );
+        if let Some((resource, span, holds)) = &shown {
+            shown_built(l, dest, resource, gpu, span, holds);
+        }
         C[C_COPIES].fetch_add(1, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         if top {
