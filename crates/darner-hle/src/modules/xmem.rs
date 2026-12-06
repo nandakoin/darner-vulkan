@@ -539,9 +539,9 @@ impl Placeholders {
 
     /// Forgets the placeholders known to meet `[base, base + len)`.
     fn forget(&mut self, base: usize, len: usize) {
-        let end = base + len;
+        let end = base.saturating_add(len);
         if let Some((&at, &size)) = self.0.range(..base).next_back()
-            && at + size > base
+            && at.saturating_add(size) > base
         {
             self.0.remove(&at);
         }
@@ -560,12 +560,12 @@ impl Placeholders {
 
     /// `[base, base + len)` was split out of the placeholder holding it.
     fn split(&mut self, base: usize, len: usize) {
-        let end = base + len;
+        let end = base.saturating_add(len);
         let holder = self
             .0
             .range(..=base)
             .next_back()
-            .map(|(&at, &size)| (at, at + size))
+            .map(|(&at, &size)| (at, at.saturating_add(size)))
             .filter(|&(_, past)| past >= end);
         self.one(base, len);
         if let Some((at, past)) = holder {
@@ -612,7 +612,7 @@ impl Physical {
     /// reservation it is mapped into.
     fn wanted(&self, address: usize) -> Option<usize> {
         let (&base, &len) = self.reservations.range(..=address).next_back()?;
-        (address < base + len).then(|| (address - base) / PAGE)
+        (address < base.saturating_add(len)).then(|| (address - base) / PAGE)
     }
 }
 
@@ -726,6 +726,22 @@ pub extern "system" fn XMemMapPhysicalPages(
     pages: *const usize,
 ) -> *mut c_void {
     let base = address as usize;
+    let Some(len) = n.checked_mul(PAGE) else {
+        tracing::warn!(
+            address = format_args!("{base:#x}"),
+            n,
+            "XMemMapPhysicalPages: page count overflow"
+        );
+        return std::ptr::null_mut();
+    };
+    if base.checked_add(len).is_none() {
+        tracing::warn!(
+            address = format_args!("{base:#x}"),
+            n,
+            "XMemMapPhysicalPages: address range overflow"
+        );
+        return std::ptr::null_mut();
+    }
     #[cfg(feature = "diagnostics")]
     count_change(n, !pages.is_null());
     let mut physical = physical();
@@ -761,10 +777,10 @@ pub extern "system" fn XMemMapPhysicalPages(
     // the range again; go on if it lies inside the range waited for, else
     // wait again over the union of the two. The lock order is then the
     // spans' wait before the table, never the table and then the wait.
-    let (from, to) = reach(&physical, base, n * PAGE);
+    let (from, to) = reach(&physical, base, len);
     let (from, to) = if pages.is_null() { (from, to) } else { joins(&physical, from, to) };
     let _changing = darner_gpu::title_memory_remapping(from, to - from);
-    unmap(&mut physical, base, n * PAGE);
+    unmap(&mut physical, base, len);
     if pages.is_null() {
         return address;
     }
@@ -845,33 +861,57 @@ fn count_change(n: usize, map: bool) {
 /// askers hold locks of `darner_gpu`'s and do not wait for one (a mapping
 /// call waits for the title memory's readers under the table's lock).
 fn mapped_pages(from: usize, to: usize, out: &mut Vec<(usize, [usize; 2])>) -> bool {
+    if from >= to {
+        return true;
+    }
     let physical = match PHYSICAL.try_lock() {
         Ok(physical) => physical,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => return false,
     };
+    mapped_pages_in(&physical, from, to, out);
+    true
+}
+
+fn mapped_pages_in(physical: &Physical, from: usize, to: usize, out: &mut Vec<(usize, [usize; 2])>) {
+    if from >= to {
+        return;
+    }
     let first = physical
         .views
         .range(..=from)
         .next_back()
-        .filter(|(base, (len, _))| **base + len > from)
+        .filter(|(base, (len, _))| base.saturating_add(*len) > from)
         .map_or(from, |(&base, _)| base);
     for (&base, (len, slice)) in physical.views.range(first..to) {
         let section = Arc::as_ptr(&slice.section) as usize;
-        let mut at = if base < from { base + (from - base).next_multiple_of(PAGE) } else { base };
-        while at < (base + len).min(to) {
+        let limit = base.saturating_add(*len).min(to);
+        let Some(mut at) = (if base < from {
+            (from - base)
+                .checked_next_multiple_of(PAGE)
+                .and_then(|off| base.checked_add(off))
+        } else {
+            Some(base)
+        }) else {
+            continue;
+        };
+        while at < limit {
             out.push((at, [section, slice.index + (at - base) / PAGE]));
-            at += PAGE;
+            let Some(next) = at.checked_add(PAGE) else {
+                break;
+            };
+            at = next;
         }
     }
-    true
 }
 
 /// Whether every page of `pages` is shown at `base` on, page after page, by
 /// the views mapped now: mapping them there again changes nothing.
 fn shown_already(physical: &Physical, base: usize, pages: &[usize]) -> bool {
     pages.iter().enumerate().all(|(k, page)| {
-        let at = base + k * PAGE;
+        let Some(at) = k.checked_mul(PAGE).and_then(|off| base.checked_add(off)) else {
+            return false;
+        };
         let Some(want) = physical.placed(*page) else {
             return false;
         };
@@ -879,11 +919,15 @@ fn shown_already(physical: &Physical, base: usize, pages: &[usize]) -> bool {
             .views
             .range(..=at)
             .next_back()
-            .filter(|(start, (size, _))| at < *start + size)
+            .filter(|(start, (size, _))| at < start.saturating_add(*size))
             .is_some_and(|(start, (_, slice))| {
                 Arc::ptr_eq(&slice.section, &want.section) && slice.index + (at - start) / PAGE == want.index
             })
     })
+}
+
+fn next_page_address(base: usize, count: usize) -> Option<usize> {
+    count.checked_mul(PAGE).and_then(|off| base.checked_add(off))
 }
 
 /// One page at each address; null `pages`, or a page number 0, unmaps
@@ -915,7 +959,11 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
         };
         let clear = |i: usize| pages.is_none_or(|p| p[i] == 0);
         let runs = (0..n)
-            .filter(|&i| i == 0 || addresses[i] as usize != addresses[i - 1] as usize + PAGE || clear(i) != clear(i - 1))
+            .filter(|&i| {
+                i == 0
+                    || next_page_address(addresses[i - 1] as usize, 1) != Some(addresses[i] as usize)
+                    || clear(i) != clear(i - 1)
+            })
             .count();
         darner_gpu::mapping_note(0, 1);
         darner_gpu::mapping_note(1, n as u64);
@@ -959,7 +1007,7 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
         let mut run = 1;
         while i + run < n
             && !shown[i + run]
-            && address(i + run) as usize == address(i) as usize + run * PAGE
+            && next_page_address(address(i) as usize, run) == Some(address(i + run) as usize)
             && clear(i + run) == clear(i)
         {
             run += 1;
@@ -1029,7 +1077,7 @@ fn map_joined(physical: &mut Physical, mut base: usize, mut len: usize, mut slic
 fn joins(physical: &Physical, from: usize, to: usize) -> (usize, usize) {
     let mut reach = (from, to);
     if let Some((&at, &(size, _))) = physical.views.range(..from).next_back()
-        && at + size == from
+        && at.checked_add(size) == Some(from)
         && size < VIEW_MOST
     {
         reach.0 = at;
@@ -1037,7 +1085,7 @@ fn joins(physical: &Physical, from: usize, to: usize) -> (usize, usize) {
     if let Some(&(size, _)) = physical.views.get(&to)
         && size < VIEW_MOST
     {
-        reach.1 = to + size;
+        reach.1 = to.saturating_add(size);
     }
     reach
 }
@@ -1266,12 +1314,14 @@ fn reach(physical: &Physical, base: usize, len: usize) -> (usize, usize) {
     // As `unmap` finds them: the view holding `base`, the last starting
     // inside (views do not overlap).
     if let Some((&at, &(size, _))) = physical.views.range(..=base).next_back()
-        && at + size > base
+        && at.saturating_add(size) > base
     {
-        reach = (at, end.max(at + size));
+        reach = (at, end.max(at.saturating_add(size)));
     }
-    if let Some((&at, &(size, _))) = physical.views.range(base + 1..end).next_back() {
-        reach.1 = reach.1.max(at + size);
+    if let Some(start) = base.checked_add(1).filter(|&start| start < end)
+        && let Some((&at, &(size, _))) = physical.views.range(start..end).next_back()
+    {
+        reach.1 = reach.1.max(at.saturating_add(size));
     }
     reach
 }
@@ -1285,35 +1335,38 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
     if len == 0 {
         return;
     }
-    let end = base + len;
+    let end = base.saturating_add(len);
     // Views do not overlap: the one holding `base`, then those starting
     // inside.
     let first = physical
         .views
         .range(..=base)
         .next_back()
-        .filter(|(at, (size, _))| *at + size > base)
+        .filter(|(at, (size, _))| at.saturating_add(*size) > base)
         .map(|(at, _)| *at);
-    let hit: Vec<usize> = first
+    let inside = base
+        .checked_add(1)
+        .filter(|&start| start < end)
         .into_iter()
-        .chain(physical.views.range(base + 1..end).map(|(at, _)| *at))
-        .collect();
+        .flat_map(|start| physical.views.range(start..end).map(|(at, _)| *at));
+    let hit: Vec<usize> = first.into_iter().chain(inside).collect();
     for at in hit {
         let Some((size, slice)) = physical.views.remove(&at) else {
             continue;
         };
+        let view_end = at.saturating_add(size);
         // The part that goes shows nothing from here on; the rest is mapped
         // again below at the same addresses and shows what it showed: the
         // GPU side gives up its guards there (the new views are read-write)
         // and is told nothing else, so that no page the title still uses
         // reads as gone for a moment (a placed texture looked at again).
-        let (gone, gone_end) = (at.max(base), (at + size).min(end));
+        let (gone, gone_end) = (at.max(base), view_end.min(end));
         darner_gpu::title_memory_remapped(gone, gone_end - gone);
         if at < gone {
             darner_gpu::title_memory_view_again(at, gone - at);
         }
-        if gone_end < at + size {
-            darner_gpu::title_memory_view_again(gone_end, at + size - gone_end);
+        if gone_end < view_end {
+            darner_gpu::title_memory_view_again(gone_end, view_end - gone_end);
         }
         // SAFETY: a view we mapped; it becomes a placeholder again.
         let unmapped = darner_gpu::mapping_call(true, || unsafe {
@@ -1331,16 +1384,16 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
             physical.placeholders.one(at, size);
         }
         darner_gpu::title_memory_view_call(false, size / PAGE, physical.views.len());
-        let again = base.saturating_sub(at) + (at + size).saturating_sub(end);
+        let again = base.saturating_sub(at) + view_end.saturating_sub(end);
         if again > 0 {
             darner_gpu::title_memory_view_cut(again / PAGE);
         }
         if at < base {
             map(physical, at, base - at, slice.clone(), (at, at));
         }
-        if at + size > end {
+        if view_end > end {
             let index = slice.index + (end - at) / PAGE;
-            map(physical, end, at + size - end, Slice { index, ..slice }, (end, end));
+            map(physical, end, view_end - end, Slice { index, ..slice }, (end, end));
         }
     }
 }
@@ -1451,5 +1504,104 @@ pub(crate) fn module() -> HleModule {
             hle_export!(XMemGetWorkingSetStatistics),
             hle_export!(XMemTransferMemory),
         ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn map_physical_pages_rejects_overflowing_count_and_range() {
+        assert!(XMemMapPhysicalPages(std::ptr::null_mut(), usize::MAX, std::ptr::null()).is_null());
+        assert!(
+            XMemMapPhysicalPages(
+                std::ptr::null_mut(),
+                (usize::MAX / PAGE) + 1,
+                std::ptr::null(),
+            )
+            .is_null()
+        );
+        assert!(
+            XMemMapPhysicalPages(
+                (usize::MAX - PAGE + 1) as *mut c_void,
+                1,
+                std::ptr::null(),
+            )
+            .is_null()
+        );
+        assert!(
+            XMemMapPhysicalPages(usize::MAX as *mut c_void, 1, std::ptr::null()).is_null()
+        );
+
+        let addr = 0x1_0000usize as *mut c_void;
+        assert_eq!(XMemMapPhysicalPages(addr, 0, std::ptr::null()), addr);
+        let dummy_page = 0usize;
+        assert_eq!(XMemMapPhysicalPages(addr, 0, &raw const dummy_page), addr);
+    }
+
+    #[test]
+    fn reach_and_unmap_do_not_panic_at_address_space_end() {
+        let mut physical = Physical::default();
+        assert_eq!(reach(&physical, usize::MAX, PAGE), (usize::MAX, usize::MAX));
+        assert_eq!(
+            reach(&physical, usize::MAX - 1, PAGE),
+            (usize::MAX - 1, usize::MAX)
+        );
+        assert_eq!(reach(&physical, usize::MAX, 0), (usize::MAX, usize::MAX));
+
+        unmap(&mut physical, usize::MAX, PAGE);
+        unmap(&mut physical, usize::MAX - 1, PAGE);
+        unmap(&mut physical, usize::MAX, 0);
+        assert!(physical.views.is_empty());
+    }
+
+    #[test]
+    fn placeholders_forget_and_split_saturate_at_address_space_end() {
+        let mut ph = Placeholders::default();
+        ph.one(usize::MAX - PAGE, PAGE);
+        ph.forget(usize::MAX, PAGE);
+        assert!(ph.exact(usize::MAX - PAGE, PAGE));
+
+        ph.forget(usize::MAX - 1, PAGE);
+        assert!(!ph.exact(usize::MAX - PAGE, PAGE));
+
+        ph.one(usize::MAX - 2 * PAGE, 2 * PAGE);
+        ph.split(usize::MAX - PAGE, PAGE);
+        assert!(ph.exact(usize::MAX - 2 * PAGE, PAGE));
+        assert!(ph.exact(usize::MAX - PAGE, PAGE));
+
+        ph.split(usize::MAX, PAGE);
+        ph.forget(usize::MAX - PAGE + 1, PAGE);
+    }
+
+    #[test]
+    fn scatter_does_not_coalesce_wrapped_addresses() {
+        let wrapped_base = usize::MAX - PAGE + 1;
+        assert_eq!(next_page_address(wrapped_base, 1), None);
+        assert_eq!(next_page_address(usize::MAX - PAGE, 1), Some(usize::MAX));
+
+        let mut addrs = [wrapped_base as *mut c_void, std::ptr::dangling_mut::<c_void>()];
+        assert_eq!(
+            XMemMapPhysicalPagesScatter(addrs.as_mut_ptr(), addrs.len(), std::ptr::null()),
+            0
+        );
+    }
+
+    #[test]
+    fn mapped_pages_handles_inverted_range() {
+        let mut out = Vec::new();
+        assert!(mapped_pages(0x2_0000, 0x1_0000, &mut out));
+        assert!(out.is_empty());
+
+        assert!(mapped_pages(0x1_0000, 0x1_0000, &mut out));
+        assert!(out.is_empty());
+
+        assert!(mapped_pages(usize::MAX, 0, &mut out));
+        assert!(out.is_empty());
+
+        let physical = Physical::default();
+        mapped_pages_in(&physical, usize::MAX - PAGE, usize::MAX, &mut out);
+        assert!(out.is_empty());
     }
 }
