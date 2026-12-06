@@ -1423,7 +1423,8 @@ fn slab_counts() -> (u64, u64, usize, u64, usize) {
 // [`MAP`]'s ([`range_at`] lets it go first; [`freed`] takes them one after the other); the
 // slabs' lock ([`SLABS`]) is held while a structure buffer is made, which takes no other lock
 // of this module. A structure dropped under [`MAP`]'s lock gives its range back ([`SLABS`], the
-// positions' pool): those are taken after [`MAP`]'s there and never before it. The reserved
+// positions' pool): those are taken after [`MAP`]'s there and never before it. [`HEAP_SLOTS`]'s
+// is taken under [`MAP`]'s ([`Remake`]); [`MAP`]'s is never taken under it. The reserved
 // buffers' lock (`crate::sparse`) comes after every lock of this module: a span is taken or
 // dropped under any of them or none (a record, a range, what a top level holds or a heap slot
 // shows dropped under its lock; [`placed`] takes one with [`BLOCKS`] let go), and that module
@@ -1839,7 +1840,12 @@ fn shown_built(
     });
 }
 
-/// Dropped when the submission that builds a top level has finished: the slots of `dest` show it.
+/// Dropped when the submission that builds a top level has finished: the slots of `dest` show it,
+/// if the layer's record of it is still at `dest`. The title can free its memory ([`freed`],
+/// which ends the record and what the slots show of it, [`ended`]) between that submission and
+/// this drop (what tells the title a submission finished is written before what waited for it
+/// is dropped): shown then, nothing would take it out of the slots, and it would hold its
+/// buffer, its span and its bottom levels' buffers for as long as the process runs.
 struct Remake {
     dest: u64,
     shown: Option<Shown>,
@@ -1850,6 +1856,12 @@ impl Drop for Remake {
         let Some(shown) = self.shown.take() else { return };
         H[H_RUN].fetch_add(1, Ordering::Relaxed);
         let handles: Vec<u64> = {
+            // The map's lock is held until the slots have it: the record cannot end in between.
+            let m = map();
+            if !m.as_ref().and_then(|m| m.get(&self.dest)).is_some_and(|s| s.top && s.gpu == shown.gpu) {
+                drop(m);
+                return;
+            }
             let mut s = heap_slots();
             let s = s.get_or_insert_with(Slots::default);
             let gpu = shown.gpu;
@@ -5052,5 +5064,92 @@ pub(crate) fn report(frames: f64) {
     );
     if !examples.is_empty() {
         tracing::debug!("  host ray tracing, committed hits' samples (lanes since the last report):\n{}", examples.join("\n"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
+
+    /// A buffer on WARP (no card needed), for the records below to name.
+    fn warp_buffer() -> ID3D12Resource {
+        // SAFETY: plain creation of a factory, WARP's device and a buffer.
+        unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).expect("a DXGI factory");
+            let warp: IDXGIAdapter = factory.EnumWarpAdapter().expect("WARP");
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&warp, D3D_FEATURE_LEVEL_11_0, &mut device).expect("a D3D12 device on WARP");
+            let device = device.expect("a D3D12 device on WARP");
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: 256,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let mut made: Option<ID3D12Resource> = None;
+            device
+                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut made)
+                .expect("a buffer on WARP");
+            made.expect("a buffer on WARP")
+        }
+    }
+
+    /// The layer's record of a top level the title allocated at `dest`, its card address.
+    fn top_level(resource: &ID3D12Resource, dest: u64) -> Structure {
+        Structure {
+            resource: resource.clone(),
+            gpu: dest,
+            size: 256,
+            lease: None,
+            span: None,
+            top: true,
+            updatable: false,
+            holds: None,
+            range: None,
+            ranges: None,
+            compactable: false,
+            compacted: None,
+            updated: None,
+        }
+    }
+
+    /// The slots of `dest` show a top level built there.
+    fn shown(dest: u64) -> bool {
+        heap_slots().as_ref().is_some_and(|s| s.built.contains_key(&dest))
+    }
+
+    /// The title frees a top level's memory ([`freed`], which ends its record) after the list
+    /// that first built it was submitted and before that submission is seen to have finished,
+    /// when its [`Remake`] is dropped: the slots do not take it, and what it holds goes with
+    /// its record. A top level whose record is alive is shown.
+    #[test]
+    fn a_top_level_freed_before_its_remake_runs_is_not_shown() {
+        let buffer = warp_buffer();
+        // Title addresses no other test names.
+        let (freed_at, alive_at) = (0x7e57_0000_0000_u64, 0x7e57_0001_0000_u64);
+        let holds = Arc::new(Holds { buffers: vec![buffer.clone()], leases: Vec::new(), spans: Vec::new() });
+        let remake = |dest: u64| Remake {
+            dest,
+            shown: Some(Shown { resource: buffer.clone(), gpu: dest, span: None, holds: Some(holds.clone()) }),
+        };
+        for dest in [freed_at, alive_at] {
+            put(map().get_or_insert_with(BTreeMap::new), dest, top_level(&buffer, dest));
+        }
+        let (freed, alive) = (remake(freed_at), remake(alive_at));
+        end_at(freed_at);
+        drop(freed);
+        drop(alive);
+        assert!(!shown(freed_at), "a top level whose record ended is shown, and held, for as long as the process runs");
+        assert!(shown(alive_at), "a top level whose record is alive is shown once its build has run");
+        end_at(alive_at);
+        assert!(!shown(alive_at));
+        assert_eq!(Arc::strong_count(&holds), 1, "what the top levels held is let go");
     }
 }
