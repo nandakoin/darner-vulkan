@@ -91,6 +91,14 @@ fn build() -> &'static [u8; 32] {
     })
 }
 
+/// This translator's key ([`build`]) in hex: another key translates every
+/// shader again, so `darner play` marks a finished preload with it. Makes
+/// the host device if none is made yet ([`build`] reads its view heap's
+/// limit and wave size).
+pub fn translator_key() -> String {
+    blake3::Hash::from(*build()).to_hex().to_string()
+}
+
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {

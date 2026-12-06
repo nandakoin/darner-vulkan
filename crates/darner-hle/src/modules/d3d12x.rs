@@ -45,6 +45,9 @@ pub use darner_gpu::pipeline::{
     Preloaded, listed_bytes, pipeline_cache_dir, preload_progress, preload_title_starts, running_calls_at_crash,
     save_pipeline_cache, stacks_at_stall, wait_until_all_made,
 };
+/// The key the host's translations are kept under (`darner play` marks a
+/// finished preload with it).
+pub use darner_gpu::shader_cache::translator_key;
 
 /// `darner play`, before the title starts: its listed pipelines are made now
 /// (`darner_gpu::pipeline::preload_listed`), on the host device made for them

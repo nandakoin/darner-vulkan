@@ -21,10 +21,10 @@
 //! the list here is the title's whole set).
 //!
 //! - The window shows when the list names pipelines and no preload of this
-//!   program's build, this title build and this graphics driver finished
-//!   since (a mark beside the list, [`MARK`]), or the list has grown by more
-//!   than [`GROWN`] since. Otherwise the listed pipelines are made beside
-//!   the title from its start, with no window.
+//!   program's build, this title build, this graphics driver and this
+//!   translator finished since (a mark beside the list, [`MARK`]), or the
+//!   list has grown by more than [`GROWN`] since. Otherwise the listed
+//!   pipelines are made beside the title from its start, with no window.
 //! - `DARNER_PRELOAD=0`: no window; `DARNER_PRELOAD=1`: the window whatever the
 //!   mark says.
 
@@ -36,8 +36,8 @@ use std::time::{Duration, Instant};
 use darner_hle::modules::d3d12x as pipelines;
 
 /// The mark of a finished preload, in the pipelines' cache folder: this
-/// program's build, the title's build, the graphics driver and the size of
-/// the list it made, a line each.
+/// program's build, the title's build, the graphics driver, the size of
+/// the list it made and the translator's key, a line each.
 const MARK: &str = "preloaded.txt";
 
 /// List growth since the mark that is made beside the title with no window:
@@ -75,13 +75,27 @@ pub(crate) fn before_title(title_hash: &str) {
     }
     let listed = pipelines::listed_bytes();
     let mark = pipelines::pipeline_cache_dir().map(|dir| dir.join(MARK));
-    let this = Mark { build: crate::play::BUILD.to_owned(), title: title_hash.to_owned(), driver: driver(), listed };
+    pipelines::preload_listed();
+    // The translator's key makes the host device if it is not made yet, so
+    // it is asked for once preload_listed has set what a host failure does;
+    // not with nothing listed, where no window shows and no mark is written.
+    let translator = if listed > 0 {
+        pipelines::translator_key()
+    } else {
+        String::new()
+    };
+    let this = Mark {
+        build: crate::play::BUILD.to_owned(),
+        title: title_hash.to_owned(),
+        driver: driver(),
+        listed,
+        translator,
+    };
     let window = match switch() {
         _ if listed == 0 => false,
         Some(asked) => asked,
         None => !mark.as_deref().and_then(Mark::read).is_some_and(|done| done.covers(&this)),
     };
-    pipelines::preload_listed();
     if !window {
         if listed > 0 {
             println!("pipelines      preloaded before; any new ones are made beside the title");
@@ -122,6 +136,11 @@ struct Mark {
     title: String,
     driver: String,
     listed: u64,
+    /// The translator's key (`darner_gpu::shader_cache::translator_key`):
+    /// the build's name does not tell translators apart (every build with
+    /// no release tag behind it is named `DEFAULT_BUILD_NAME`, in
+    /// `apps/darner/build.rs`), nor the translation switches a run sets.
+    translator: String,
 }
 
 impl Mark {
@@ -136,24 +155,29 @@ impl Mark {
             title: lines.next()?.to_owned(),
             driver: lines.next()?.to_owned(),
             listed: lines.next()?.parse().ok()?,
+            translator: lines.next()?.to_owned(),
         })
     }
 
     fn write(&self, path: &Path) -> std::io::Result<()> {
-        let text = format!("{}\n{}\n{}\n{}\n", self.build, self.title, self.driver, self.listed);
+        let text = format!(
+            "{}\n{}\n{}\n{}\n{}\n",
+            self.build, self.title, self.driver, self.listed, self.translator
+        );
         path.parent().map_or(Ok(()), std::fs::create_dir_all)?;
         std::fs::write(path, text)
     }
 
     /// Whether this finished preload leaves nothing for a window to do at
-    /// `now`: the same program, title and driver, and the list grown by no
-    /// more than [`GROWN`]. A new build of the program translates anew, and
-    /// a new driver refuses the blobs of the old one.
+    /// `now`: the same program, title, driver and translator, and the list
+    /// grown by no more than [`GROWN`]. A new translator translates anew,
+    /// and a new driver refuses the blobs of the old one.
     fn covers(&self, now: &Mark) -> bool {
         self.build == now.build
             && self.title == now.title
             && self.driver == now.driver
             && now.listed <= self.listed.saturating_add(GROWN)
+            && self.translator == now.translator
     }
 }
 
@@ -603,7 +627,13 @@ mod tests {
     use super::*;
 
     fn mark(listed: u64) -> Mark {
-        Mark { build: "v1".into(), title: "abc".into(), driver: "10de:2684 32.0.15.6094".into(), listed }
+        Mark {
+            build: "v1".into(),
+            title: "abc".into(),
+            driver: "10de:2684 32.0.15.6094".into(),
+            listed,
+            translator: "aaaa".into(),
+        }
     }
 
     #[test]
@@ -619,6 +649,17 @@ mod tests {
         assert!(!read.covers(&mark(1001 + GROWN)));
         assert!(!read.covers(&Mark { driver: "other".into(), ..mark(1000) }));
         assert!(!read.covers(&Mark { build: "v2".into(), ..mark(1000) }));
+    }
+
+    #[test]
+    fn a_new_translator_preloads_again() {
+        // The same build name, title, driver and list (every untagged build
+        // is named DEFAULT_BUILD_NAME): only the translator's key differs.
+        let done = Mark::parse("v1\nabc\ndrv\n1000\naaaa\n").unwrap();
+        assert!(done.covers(&Mark::parse("v1\nabc\ndrv\n1000\naaaa\n").unwrap()));
+        assert!(!done.covers(&Mark::parse("v1\nabc\ndrv\n1000\nbbbb\n").unwrap()));
+        // A mark with no key, as builds before it wrote, covers nothing.
+        assert_eq!(Mark::parse("v1\nabc\ndrv\n1000\n"), None);
     }
 
     #[test]
