@@ -330,6 +330,8 @@ const ROWS: &[(Tab, What, &str, &str, bool)] = &[
      "THE GAME'S TAA: 0 TURNS IT OFF, 1 IS THE GAME'S OWN.", false),
     (Tab::Effects, What::Opt("gamma"), "GAMMA",
      "THE PICTURE'S GAMMA: 15 IS THE GAME'S OWN, LOWER IS DARKER.", false),
+    (Tab::Effects, What::Opt("shadow_lift"), "GRAY SHADOW LIFT",
+     "LIFTS THE DARKEST PIXELS BEFORE THE HUD IS DRAWN (0.12 SUBTLE, UP TO 0.8). CHANGES LIVE.", false),
     (Tab::FrameGen, What::Opt("frame_generation"), "FRAME GENERATION",
      "ADDS FRAMES MADE BETWEEN THE GAME FRAMES: SMOOTHER MOTION, A LITTLE MORE DELAY ON YOUR INPUT. 2X SHOWS TWICE THE FRAMES. 3X AND MORE NEED AN RTX 50 CARD (OR A MOD).", false),
     (Tab::FrameGen, What::Opt("frame_generator"), "FRAME GEN TYPE",

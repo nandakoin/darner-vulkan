@@ -31,6 +31,7 @@ if not defined DARNER_LOG if not defined RUST_LOG set "DARNER_LOG=info"
  --dlss quality ^
  --reflex boost ^
  --set DARNER_SWEEP_WITH_FLIGHTS=1 ^
+ --set DARNER_PIPELINE_WAIT_MS=8 ^
  --set DARNER_SKIP_BINK=1
 echo.
 echo EXIT: %errorlevel%

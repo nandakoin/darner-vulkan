@@ -192,6 +192,12 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             t if t.eq_ignore_ascii_case("off") => Some(0.0),
             t => t.parse::<f64>().ok().filter(|v| (0.0..=1.0).contains(v)),
         },
+        // Shadow lift from 0 to 0.8, off, or on (0.12).
+        Target::ShadowLift => match text.trim() {
+            t if t.eq_ignore_ascii_case("off") => Some(0.0),
+            t if t.eq_ignore_ascii_case("on") => Some(0.12),
+            t => t.parse::<f64>().ok().filter(|v| (0.0..=0.8).contains(v)),
+        },
         // One of the option's own values, by its text.
         Target::Reflex => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         // The same, or the variable's numbers: 0 none, 1 or 2 one picture
@@ -282,6 +288,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Upscaler => darner_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
         Target::UpscalerScale => darner_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
         Target::Sharpening => darner_gpu::sharpen::ask(value.unwrap_or(0.0)),
+        Target::ShadowLift => darner_gpu::planes::ask_shadow_lift(value.unwrap_or(0.0)),
         Target::FrameGenerator => darner_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => darner_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::Startup(which) => crate::startup::ask(which, value == Some(1.0)),
@@ -301,6 +308,7 @@ fn ours_status(target: Target) -> String {
         Target::FrameGeneration => darner_gpu::dlssfg::status(),
         Target::Upscaler | Target::UpscalerScale => darner_gpu::dlss::status(),
         Target::Sharpening => darner_gpu::sharpen::status(),
+        Target::ShadowLift => darner_gpu::planes::shadow_lift_status(),
         Target::FrameGenerator => darner_gpu::dlssfg::status(),
         Target::TextureDetail => darner_gpu::cardmem::texture_drop_status(),
         Target::Startup(which) => crate::startup::status(which),
@@ -615,6 +623,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Reflex
             | Target::Upscaler
             | Target::Sharpening
+            | Target::ShadowLift
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -646,6 +655,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Reflex
             | Target::Upscaler
             | Target::Sharpening
+            | Target::ShadowLift
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail

@@ -12759,7 +12759,7 @@ impl Host {
         let (width, height) = own;
         // The first plane is copied where it has the picture's size, and
         // drawn stretched where it has not.
-        let whole = own == (width, height);
+        let whole = own == (width, height) && crate::planes::shadow_lift() == 0.0;
         if !over.is_empty() {
             static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !ONCE.swap(true, Ordering::Relaxed) {

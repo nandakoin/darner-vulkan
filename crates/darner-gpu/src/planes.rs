@@ -31,6 +31,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 const SOURCE: &str = r#"
+cbuffer Lift : register(b0) { float shadow_lift; };
 Texture2D<float4> plane : register(t0);
 SamplerState stretch : register(s0);
 struct Corner {
@@ -44,7 +45,12 @@ Corner corner(uint i : SV_VertexID) {
     return c;
 }
 float4 texel(Corner c) : SV_Target {
-    return plane.Sample(stretch, c.uv);
+    float4 s = plane.Sample(stretch, c.uv);
+    if (shadow_lift > 0.0) {
+        float dark = saturate(1.0 - 2.0 * max(s.r, max(s.g, s.b)));
+        s.rgb += shadow_lift * dark * dark;
+    }
+    return s;
 }
 "#;
 
@@ -91,6 +97,31 @@ float4 texel(Corner c) : SV_Target {
 /// its list has run, and a present records one for each plane it draws.
 const VIEWS: u32 = 64;
 
+/// Live display-space shadow lift (`DARNER_SHADOW_LIFT` / F1 menu), stored
+/// as `f32::to_bits`, clamped to `0.0..=0.8`.
+static SHADOW_LIFT: AtomicU32 = AtomicU32::new(0);
+
+/// Sets the display-space lift for dark scene pixels (0.0 off, up to 0.8).
+pub fn ask_shadow_lift(value: f64) {
+    let clamped = if value.is_finite() { (value as f32).clamp(0.0, 0.8) } else { 0.0 };
+    SHADOW_LIFT.store(clamped.to_bits(), Ordering::Relaxed);
+}
+
+/// Current display-space shadow lift (`0.0` when off).
+pub(crate) fn shadow_lift() -> f32 {
+    f32::from_bits(SHADOW_LIFT.load(Ordering::Relaxed)).clamp(0.0, 0.8)
+}
+
+/// Status string for the F1 settings menu.
+pub fn shadow_lift_status() -> String {
+    let lift = shadow_lift();
+    if lift == 0.0 {
+        "Off (0).".to_owned()
+    } else {
+        format!("Shadow lift active: {lift:.2}.")
+    }
+}
+
 /// What the planes are drawn with: the heap of their views, the root
 /// signature, and a pipeline for each back buffer format, blending or not
 /// (`None`: the host refused).
@@ -131,13 +162,22 @@ impl Pass {
             RegisterSpace: 0,
             OffsetInDescriptorsFromTableStart: D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND,
         };
-        let param = D3D12_ROOT_PARAMETER {
-            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
-            Anonymous: D3D12_ROOT_PARAMETER_0 {
-                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE { NumDescriptorRanges: 1, pDescriptorRanges: &range },
+        let params = [
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 1 },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
             },
-            ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
-        };
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE { NumDescriptorRanges: 1, pDescriptorRanges: &range },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+            },
+        ];
         let sampler = D3D12_STATIC_SAMPLER_DESC {
             Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
             AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
@@ -151,8 +191,8 @@ impl Pass {
             ..Default::default()
         };
         let desc = D3D12_ROOT_SIGNATURE_DESC {
-            NumParameters: 1,
-            pParameters: &param,
+            NumParameters: params.len() as u32,
+            pParameters: params.as_ptr(),
             NumStaticSamplers: 1,
             pStaticSamplers: &sampler,
             Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
@@ -289,6 +329,7 @@ pub(crate) fn record(
     // SAFETY: a live resource.
     let of = unsafe { plane.GetDesc() };
     let (x, y, w, h) = if blend { legacy_band((of.Width, of.Height), size) } else { (0, 0, size[0], size[1]) };
+    let lift: f32 = if blend { 0.0 } else { shadow_lift() };
     // SAFETY: an open list; a slot of our heap; live resources and objects
     // (the pass's own live as long as the process).
     unsafe {
@@ -297,7 +338,8 @@ pub(crate) fn record(
         list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
         list.SetGraphicsRootSignature(&pass.root);
         list.SetPipelineState(&pipeline);
-        list.SetGraphicsRootDescriptorTable(0, gpu);
+        list.SetGraphicsRoot32BitConstants(0, 1, (&raw const lift).cast(), 0);
+        list.SetGraphicsRootDescriptorTable(1, gpu);
         list.OMSetRenderTargets(1, Some(&target), false, None);
         list.RSSetViewports(&[D3D12_VIEWPORT {
             TopLeftX: x as f32,
@@ -340,7 +382,7 @@ fn legacy_band((width, height): (u64, u32), picture: [u32; 2]) -> (u32, u32, u32
 
 #[cfg(test)]
 mod tests {
-    use super::legacy_band;
+    use super::{ask_shadow_lift, legacy_band, shadow_lift};
 
     #[test]
     fn a_16_9_interface_keeps_its_shape() {
@@ -348,5 +390,15 @@ mod tests {
         assert_eq!(legacy_band((3840, 2160), [3440, 1440]), (440, 0, 2560, 1440));
         assert_eq!(legacy_band((3840, 2160), [2304, 1440]), (0, 72, 2304, 1296));
         assert_eq!(legacy_band((2560, 1600), [3440, 1440]), (0, 0, 3440, 1440));
+    }
+
+    #[test]
+    fn shadow_lift_clamps_range() {
+        ask_shadow_lift(0.12);
+        assert!((shadow_lift() - 0.12).abs() < 1e-6);
+        ask_shadow_lift(1.5);
+        assert!((shadow_lift() - 0.8).abs() < 1e-6);
+        ask_shadow_lift(-0.5);
+        assert_eq!(shadow_lift(), 0.0);
     }
 }

@@ -39,6 +39,8 @@ pub enum Target {
     /// The upscaled picture's sharpening (`darner_gpu::sharpen`): 0 off
     /// to 1.
     Sharpening,
+    /// Display-space dark-pixel lift (`darner_gpu::planes`): 0 off to 0.8.
+    ShadowLift,
     /// The pictures frame generation makes to each of the title's frames
     /// (`darner_gpu::dlssfg`): 0 none, 1 to 3.
     FrameGeneration,
@@ -125,6 +127,7 @@ impl Target {
             Target::Upscaler => Some("auto"),
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("off"),
+            Target::ShadowLift => Some("off"),
             Target::Reflex => Some("on"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("auto"),
@@ -150,6 +153,7 @@ impl Target {
             | Target::Reflex
             | Target::Upscaler
             | Target::Sharpening
+            | Target::ShadowLift
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -377,6 +381,25 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Now,
         env: Some("DARNER_SHARPENING"),
+    },
+    Setting {
+        key: "shadow_lift",
+        page: Page::Picture,
+        label: "Shadow lift",
+        about: "Brightens the darkest pixels of the scene before the interface is blended over it (0.12 for subtle lift, up to 0.8). Changes live.",
+        target: Target::ShadowLift,
+        choices: &[
+            c("off", 0.0),
+            c("0.06", 0.06),
+            c("0.12", 0.12),
+            c("0.18", 0.18),
+            c("0.24", 0.24),
+            c("0.3", 0.3),
+            c("0.5", 0.5),
+            c("0.8", 0.8),
+        ],
+        when: When::Now,
+        env: Some("DARNER_SHADOW_LIFT"),
     },
     Setting {
         key: "dlss_preset",
