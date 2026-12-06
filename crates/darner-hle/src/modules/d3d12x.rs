@@ -42,8 +42,8 @@ pub fn use_shader_cache(dir: std::path::PathBuf) {
 }
 
 pub use darner_gpu::pipeline::{
-    Preloaded, listed_bytes, pipeline_cache_dir, preload_progress, preload_title_starts, running_calls_at_crash,
-    save_pipeline_cache, stacks_at_stall, wait_until_all_made,
+    Preloaded, listed_bytes, no_warmup, pipeline_cache_dir, preload_progress, preload_title_starts,
+    running_calls_at_crash, save_pipeline_cache, stacks_at_stall, wait_until_all_made,
 };
 /// The key the host's translations are kept under (`darner play` marks a
 /// finished preload with it).

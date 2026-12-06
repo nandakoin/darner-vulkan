@@ -852,7 +852,7 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
 /// creations do.
 /// `DARNER_NO_WARMUP=1` (local A/B change): nothing queued from earlier runs' lists, no hold at
 /// the menu, no wait for all pipelines at load; each is made when the title creates it.
-fn no_warmup() -> bool {
+pub(crate) fn no_warmup() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DARNER_NO_WARMUP").is_some_and(|v| v == "1"))
 }

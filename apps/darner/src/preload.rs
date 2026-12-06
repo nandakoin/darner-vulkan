@@ -109,7 +109,7 @@ pub(crate) fn before_title(title_hash: &str) {
     match run() {
         Outcome::Finished => {
             if let Some(mark) = &mark
-                && let Err(e) = this.write(mark)
+                && let Err(e) = this.record(mark, !pipelines::no_warmup())
             {
                 println!("Could not record the completed preload ({}): {e}", mark.display());
             }
@@ -166,6 +166,17 @@ impl Mark {
         );
         path.parent().map_or(Ok(()), std::fs::create_dir_all)?;
         std::fs::write(path, text)
+    }
+
+    /// Records a finished preload at `path`, if the layer made the listed
+    /// pipelines (`warm_up`). With `DARNER_NO_WARMUP=1` it queues none, the
+    /// preload ends at once with none made, and a mark would keep the
+    /// window from the next runs, which do make them.
+    fn record(&self, path: &Path, warm_up: bool) -> std::io::Result<()> {
+        if !warm_up {
+            return Ok(());
+        }
+        self.write(path)
     }
 
     /// Whether this finished preload leaves nothing for a window to do at
@@ -660,6 +671,20 @@ mod tests {
         assert!(!done.covers(&Mark::parse("v1\nabc\ndrv\n1000\nbbbb\n").unwrap()));
         // A mark with no key, as builds before it wrote, covers nothing.
         assert_eq!(Mark::parse("v1\nabc\ndrv\n1000\n"), None);
+    }
+
+    #[test]
+    fn a_preload_with_the_warm_up_off_leaves_no_mark() {
+        let dir = std::env::temp_dir().join(format!("darner-preload-off-{}", std::process::id()));
+        let path = dir.join(MARK);
+        let _ = std::fs::remove_dir_all(&dir);
+        mark(1000).record(&path, false).unwrap();
+        let marked_when_off = path.exists();
+        mark(1000).record(&path, true).unwrap();
+        let read = Mark::read(&path);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!marked_when_off, "no mark when the warm-up made nothing");
+        assert_eq!(read, Some(mark(1000)));
     }
 
     #[test]

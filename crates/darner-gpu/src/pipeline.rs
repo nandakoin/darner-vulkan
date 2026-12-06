@@ -993,6 +993,13 @@ pub fn preload_title_starts() {
     make::title_starts();
 }
 
+/// Whether the listed pipelines are not made ahead (`DARNER_NO_WARMUP=1`,
+/// `make::no_warmup`): [`preload_listed`] queues none of them, so its
+/// progress is done at once with none made.
+pub fn no_warmup() -> bool {
+    make::no_warmup()
+}
+
 /// The cache's folder for pipelines (`use_pipeline_cache`), if one is set.
 pub fn pipeline_cache_dir() -> Option<std::path::PathBuf> {
     blobs::dir().cloned()
