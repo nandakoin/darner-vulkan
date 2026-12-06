@@ -49,9 +49,11 @@ fn read<T: Copy + Default>(at: u64) -> Option<T> {
 /// records after it, then a dword per triangle (the second header dword
 /// counts them), then 16-bit indices, which a block record places at up
 /// to 2 × 0x1FFFF bytes and a triangle's dword up to 254 bytes further.
-/// The end is taken from the block records (at most 4096 read); 0 if the
-/// header cannot be read. The bytes are read from the system copy of a
-/// piece's address.
+/// The end is taken from the block records (at most 4096 read): the
+/// furthest a record can place where they cannot be read or triangle
+/// dwords name records there are none of, none with neither records nor
+/// triangle dwords; 0 if the header cannot be read. The bytes are read
+/// from the system copy of a piece's address.
 pub(crate) fn packed_indices(ib: u64) -> u64 {
     // A piece's address is not memory: its system copy is read
     // (`crate::pieces`).
@@ -70,7 +72,9 @@ pub(crate) fn packed_indices(ib: u64) -> u64 {
             let y = u32::from_le_bytes([r[4], r[5], r[6], r[7]]);
             furthest = furthest.max(u64::from(((x << 2) & 0x1_0000) | (y & 0xFFFF)));
         }
-    } else {
+    } else if blocks > 0 || d1 > 0 {
+        // Records that cannot be read, or triangle dwords that name records there are none
+        // of: the furthest base a record can give. With neither, no index is read.
         furthest = 0x1FFFF;
     }
     indices + 2 * furthest + 256 + 4
@@ -315,4 +319,62 @@ pub(crate) fn timing_line(by: &[(String, (u64, u64, u64))], frames: f64) {
         ms(walks.iter().map(|w| w.2).sum()),
         if walk_text.is_empty() { "none".to_owned() } else { walk_text.join(", ") },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::packed_indices;
+
+    /// The bytes [`packed_indices`] gives a packed index buffer held in our memory as `dwords`.
+    fn end_of(dwords: &[u32]) -> u64 {
+        packed_indices(dwords.as_ptr() as u64)
+    }
+
+    /// No block records and no triangle dwords: no index is read, the end is the header's and
+    /// a corner's reach, not the 2 x 0x1FFFF bytes of records that cannot be read.
+    #[test]
+    fn no_block_records_nor_triangles_end_after_the_header() {
+        assert_eq!(end_of(&[0, 0, 0]), 12 + 256 + 4);
+    }
+
+    /// Triangle dwords with no block records: the decode reads records and indices from the
+    /// bytes after the header, as far as a record's furthest base.
+    #[test]
+    fn triangles_without_block_records_reach_the_furthest_base() {
+        assert_eq!(end_of(&[0, 2, 0, 0, 0]), 12 + 4 * 2 + 2 * 0x1FFFF + 256 + 4);
+    }
+
+    /// One block record whose base is 0x11234 indices (dword 0 bit 14, dword 1 bits 15:0), one
+    /// triangle dword.
+    #[test]
+    fn block_records_place_the_end() {
+        let packed = [1, 1, 0, 1 << 14, 0x1234, 0, 0, 0];
+        assert_eq!(end_of(&packed), 12 + 16 + 4 + 2 * 0x1_1234 + 256 + 4);
+    }
+
+    /// Block records that cannot be read: the furthest base a record can give.
+    #[test]
+    fn unreadable_block_records_reach_the_furthest_base() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc,
+            VirtualFree,
+        };
+        const PAGE: usize = 4096;
+        // SAFETY: two pages reserved, the first committed and written, the second left without
+        // memory; released before the check.
+        let end = unsafe {
+            let reserved = VirtualAlloc(std::ptr::null(), 2 * PAGE, MEM_RESERVE, PAGE_NOACCESS);
+            assert!(!reserved.is_null());
+            assert!(!VirtualAlloc(reserved, PAGE, MEM_COMMIT, PAGE_READWRITE).is_null());
+            // The header ends the first page: its one block record is on the second.
+            let header = reserved.cast::<u8>().add(PAGE - 12).cast::<u32>();
+            header.write(1);
+            header.add(1).write(0);
+            header.add(2).write(0);
+            let end = packed_indices(header as u64);
+            VirtualFree(reserved, 0, MEM_RELEASE);
+            end
+        };
+        assert_eq!(end, 12 + 16 + 2 * 0x1FFFF + 256 + 4);
+    }
 }
