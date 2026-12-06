@@ -299,8 +299,26 @@ static RELEASED: AtomicU64 = AtomicU64::new(0);
 /// Signalled whenever a worker has made a pipeline.
 static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
 
-/// Waiting allowed per title frame, over all threads.
+/// Waiting allowed per title frame, over all threads (`DARNER_PIPELINE_WAIT_MS`,
+/// default 500 ms; 8 ms matches larp's options.ini to prevent city pipeline hitches).
 const WAIT_BUDGET: Duration = Duration::from_millis(500);
+
+fn wait_budget() -> Duration {
+    static BUDGET: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let ms = std::env::var("DARNER_PIPELINE_WAIT_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|ms| ms.min(5000));
+        match ms {
+            Some(ms) => {
+                tracing::info!(ms, "pipelines: frame wait budget overridden (DARNER_PIPELINE_WAIT_MS)");
+                Duration::from_millis(ms)
+            }
+            None => WAIT_BUDGET,
+        }
+    })
+}
 
 /// Pipelines queued and not made yet.
 static WAITING: AtomicU64 = AtomicU64::new(0);
@@ -1106,7 +1124,7 @@ fn wait(p: &Pending, frame: u64) {
         if spent.0 != frame {
             *spent = (frame, Duration::ZERO);
         }
-        let left = WAIT_BUDGET.saturating_sub(spent.1);
+        let left = wait_budget().saturating_sub(spent.1);
         spent.1 += left;
         left
     };
