@@ -22,8 +22,6 @@ mod pieces;
 mod play;
 mod play_log;
 mod preload;
-#[cfg(windows)]
-mod range_allocator;
 mod run;
 mod shader;
 mod subrender;

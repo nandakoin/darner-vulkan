@@ -994,12 +994,6 @@ const HOLD_EMPTY: Duration = Duration::from_secs(3);
 /// fed meanwhile, [`feeder`]).
 static AT_PHASES: AtomicBool = AtomicBool::new(false);
 
-/// Also wait for render phases that were absent from the launcher preload.
-fn full_warmup() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DARNER_FULL_WARMUP").is_some_and(|value| value == "1"))
-}
-
 /// Returns when no pipeline is queued or being made: called on the
 /// title's thread where the title itself waits for all its pipeline jobs,
 /// at the end of the routine that builds its render phases
@@ -1013,7 +1007,7 @@ fn full_warmup() -> bool {
 /// returns at once; in a first run the title stands on its loading screen
 /// until the batch is made, the count at the top ([`progress`]).
 pub fn wait_until_all_made() {
-    if no_warmup() || (PLAY_PATH.load(Ordering::Relaxed) && !full_warmup()) {
+    if no_warmup() || PLAY_PATH.load(Ordering::Relaxed) {
         return;
     }
     let began = Instant::now();

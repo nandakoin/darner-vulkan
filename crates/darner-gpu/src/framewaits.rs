@@ -64,95 +64,6 @@ const NAMES: [&str; CALLS] = [
     "blocking waits for a frame event",
 ];
 
-/// Recording-thread CPU buckets reported alongside `DARNER_CARD_TIMES`.
-/// Zero cost when `DARNER_CARD_TIMES` is off (one relaxed atomic check).
-#[derive(Clone, Copy)]
-#[repr(usize)]
-pub(crate) enum Rec {
-    Bind,
-    TableLists,
-    BindUd,
-    BindRoots,
-    D3dDraw,
-    ViewCreate,
-    Mirror,
-    ListReset,
-    ListClose,
-    Barriers,
-}
-
-const RECS: usize = 10;
-const REC_NAMES: [&str; RECS] = [
-    "bind",
-    "table_lists",
-    "bind_ud",
-    "bind_roots",
-    "d3d_draw",
-    "view_create",
-    "mirror",
-    "list_reset",
-    "list_close",
-    "barriers",
-];
-
-/// `[calls, ns]` summed over all threads for each [`Rec`] bucket.
-static REC_TOTAL: [[AtomicU64; 2]; RECS] = [const { [AtomicU64::new(0), AtomicU64::new(0)] }; RECS];
-
-struct RecLocal {
-    calls: [Cell<u64>; RECS],
-    ns: [Cell<u64>; RECS],
-    adds: Cell<u32>,
-}
-
-thread_local! {
-    static REC_LOCAL: RecLocal = const {
-        RecLocal {
-            calls: [const { Cell::new(0) }; RECS],
-            ns: [const { Cell::new(0) }; RECS],
-            adds: Cell::new(0),
-        }
-    };
-}
-
-const REC_FLUSH: u32 = 256;
-
-pub(crate) struct RecGuard(Option<(Rec, Instant)>);
-
-#[inline]
-pub(crate) fn rec(what: Rec) -> RecGuard {
-    if !crate::cardzones::times() {
-        return RecGuard(None);
-    }
-    RecGuard(Some((what, Instant::now())))
-}
-
-impl Drop for RecGuard {
-    #[inline]
-    fn drop(&mut self) {
-        let Some((what, started)) = self.0 else { return };
-        let elapsed = started.elapsed().as_nanos() as u64;
-        let idx = what as usize;
-        REC_LOCAL.with(|l| {
-            l.calls[idx].set(l.calls[idx].get() + 1);
-            l.ns[idx].set(l.ns[idx].get() + elapsed);
-            let n = l.adds.get() + 1;
-            if n >= REC_FLUSH {
-                l.adds.set(0);
-                for (i, total) in REC_TOTAL.iter().enumerate() {
-                    let c = l.calls[i].replace(0);
-                    let t = l.ns[i].replace(0);
-                    if c != 0 {
-                        total[0].fetch_add(c, Relaxed);
-                        total[1].fetch_add(t, Relaxed);
-                    }
-                }
-            } else {
-                l.adds.set(n);
-            }
-        });
-    }
-}
-
 /// Something the title's threads do in a frame, placed in the frame by
 /// when it happens ([`happened`]).
 #[derive(Clone, Copy)]
@@ -453,19 +364,4 @@ pub(crate) fn report(frames: f64) {
         slept_us as f64 / 1e3 / frames,
         if fences.is_empty() { "none signalled".to_owned() } else { fences.join("; ") },
     );
-    let recs: Vec<String> = REC_TOTAL
-        .iter()
-        .zip(REC_NAMES)
-        .filter_map(|(sum, name)| {
-            let calls = sum[0].swap(0, Relaxed);
-            let ns = sum[1].swap(0, Relaxed);
-            (calls > 0).then(|| format!("{name} {:.2} ms ({:.0})", ns as f64 / 1e6 / frames, calls as f64 / frames))
-        })
-        .collect();
-    if !recs.is_empty() {
-        tracing::info!(
-            "recording CPU in layer (DARNER_CARD_TIMES), thread-ms/frame (calls/frame) over {frames:.0} frames: {}",
-            recs.join("; "),
-        );
-    }
 }

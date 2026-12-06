@@ -55,7 +55,7 @@ pub enum Target {
     /// Whether frame generation pauses while a movie plays full screen
     /// (`darner_gpu::dlssfg` `pause_in_movies`): 1 paused, 0 on.
     MoviePause,
-    /// MFG Unlocker or native RTX 50 MFG, enabled at the start
+    /// MFG Unlocker, a mod loaded at the start on a GeForce RTX 20 or 30
     /// (`darner_gpu::mfg`): 1 on, 0 off.
     MfgUnlocker,
     /// A size, two u32 fields of the title's settings block: the width at
@@ -423,9 +423,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generation",
         page: Page::Picture,
         label: "Frame generation",
-        about: "Pictures generated between the title's frames: one to five to each (2x to 6x; FSR makes one). 5x/6x need native NVIDIA MFG on an RTX 50 with MFG Unlocker enabled at start.",
+        about: "Pictures generated between the title's frames: one, two or three to each (2x to 4x; FSR makes one). Needs DLSS or FSR upscaling.",
         target: Target::FrameGeneration,
-        choices: &[c("off", 0.0), c("2x", 1.0), c("3x", 2.0), c("4x", 3.0), c("5x", 4.0), c("6x", 5.0)],
+        choices: &[c("off", 0.0), c("2x", 1.0), c("3x", 2.0), c("4x", 3.0)],
         when: When::Now,
         env: Some("DARNER_FRAME_GENERATION"),
     },
@@ -452,8 +452,8 @@ pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "mfg_unlocker",
         page: Page::Picture,
-        label: "MFG Unlocker (RTX 20/30; RTX 50 6x)",
-        about: "At start, loads MFGUnlocker.dll for RTX 20/30. On RTX 50 it opts into native Blackwell multi-frame generation up to 6x and loads no external DLL. NVIDIA does not support the RTX 20/30 workaround.",
+        label: "MFG Unlocker (RTX 20/30)",
+        about: "Someone else's mod (MFG Unlocker, MFGUnlocker.dll in %LOCALAPPDATA%\\darner\\mfg-unlocker) that lets a GeForce RTX 20 or 30 run DLSS frame generation. Loaded at the start only on those cards with frame generation on. NVIDIA does not support it.",
         target: Target::MfgUnlocker,
         choices: SWITCH,
         when: When::Start("the mod is loaded before the card's device is made"),
