@@ -1,0 +1,100 @@
+diff --git a/crates/darner-shader/src/emit/by_hash/stripped_gone.rs b/crates/darner-shader/src/emit/by_hash/stripped_gone.rs
+index fb9fb0fb..3e00e73d 100644
+--- a/crates/darner-shader/src/emit/by_hash/stripped_gone.rs
++++ b/crates/darner-shader/src/emit/by_hash/stripped_gone.rs
+@@ -45,18 +45,7 @@
+     0x03e3e26783a5799b, // CS_RayBudgeting_Cull_RayBinning (without early-outs; 3 branches left out)
+     0xd2b169b82f67ec5b, // CS_RayPrePass_Alpha (without skips, scalars followed; 20 branches left out)
+     0x7168dd781ca7efb9, // CS_RayPrePass_Opaque_SSR (without skips; 54 branches left out)
+-    0xd7db57731ada919b, // CS_ShadowRenderTiledCascadesAlphaPPPC (without skips, scalars followed; 316 branches left out)
+-    0xab5455fc6abb804f, // CS_ShadowRenderTiledCascadesAlpha (without skips, scalars followed; 163 branches left out)
+     0x191ecaed66eea3b1, // CS_ShadowRenderTiledCascades (without skips, scalars followed; 161 branches left out)
+-    0x31d703207b51549a, // CS_ShadowRenderTiledMiscAlpha (without skips, scalars followed; 155 branches left out)
+-    0x56f3bf2d9388e5a7, // CS_ShadowRenderTiledMiscCBPPPC (without skips, scalars followed; 280 branches left out)
+-    0x804b342cb4b9d1e9, // CS_ShadowRenderTiledMiscCB (without skips, scalars followed; 145 branches left out)
+-    0xabd7a22106898c66, // CS_ShadowRenderTiledMiscHairAlphaPPPC (without skips, scalars followed; 300 branches left out)
+-    0x1d44a723bdebbf27, // CS_ShadowRenderTiledMiscHairAlpha (without skips, scalars followed; 155 branches left out)
+-    0xb4b0427232707598, // CS_ShadowRenderTiledMiscHairPPPC (without skips, scalars followed; 296 branches left out)
+-    0x240cb516c1af0bc3, // CS_ShadowRenderTiledMiscHair (without skips, scalars followed; 153 branches left out)
+-    0x466ec41d3f9d24c0, // CS_ShadowRenderTiledMiscPPPC (without skips, scalars followed; 280 branches left out)
+-    0x65de113e23fa4fdd, // CS_ShadowRenderTiledMisc (without skips, scalars followed; 145 branches left out)
+     0x0c028454b58543f0, // CS_ShadowUnifiedClearRaster (without skips; 5 branches left out)
+     0xa1bf269d5b19f025, // CS_SortRayTiles (without skips; 6 branches left out)
+     0x5dc3b25986622949, // CS_TV_Tiled (wave-wide branches (last resort), without skips, scalars followed; 36 branches left out)
+diff --git a/crates/darner-shader/tests/tiled_shadows.rs b/crates/darner-shader/tests/tiled_shadows.rs
+new file mode 100644
+index 00000000..4b503502
+--- /dev/null
++++ b/crates/darner-shader/tests/tiled_shadows.rs
+@@ -0,0 +1,71 @@
++//! Regression guards for the `CS_ShadowRenderTiled*` wave32 rule tables.
++//!
++//! Kept under `tests/` (not in `src/emit/by_hash.rs`) so `darner_shader::sources()`
++//! stays unchanged and only the modified shader hashes re-translate in the cache.
++
++use std::collections::HashSet;
++
++#[allow(dead_code)]
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++enum Rule {
++    WaveWide,
++    LanePairs,
++    ConsoleBranches,
++    WaveWideMade,
++    LocalWaves,
++}
++
++const WHOLE: &[(u64, Rule)] = include!("../src/emit/by_hash/whole.rs");
++const STRIPPED_GONE: &[u64] = include!("../src/emit/by_hash/stripped_gone.rs");
++
++/// Every unreplaced `CS_ShadowRenderTiled*` variant (all 18 except
++/// `191ecaed66eea3b1`, which ships a hand-written HLSL replacement).
++const UNREPLACED_TILED_SHADOWS: &[u64] = &[
++    // Already LanePairs before this change (7)
++    0x804b342cb4b9d1e9, // CS_ShadowRenderTiledMiscCB
++    0xfa0bd10a35bfef3c, // CS_ShadowRenderTiledMiscAlphaPPPC
++    0xf133e35efed2a48a, // CS_ShadowRenderTiledCascadesAlphaCBPPPC
++    0x20b78ee12ecdb57d, // CS_ShadowRenderTiledCascadesCBPPPC
++    0xce79e9eba7ae0348, // CS_ShadowRenderTiledCascadesPPPC
++    0x922e1d0ee1e19a85, // CS_ShadowRenderTiledCascadesAlphaCB
++    0xbe6ce5d849d51127, // CS_ShadowRenderTiledCascadesCB
++    // Remaining unreplaced variants moved to LanePairs (10)
++    0x65de113e23fa4fdd, // CS_ShadowRenderTiledMisc
++    0x466ec41d3f9d24c0, // CS_ShadowRenderTiledMiscPPPC
++    0x56f3bf2d9388e5a7, // CS_ShadowRenderTiledMiscCBPPPC
++    0x31d703207b51549a, // CS_ShadowRenderTiledMiscAlpha
++    0x240cb516c1af0bc3, // CS_ShadowRenderTiledMiscHair
++    0x1d44a723bdebbf27, // CS_ShadowRenderTiledMiscHairAlpha
++    0xb4b0427232707598, // CS_ShadowRenderTiledMiscHairPPPC
++    0xabd7a22106898c66, // CS_ShadowRenderTiledMiscHairAlphaPPPC
++    0xab5455fc6abb804f, // CS_ShadowRenderTiledCascadesAlpha
++    0xd7db57731ada919b, // CS_ShadowRenderTiledCascadesAlphaPPPC
++];
++
++#[test]
++fn every_unreplaced_tiled_shadow_uses_lane_pairs() {
++    for &hash in UNREPLACED_TILED_SHADOWS {
++        let rule = WHOLE.iter().find(|&&(h, _)| h == hash).map(|&(_, r)| r);
++        assert_eq!(
++            rule,
++            Some(Rule::LanePairs),
++            "expected {hash:016x} to use Rule::LanePairs in WHOLE"
++        );
++    }
++}
++
++#[test]
++fn lane_pairs_programs_do_not_overlap_stripped_gone() {
++    let stripped: HashSet<u64> = STRIPPED_GONE.iter().copied().collect();
++    let overlap: Vec<String> = WHOLE
++        .iter()
++        .filter(|&&(_, r)| r == Rule::LanePairs)
++        .map(|&(h, _)| h)
++        .filter(|h| stripped.contains(h))
++        .map(|h| format!("{h:016x}"))
++        .collect();
++    assert!(
++        overlap.is_empty(),
++        "Rule::LanePairs entries in WHOLE must not redundantly appear in STRIPPED_GONE: {overlap:?}"
++    );
++}
