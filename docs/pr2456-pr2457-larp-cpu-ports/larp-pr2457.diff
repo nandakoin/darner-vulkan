@@ -1,0 +1,547 @@
+diff --git a/crates/larp-gpu/src/descriptor.rs b/crates/larp-gpu/src/descriptor.rs
+index 545b1eead..e394c5efe 100644
+--- a/crates/larp-gpu/src/descriptor.rs
++++ b/crates/larp-gpu/src/descriptor.rs
+@@ -522,7 +522,7 @@ struct Views {
+     shapes: usize,
+ }
+ 
+-static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
++static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
+     list: Vec::new(),
+     index: std::collections::BTreeMap::new(),
+     by_resource: std::collections::BTreeMap::new(),
+@@ -659,7 +659,7 @@ fn shape_number(shape: Shape) -> Option<u32> {
+         Err(_) => {
+             #[cfg(feature = "diagnostics")]
+             had(2);
+-            VIEWS.lock().unwrap_or_else(|e| e.into_inner()).shape(shape, h)?
++            VIEWS.write().unwrap_or_else(|e| e.into_inner()).shape(shape, h)?
+         }
+     };
+     SHAPE_NUMBERS.with_borrow_mut(|kept| {
+@@ -933,7 +933,7 @@ fn words_for(view: View) -> [u32; 2] {
+         }
+         _ => {}
+     }
+-    VIEWS.lock().unwrap_or_else(|e| e.into_inner()).entry(view)
++    VIEWS.write().unwrap_or_else(|e| e.into_inner()).entry(view)
+ }
+ 
+ /// For the memory line: the distinct views kept ([`Views`]), those of them
+@@ -947,7 +947,7 @@ fn words_for(view: View) -> [u32; 2] {
+ #[cfg(feature = "diagnostics")]
+ pub(crate) fn views_kept() -> [u64; 8] {
+     use std::sync::atomic::Ordering::Relaxed;
+-    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
++    let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
+     let each = size_of::<(View, u32)>() as u64;
+     let shape = size_of::<Shape>() as u64;
+     let (mut constants, mut placed) = (0, 0);
+@@ -1395,7 +1395,7 @@ pub(crate) fn forget(resource: usize) {
+         .lock()
+         .unwrap_or_else(|e| e.into_inner())
+         .remove(&resource);
+-    let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
++    let mut views = VIEWS.write().unwrap_or_else(|e| e.into_inner());
+     let Some(entries) = views.by_resource.remove(&resource) else {
+         return;
+     };
+@@ -1431,7 +1431,7 @@ pub(crate) fn forget(resource: usize) {
+ fn view_at(i: u32, generation: u32) -> Option<View> {
+     match generation >> KIND_SHIFT {
+         0 => {
+-            let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
++            let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
+             let (view, current) = views.list.get(i as usize)?;
+             (*current == generation).then(|| view.clone())
+         }
+diff --git a/crates/larp-gpu/src/descriptor/host.rs b/crates/larp-gpu/src/descriptor/host.rs
+index 0ce8bc525..0f794f7f7 100644
+--- a/crates/larp-gpu/src/descriptor/host.rs
++++ b/crates/larp-gpu/src/descriptor/host.rs
+@@ -152,8 +152,11 @@ pub(crate) enum By {
+     /// The title's write of the slot's record (a device call that makes or
+     /// copies a view), on the thread that writes.
+     Write,
+-    /// A draw that reads the slot through a table, or a pass for one.
++    /// A draw that reads the slot through a table.
+     Draw,
++    /// `draw::State::heap_buffers` scanning changed buffer slots: behaves like
++    /// [`By::Draw`] without echoing visited slots back into `HostHeap::changed`.
++    Pass,
+     /// A submission's drain, after the fills it sends ahead of its lists
+     /// (`super::mirror_now`).
+     Drain,
+@@ -1319,7 +1322,7 @@ impl HostHeap {
+     /// Records what title slot `index` now holds for shaders that pick
+     /// buffers from the heap: its element stride in the table, and whether
+     /// it is a buffer view at all.
+-    fn note_buffer(&self, index: u32, view: Option<&View>) {
++    fn note_buffer(&self, index: u32, view: Option<&View>, record_change: bool) {
+         if self.sampler {
+             return;
+         }
+@@ -1381,7 +1384,7 @@ impl HostHeap {
+             }
+             buffers.remove(&index)
+         };
+-        if was {
++        if was && record_change {
+             self.changed
+                 .lock()
+                 .unwrap_or_else(|e| e.into_inner())
+@@ -1663,7 +1666,8 @@ impl HostHeap {
+     /// makes it null.
+     fn make_from(&self, index: u32, handle: u64, by: By, again: bool) -> Option<View> {
+         let _zone = larp_tracy::zone_fine!("views: mirror a title slot");
+-        let for_draw = by == By::Draw;
++        let for_draw = matches!(by, By::Draw | By::Pass);
++        let record_change = by != By::Pass;
+         // Diagnostics: the title slots device calls write (they must lie
+         // below the host's own regions).
+         #[cfg(feature = "diagnostics")]
+@@ -1804,11 +1808,11 @@ impl HostHeap {
+                     std::sync::atomic::Ordering::Relaxed,
+                 );
+                 self.make_null(index);
+-                self.note_buffer(index, None);
++                self.note_buffer(index, None, record_change);
+                 crate::texevents::not_shown(handle);
+             } else if for_draw {
+                 // Left for later and stale since: out of the sets and the stride table.
+-                self.note_buffer(index, None);
++                self.note_buffer(index, None, record_change);
+             } else {
+                 // (A slot made null meanwhile whose record names no view now:
+                 // a hold of it is over; the title's write ends it, not a bind.)
+@@ -1861,7 +1865,7 @@ impl HostHeap {
+                     crate::texevents::not_shown(handle);
+                 }
+             }
+-            self.note_buffer(index, Some(&view));
++            self.note_buffer(index, Some(&view), record_change);
+             // A view of a texture object that has no host copy yet waits
+             // for it, as buffer views wait for a draw: the slot is made
+             // when the texture gets its copy (`super::make_waiting`), or
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index 12c7ec3e4..f997a8329 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -3811,7 +3811,7 @@ impl State {
+             let swept = (n >= named)
+                 .then(|| (host.buffer_changed(index), crate::descriptor::stage::seq(), crate::descriptor::ended_count()));
+             let handle = heap.handle(index);
+-            let view = handle.and_then(|handle| host.mirror(index, handle, true));
++            let view = handle.and_then(|handle| host.mirror_by(index, handle, crate::descriptor::host::By::Pass));
+             let now = match (&view, handle) {
+                 (Some(view), Some(handle)) => {
+                     // Every 64 views while the device lives (a cheap query).
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 230eb660f..81b09e00c 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -7664,10 +7664,10 @@ impl Host {
+         let due = crate::texevents::due();
+         if !due.is_empty() {
+             let began = std::time::Instant::now();
+-            for handle in due {
++            for &handle in &due {
+                 crate::descriptor::mirror_now(handle);
+-                crate::texevents::tried(handle);
+             }
++            crate::texevents::tried_batch(&due);
+             crate::texevents::flips_took(began.elapsed().as_micros() as u64);
+         }
+         // Last, so that a slot held on a released texture is flipped
+@@ -13710,6 +13710,11 @@ impl Meter {
+         let fps = frames / elapsed.as_secs_f64();
+         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
+         let draws = (drawn - self.drawn) as f64 / frames;
++        if draws >= 500.0 {
++            crate::pipeline::note_gameplay_frames(u64::from(self.frames));
++        } else {
++            crate::pipeline::note_non_gameplay_window();
++        }
+         (self.since, self.frames, self.drawn) = (now, 0, drawn);
+         // Of a frame, ms preparing submissions and ms waiting for the GPU.
+         let [cpu, gpu] = [0, 1].map(|i| {
+diff --git a/crates/larp-gpu/src/mips.rs b/crates/larp-gpu/src/mips.rs
+index 44f20379e..8de4c7398 100644
+--- a/crates/larp-gpu/src/mips.rs
++++ b/crates/larp-gpu/src/mips.rs
+@@ -794,6 +794,22 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
+ /// ([`read_into`]): the change is complete when they have all landed, at
+ /// once if there is none.
+ pub fn issued(handle: u64) {
++    // When a change has no pending storage reads (e.g. a mip-level drop that
++    // only copies kept levels on the GPU), pre-create its host texture here
++    // off the submit thread before `advance` queues `Op::Copy`, so
++    // `Host::mips_send` does not stall on D3D12MA / CreateHeap.
++    let precreate = with_mips(|m| {
++        let Ok(r) = record_in(&mut m.slots, handle) else { return None };
++        let c = r.changes.iter().rev().find(|c| !c.issued)?;
++        if c.open == 0 && !c.found {
++            c.hosted.as_ref().filter(|h| h.made().is_none()).cloned()
++        } else {
++            None
++        }
++    });
++    if let Some(hosted) = precreate {
++        let _ = hosted.texture(crate::texevents::Maker::Thread);
++    }
+     with_mips(|m| {
+         if let Err(kind) = mip_record(m, handle).map(|_| ()) {
+             return premise(kind, || format!("issued({handle:#x})"));
+@@ -1080,6 +1096,13 @@ pub fn landed(into: Destination, ok: bool) {
+             return;
+         }
+         Work::Change { id, shape, hosted, new, cpu, image, origin } => {
++            // Pre-create the host texture here on the IO completion thread
++            // (outside `MIPS` and `Host::submit`) so `Host::mips_send` never
++            // stalls the submit thread on D3D12MA / CreateHeap for streamed
++            // mip upgrades.
++            if hosted.made().is_none() {
++                let _ = hosted.texture(crate::texevents::Maker::Thread);
++            }
+             let image = shifted_image(image);
+             let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check());
+             (id, d, shape, new, origin)
+diff --git a/crates/larp-gpu/src/pipeline.rs b/crates/larp-gpu/src/pipeline.rs
+index b29fb4ea6..468637ddd 100644
+--- a/crates/larp-gpu/src/pipeline.rs
++++ b/crates/larp-gpu/src/pipeline.rs
+@@ -1087,6 +1087,18 @@ pub(crate) fn live_quads_report() {
+     );
+ }
+ 
++pub(crate) fn note_gameplay_frames(frames: u64) {
++    make::note_gameplay_frames(frames);
++}
++
++pub(crate) fn note_non_gameplay_window() {
++    make::note_non_gameplay_window();
++}
++
++pub(crate) fn world_loaded() -> bool {
++    make::world_loaded()
++}
++
+ #[cfg(test)]
+ mod stream_tests {
+     use super::{subobject_data_size, subobject_end};
+diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
+index af5a58485..b91830496 100644
+--- a/crates/larp-gpu/src/pipeline/make.rs
++++ b/crates/larp-gpu/src/pipeline/make.rs
+@@ -666,7 +666,16 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
+             }
+             BudgetedWait::DefaultPath => {
+                 if waits_for_all() {
+-                    wait_for(p, frame);
++                    // Keep synchronous waits for every compute and skin-bake
++                    // pipeline (`lasting()`) and during initial world load
++                    // (< 120 gameplay frames) so one-shot setup passes never
++                    // drop. Once the world is loaded, non-lasting graphics
++                    // pipelines build asynchronously on the background workers
++                    // so driving/exploring never stalls for seconds.
++                    let async_ok = !p.lasting() && world_loaded();
++                    if !async_ok {
++                        wait_for(p, frame);
++                    }
+                 } else {
+                     wait(p, frame);
+                     if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
+@@ -735,6 +744,61 @@ fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
+     (ms > 0).then(|| Duration::from_millis(ms))
+ }
+ 
++/// Gameplay frames (>= 500 draws) rendered in the current world. Once a world
++/// has finished loading (120 gameplay frames), non-lasting graphics pipelines
++/// build asynchronously on background workers. Returning to a menu/loading
++/// screen (3 consecutive <500-draw windows) resets the counter so a newly
++/// loaded world/mission gets synchronous first-frame waits again.
++static GAMEPLAY_FRAMES: AtomicU64 = AtomicU64::new(0);
++static NON_GAMEPLAY_WINDOWS: AtomicU64 = AtomicU64::new(0);
++
++pub(crate) fn note_gameplay_frames(frames: u64) {
++    NON_GAMEPLAY_WINDOWS.store(0, Ordering::Relaxed);
++    GAMEPLAY_FRAMES.fetch_add(frames, Ordering::Relaxed);
++}
++
++pub(crate) fn note_non_gameplay_window() {
++    if NON_GAMEPLAY_WINDOWS.fetch_add(1, Ordering::Relaxed) + 1 >= 3 {
++        GAMEPLAY_FRAMES.store(0, Ordering::Relaxed);
++    }
++}
++
++pub(crate) fn world_loaded() -> bool {
++    GAMEPLAY_FRAMES.load(Ordering::Relaxed) >= 120
++}
++
++#[cfg(test)]
++mod world_load_tests {
++    use super::{GAMEPLAY_FRAMES, NON_GAMEPLAY_WINDOWS, note_gameplay_frames, note_non_gameplay_window, world_loaded};
++    use std::sync::atomic::Ordering;
++
++    #[test]
++    fn world_loaded_resets_across_menu_and_world_reload() {
++        GAMEPLAY_FRAMES.store(0, Ordering::Relaxed);
++        NON_GAMEPLAY_WINDOWS.store(0, Ordering::Relaxed);
++
++        assert!(!world_loaded());
++        note_gameplay_frames(119);
++        assert!(!world_loaded());
++        note_gameplay_frames(1);
++        assert!(world_loaded());
++
++        // Brief 1-2s hiccup (<3 windows) keeps gameplay state; >=3 non-gameplay
++        // windows (menu / loading transition) resets readiness for the next world.
++        note_non_gameplay_window();
++        note_non_gameplay_window();
++        assert!(world_loaded());
++        note_non_gameplay_window();
++        assert!(!world_loaded());
++
++        // Second world loads synchronously until 120 gameplay frames again.
++        note_gameplay_frames(60);
++        assert!(!world_loaded());
++        note_gameplay_frames(60);
++        assert!(world_loaded());
++    }
++}
++
+ /// Opt-in per-frame wait budget (`LARP_PIPELINE_WAIT_MS=<ms>`) for
+ /// non-lasting graphics pipelines. Unset or 0 keeps the default wait path.
+ fn pipeline_wait_budget() -> Option<Duration> {
+@@ -2044,6 +2108,8 @@ fn workers() -> bool {
+     *RUNNING.get_or_init(|| {
+         let mut running = false;
+         let (steady, while_held) = worker_count();
++        let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
++        let post_load_cap = (logical / 4).clamp(2, 6).min(steady);
+         for i in 0..while_held {
+             let mut builder = std::thread::Builder::new().name(format!("larp-pipelines-{i}"));
+             if let Some(stack) = worker_stack() {
+@@ -2060,7 +2126,7 @@ fn workers() -> bool {
+                     };
+                     let mut raised: Option<bool> = None;
+                     loop {
+-                        if leaves(i, steady, holding_input()) {
++                        if leaves(i, steady, holding_input()) || (world_loaded() && i >= post_load_cap) {
+                             WORKERS.fetch_sub(1, Ordering::Relaxed);
+                             return;
+                         }
+diff --git a/crates/larp-gpu/src/texevents.rs b/crates/larp-gpu/src/texevents.rs
+index 81185525d..80ce387bf 100644
+--- a/crates/larp-gpu/src/texevents.rs
++++ b/crates/larp-gpu/src/texevents.rs
+@@ -956,28 +956,58 @@ fn read_late(late: &Late, by_drain: bool) {
+     }
+ }
+ 
+-/// Hands `late` to the texture thread, started at the first one. Without
+-/// the thread the drain reads it.
++/// Hands `late` to the texture worker pool (4 threads), started at the first
++/// one. Without the pool the drain reads it.
+ fn send_late(late: &Arc<Late>) {
+-    static THREAD: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Arc<Late>>>>> = OnceLock::new();
+-    let thread = THREAD.get_or_init(|| {
+-        let (send, receive) = std::sync::mpsc::channel::<Arc<Late>>();
+-        let work = move || {
+-            crate::host::frame_thread();
+-            for late in receive {
+-                read_late(&late, false);
+-            }
+-        };
+-        match std::thread::Builder::new().name("larp-textures".into()).spawn(work) {
+-            Ok(_) => Some(Mutex::new(send)),
+-            Err(e) => {
+-                tracing::warn!("texture events: no texture thread, the drains read the textures' bytes: {e}");
+-                None
++    struct Pool {
++        queue: Mutex<std::collections::VecDeque<Arc<Late>>>,
++        wake: std::sync::Condvar,
++    }
++    static POOL: OnceLock<Option<Arc<Pool>>> = OnceLock::new();
++    let pool = POOL.get_or_init(|| {
++        let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
++        let workers = (logical / 4).clamp(2, 4);
++        let pool = Arc::new(Pool {
++            queue: Mutex::new(std::collections::VecDeque::new()),
++            wake: std::sync::Condvar::new(),
++        });
++        let mut spawned = 0usize;
++        for i in 0..workers {
++            let p = pool.clone();
++            let work = move || {
++                crate::host::frame_thread();
++                loop {
++                    let item = {
++                        let mut q = p.queue.lock().unwrap_or_else(|e| e.into_inner());
++                        loop {
++                            if let Some(item) = q.pop_front() {
++                                break item;
++                            }
++                            q = p.wake.wait(q).unwrap_or_else(|e| e.into_inner());
++                        }
++                    };
++                    read_late(&item, false);
++                }
++            };
++            match std::thread::Builder::new().name(format!("larp-textures-{i}")).spawn(work) {
++                Ok(_) => spawned += 1,
++                Err(e) => {
++                    tracing::warn!("texture events: could not spawn texture worker {i}: {e}");
++                }
+             }
+         }
++        if spawned > 0 {
++            tracing::info!(workers = spawned, "texture events: started parallel detile worker pool");
++            Some(pool)
++        } else {
++            None
++        }
+     });
+-    if let Some(send) = thread {
+-        let _ = send.lock().unwrap_or_else(|e| e.into_inner()).send(late.clone());
++    if let Some(pool) = pool {
++        let mut q = pool.queue.lock().unwrap_or_else(|e| e.into_inner());
++        q.push_back(late.clone());
++        drop(q);
++        pool.wake.notify_one();
+     }
+ }
+ 
+@@ -2295,16 +2325,21 @@ pub(crate) fn record_as_made(handle: u64) {
+     }
+ }
+ 
+-/// After the drain made the due slot at `handle` again: one still due was
+-/// not made (no shader-visible heap has the handle: every other making
+-/// ends the hold), and the hold is given up.
+-pub(crate) fn tried(handle: u64) {
++/// Batch version of `tried`: acquires `HELD` once for all due handles in a
++/// submission drain instead of locking per handle.
++pub(crate) fn tried_batch(handles: &[u64]) {
+     let mut held = held();
+-    if held.get(&handle).is_some_and(|h| h.due)
+-        && let Some(h) = held.remove(&handle)
+-    {
+-        HOLDING.fetch_sub(1, Relaxed);
+-        h.given_up(GAVE_UP_NOT_MADE);
++    let mut removed = 0u64;
++    for &handle in handles {
++        if held.get(&handle).is_some_and(|h| h.due)
++            && let Some(h) = held.remove(&handle)
++        {
++            removed += 1;
++            h.given_up(GAVE_UP_NOT_MADE);
++        }
++    }
++    if removed > 0 {
++        HOLDING.fetch_sub(removed, Relaxed);
+     }
+ }
+ 
+@@ -3630,32 +3665,93 @@ pub(crate) fn take() -> Option<Drained> {
+     }
+     #[cfg(feature = "diagnostics")]
+     let began = std::time::Instant::now();
++    // On <= 8 GB cards in steady gameplay, pace texture-event uploads to at
++    // most 32 MiB per frame so a 250+ MB streaming burst does not stall WDDM
++    // MakeResident inside a single ExecuteCommandLists for 250+ ms.
++    const DRAIN_FRAME_BUDGET: u64 = 32 << 20;
++    static DRAIN_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
++    static DRAIN_FRAME_BYTES: AtomicU64 = AtomicU64::new(0);
++    let pace = crate::cardmem::figures().is_some_and(|f| f.budget < (10 << 30))
++        && crate::pipeline::world_loaded();
++    let frame = crate::frame::current();
++    if pace && DRAIN_FRAME.swap(frame, Relaxed) != frame {
++        DRAIN_FRAME_BYTES.store(0, Relaxed);
++    }
++
+     // Every upload that waits has its bytes before it leaves the queue,
+     // where a release of its memory still finds it: the drain reads those
+     // the texture thread has not reached, and waits for the one it is in.
+     let (pending, mirrors, unbind) = loop {
+-        let unread: Vec<Arc<Late>> = with_queue(|q| {
+-            let unread = |p: &&Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading);
+-            q.uploads.iter().filter(unread).map(|p| p.late.clone()).collect()
++        let spent = if pace { DRAIN_FRAME_BYTES.load(Relaxed) } else { 0 };
++        let remaining = if pace { DRAIN_FRAME_BUDGET.saturating_sub(spent) } else { u64::MAX };
++        let (unread, cap_n) = with_queue(|q| {
++            let cap_n = if !pace {
++                q.uploads.len()
++            } else if remaining == 0 {
++                0
++            } else {
++                let mut acc = 0u64;
++                let mut n = 0usize;
++                for p in &q.uploads {
++                    let sz = (p.late.shape.size as u64).max(1);
++                    if n > 0 && acc.saturating_add(sz) > remaining {
++                        break;
++                    }
++                    acc = acc.saturating_add(sz);
++                    n += 1;
++                    if acc >= remaining {
++                        break;
++                    }
++                }
++                n
++            };
++            let unread: Vec<Arc<Late>> = q.uploads[..cap_n]
++                .iter()
++                .filter(|p| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading))
++                .map(|p| p.late.clone())
++                .collect();
++            (unread, cap_n)
+         });
+         for late in &unread {
+             read_late(late, true);
+         }
+         let taken = with_queue(|q| {
+-            if q.uploads.iter().any(|p| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading)) {
++            let take_n = cap_n.min(q.uploads.len());
++            if q.uploads[..take_n]
++                .iter()
++                .any(|p| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading))
++            {
+                 return None;
+             }
+-            if q.uploads.is_empty() && q.mirrors.is_empty() && q.unbind.is_empty() {
++            if take_n == 0 && q.unbind.is_empty() && q.mirrors.is_empty() {
+                 return Some(None);
+             }
+-            q.bytes = 0;
+-            Some(Some((std::mem::take(&mut q.uploads), std::mem::take(&mut q.mirrors), std::mem::take(&mut q.unbind))))
++            let pending: Vec<Pending> = if take_n == q.uploads.len() {
++                q.bytes = 0;
++                std::mem::take(&mut q.uploads)
++            } else {
++                let mut batch_counted = 0u64;
++                for p in &q.uploads[..take_n] {
++                    if let Bytes::Read(_, c) = *p.late.state() {
++                        batch_counted = batch_counted.saturating_add(c);
++                    }
++                }
++                q.bytes = q.bytes.saturating_sub(batch_counted);
++                q.uploads.drain(..take_n).collect()
++            };
++            let unbind = std::mem::take(&mut q.unbind);
++            let mirrors = std::mem::take(&mut q.mirrors);
++            Some(Some((pending, mirrors, unbind)))
+         });
+         match taken {
+             Some(taken) => break taken?,
+             None => continue,
+         }
+     };
++    if pace && !pending.is_empty() {
++        let batch_bytes: u64 = pending.iter().map(|p| p.late.shape.size as u64).sum();
++        DRAIN_FRAME_BYTES.fetch_add(batch_bytes, Relaxed);
++    }
+     add(DRAINS, 1);
+     let mut uploads = Vec::with_capacity(pending.len());
+     #[cfg(feature = "diagnostics")]

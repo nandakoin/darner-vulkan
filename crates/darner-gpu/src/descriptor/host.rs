@@ -143,8 +143,11 @@ pub(crate) enum By {
     /// The title's write of the slot's record (a device call that makes or
     /// copies a view), on the thread that writes.
     Write,
-    /// A draw that reads the slot through a table, or a pass for one.
+    /// A draw that reads the slot through a table.
     Draw,
+    /// `draw::State::heap_buffers` scanning changed buffer slots: behaves like
+    /// [`By::Draw`] without echoing visited slots back into `HostHeap::changed`.
+    Pass,
     /// A submission's drain, after the fills it sends ahead of its lists
     /// (`super::mirror_now`).
     Drain,
@@ -1286,7 +1289,7 @@ impl HostHeap {
     /// Records what title slot `index` now holds for shaders that pick
     /// buffers from the heap: its element stride in the table, and whether
     /// it is a buffer view at all.
-    fn note_buffer(&self, index: u32, view: Option<&View>) {
+    fn note_buffer(&self, index: u32, view: Option<&View>, record_change: bool) {
         if self.sampler {
             return;
         }
@@ -1332,7 +1335,7 @@ impl HostHeap {
                 removed
             }
         };
-        if was {
+        if was && record_change {
             self.changed
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1630,7 +1633,8 @@ impl HostHeap {
     fn make_from(&self, index: u32, handle: u64, by: By, again: bool) -> Option<View> {
         let _zone = darner_tracy::zone_fine!("views: mirror a title slot");
         let _rec = crate::framewaits::rec(crate::framewaits::Rec::Mirror);
-        let for_draw = by == By::Draw;
+        let for_draw = matches!(by, By::Draw | By::Pass);
+        let record_change = by != By::Pass;
         // `DARNER_BUFFER_AHEAD`: a draw's making, for its buffer fetches' account.
         let _drawing = if for_draw { crate::bufahead::drawing() } else { None };
         // Diagnostics: the title slots device calls write (they must lie
@@ -1768,11 +1772,11 @@ impl HostHeap {
                 }
                 made[pos] = (0, NULL_OTHER);
                 self.make_null(index);
-                self.note_buffer(index, None);
+                self.note_buffer(index, None, record_change);
                 crate::texevents::not_shown(handle);
             } else if for_draw {
                 // Left for later and stale since: out of the sets and the stride table.
-                self.note_buffer(index, None);
+                self.note_buffer(index, None, record_change);
             } else {
                 // (A slot made null meanwhile whose record names no view now:
                 // a hold of it is over; the title's write ends it, not a bind.)
@@ -1825,7 +1829,7 @@ impl HostHeap {
                     crate::texevents::not_shown(handle);
                 }
             }
-            self.note_buffer(index, Some(&view));
+            self.note_buffer(index, Some(&view), record_change);
             // A view of a texture object that has no host copy yet waits
             // for it, as buffer views wait for a draw: the slot is made
             // when the texture gets its copy (`super::make_waiting`), or

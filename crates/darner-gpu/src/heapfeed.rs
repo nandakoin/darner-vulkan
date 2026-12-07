@@ -1876,7 +1876,12 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
             len: q.len,
         })
         .collect();
-    host.copy_send(number, &copies);
+    // The copies' bytes on the graphics queue by a scatter compute shader
+    // ([`crate::host::Host::heap_scatter_send`]) where there are enough of
+    // them; otherwise to the copy queue.
+    if !host.heap_scatter_send(number, &copies) {
+        host.copy_send(number, &copies);
+    }
     // A buffer of its own is kept until this submission has finished (its
     // queue ran behind the copy); an arena's piece by its arena.
     for q in queued {
