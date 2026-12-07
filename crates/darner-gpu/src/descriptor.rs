@@ -316,12 +316,6 @@ impl Drop for Heap {
     fn drop(&mut self) {
         let at = std::ptr::from_ref::<Heap>(self) as usize;
         shader_heaps_change(|heaps| heaps.retain(|&(_, _, h)| h != at));
-        // Both caches are keyed by the HostHeap's address, which a later
-        // Box<Heap> may reuse. Drop them before this heap's fields go.
-        if let Some(Some(host)) = self.host.get() {
-            crate::draw::forget_heap(host);
-            crate::memory::forget_heap(host);
-        }
     }
 }
 
@@ -1215,7 +1209,7 @@ static ENDED: std::sync::Mutex<std::collections::VecDeque<(u64, u32)>> =
 static ENDED_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Entries [`ENDED`] keeps: after more releases than this between two asks,
 /// the asker is told that it does not have them all.
-const ENDED_LOG: usize = 1 << 14;
+const ENDED_LOG: usize = 1 << 16;
 
 /// How many table entries releases have ended so far. A record read after
 /// this count names a view a later release ends only with a later count.

@@ -130,7 +130,10 @@ unsafe impl Sync for Host {}
 /// releases reach the host at once, from its own threads, while the host
 /// runs a submission: freeing there is a GPU page fault on the freed
 /// texture (a device hang).
-static RETIRED: Mutex<Vec<(u64, Retired)>> = Mutex::new(Vec::new());
+static RETIRED: Mutex<std::collections::BTreeMap<u64, Vec<Retired>>> =
+    Mutex::new(std::collections::BTreeMap::new());
+/// Lock-free count of objects currently queued in `RETIRED`.
+static RETIRED_WAITING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// Submissions started and finished (waited for).
 static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1090,26 +1093,37 @@ pub(crate) fn retire<T: 'static>(object: T) {
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
+    RETIRED_WAITING.fetch_add(1, Ordering::Relaxed);
     RETIRED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .push((target, Retired(Box::new(object))));
+        .entry(target)
+        .or_default()
+        .push(Retired(Box::new(object)));
 }
 
 /// Drops what waited for submissions up to `finished`.
 fn bury(finished: u64) {
-    let done: Vec<(u64, Retired)> = {
+    if RETIRED_WAITING.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let done: std::collections::BTreeMap<u64, Vec<Retired>> = {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
         if retired.is_empty() {
             return;
         }
-        let (done, keep) = std::mem::take(&mut *retired)
-            .into_iter()
-            .partition(|(at, _)| *at <= finished);
-        *retired = keep;
-        done
+        if finished == u64::MAX {
+            std::mem::take(&mut *retired)
+        } else {
+            let keep = retired.split_off(&(finished + 1));
+            std::mem::replace(&mut *retired, keep)
+        }
     };
-    drop(done);
+    if !done.is_empty() {
+        let count: usize = done.values().map(Vec::len).sum();
+        RETIRED_WAITING.fetch_sub(count, Ordering::Relaxed);
+        drop(done);
+    }
 }
 
 /// Objects [`retire`] dropped at once (no submission was running) and
@@ -1855,8 +1869,6 @@ fn create() -> windows::core::Result<Host> {
         let mut device: Option<ID3D12Device> = None;
         D3D12CreateDevice(adapter_unk.as_ref(), D3D_FEATURE_LEVEL_12_0, &mut device)?;
         let device = device.ok_or_else(windows::core::Error::empty)?;
-        // Before anything else has a static sampler.
-        crate::pipeline::samplers::prime(&device);
         #[cfg(feature = "aftermath")]
         crate::aftermath::initialize(&device);
         enhanced_barriers(&device)?;
@@ -2630,6 +2642,20 @@ fn record_twin_copy(
 pub(crate) fn dred_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DARNER_D3D12_DRED").is_some())
+}
+
+/// Whether per-draw `SetMarker` breadcrumbs are recorded in release builds
+/// (`DARNER_D3D12_DRED=markers`). Keeping them opt-in avoids per-draw UTF-16
+/// allocations while DRED breadcrumbs/page-faults stay active under
+/// `DARNER_D3D12_DRED=1`.
+#[cfg(not(feature = "diagnostics"))]
+fn dred_markers_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("DARNER_D3D12_DRED")
+            .ok()
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("markers"))
+    })
 }
 
 /// Indirect mesh dispatches since the last frame line: the largest group
@@ -9353,6 +9379,7 @@ impl Host {
         batch.flush();
         batch.refreshes.reuse();
         batch.index.reuse();
+        batch.last_index = (0, 0);
         BATCH_POOL.with(|b| *b.borrow_mut() = batch);
         crate::submitzones::to(crate::submitzones::Place::Snapshots);
         crate::watch::ask_once_end();
@@ -10580,7 +10607,7 @@ impl HostList {
     /// command of the layer's own has no marker before it.
     #[cfg(not(feature = "diagnostics"))]
     pub(crate) fn note_program(&self, what: impl FnOnce() -> String) {
-        if dred_on() {
+        if dred_markers_on() {
             self.marker(what(), None);
         }
     }
@@ -10638,6 +10665,9 @@ impl HostList {
 
     /// Notes a pipeline the list binds.
     pub(crate) fn used_pipeline(&self, name: &str) {
+        if !dred_on() && !cfg!(feature = "diagnostics") {
+            return;
+        }
         let tag = pipeline_name_tag(name);
         let slot = &self.pipelines_lately[((tag >> 1) as usize) & (PIPELINES_LATELY - 1)];
         if slot.load(Ordering::Relaxed) == tag {
@@ -11702,6 +11732,19 @@ static WIDE_REFRESH: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::ato
 /// lists of a world submission sample the same textures, and a texture in
 /// physical-page memory is hashed whole each time it is checked. Checked
 /// once, it is checked again only after a step that writes title memory.
+/// `DARNER_REFRESH_ADD_SIFT`: sift out known-clean write-watched refreshes
+/// under `watch::ask_once` when added to a [`Batch`] instead of queuing and
+/// flushing them (on by default; `0`/`off` disables).
+fn add_sift() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("DARNER_REFRESH_ADD_SIFT").ok().is_some_and(|v| {
+            let t = v.trim();
+            t == "0" || t.eq_ignore_ascii_case("off") || t.eq_ignore_ascii_case("false")
+        })
+    })
+}
+
 #[derive(Default)]
 struct Batch {
     refreshes: Vec<Gathered>,
@@ -11710,6 +11753,8 @@ struct Batch {
     /// for every refresh of a submission was tens of millions of
     /// comparisons a frame.
     index: FastMap<usize, usize>,
+    /// Last `(shadow_ptr, index)` looked up in this batch for O(1) consecutive hits.
+    last_index: (usize, usize),
 }
 
 /// What a batch has gathered for one copy.
@@ -11733,10 +11778,14 @@ impl Batch {
     /// The copy's entry, made if it has none.
     fn entry(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> &mut Gathered {
         let key = std::sync::Arc::as_ptr(shadow) as usize;
+        if self.last_index.0 == key && key != 0 {
+            return &mut self.refreshes[self.last_index.1];
+        }
         let at = match self.index.get(&key) {
             Some(&at) => at,
             None => {
-                self.index.insert(key, self.refreshes.len());
+                let at = self.refreshes.len();
+                self.index.insert(key, at);
                 self.refreshes.push(Gathered {
                     shadow: shadow.clone(),
                     from: usize::MAX,
@@ -11747,14 +11796,34 @@ impl Batch {
                     #[cfg(feature = "diagnostics")]
                     exact_members: Vec::new(),
                 });
-                self.refreshes.len() - 1
+                at
             }
         };
+        self.last_index = (key, at);
         &mut self.refreshes[at]
     }
 
     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize, ask: Ask) {
+        let key = std::sync::Arc::as_ptr(shadow) as usize;
         let end = address + len;
+        if self.last_index.0 == key && key != 0 {
+            let r = &mut self.refreshes[self.last_index.1];
+            (r.from, r.to) = (r.from.min(address), r.to.max(end));
+            #[cfg(feature = "diagnostics")]
+            if crate::askwhy::on() {
+                r.members.push((address, len, ask));
+            }
+            #[cfg(not(feature = "diagnostics"))]
+            let _ = ask;
+            return;
+        }
+        if add_sift()
+            && !self.index.contains_key(&key)
+            && crate::watch::kept()
+            && shadow.nothing_new(address, len)
+        {
+            return;
+        }
         let r = self.entry(shadow);
         (r.from, r.to) = (r.from.min(address), r.to.max(end));
         #[cfg(feature = "diagnostics")]
@@ -11789,6 +11858,7 @@ impl Batch {
         let Some(at) = self.index.remove(&(std::sync::Arc::as_ptr(shadow) as usize)) else {
             return;
         };
+        self.last_index = (0, 0);
         let gathered = self.refreshes.swap_remove(at);
         // The last entry took its place.
         if let Some(moved) = self.refreshes.get(at) {
@@ -11849,6 +11919,10 @@ impl Batch {
     fn flush(&mut self) {
         let _zone = darner_tracy::zone!("flush: refreshes");
         self.index.clear();
+        self.last_index = (0, 0);
+        if self.refreshes.is_empty() {
+            return;
+        }
         let _phase = crate::vmcalls::enter(if self.refreshes.len() >= WIDE_FROM {
             crate::vmcalls::Phase::RefreshWide
         } else {
@@ -11879,12 +11953,14 @@ impl Batch {
             let me = std::thread::current().id();
             let times = std::sync::Arc::new([const { std::sync::atomic::AtomicU64::new(0) }; 3]);
             let n = self.refreshes.len() as u64;
-            let jobs: Vec<Box<dyn FnOnce() + Send>> = self
-                .refreshes
-                .drain(..)
-                .map(|gathered| {
-                    let times = times.clone();
-                    Box::new(move || {
+            let chunk = self.refreshes.len().div_ceil(16).max(4);
+            let mut jobs: Vec<Box<dyn FnOnce() + Send>> = Vec::with_capacity(self.refreshes.len().div_ceil(chunk));
+            while !self.refreshes.is_empty() {
+                let take = chunk.min(self.refreshes.len());
+                let batch_slice: Vec<Gathered> = self.refreshes.drain(..take).collect();
+                let times = times.clone();
+                jobs.push(Box::new(move || {
+                    for gathered in batch_slice {
                         let at = std::time::Instant::now();
                         Self::update(gathered);
                         let us = at.elapsed().as_micros() as u64;
@@ -11893,9 +11969,9 @@ impl Batch {
                         if std::thread::current().id() == me {
                             times[2].fetch_add(us, Ordering::Relaxed);
                         }
-                    }) as Box<dyn FnOnce() + Send>
-                })
-                .collect();
+                    }
+                }) as Box<dyn FnOnce() + Send>);
+            }
             crate::shadow::wide_run(jobs);
             let wall = started.elapsed().as_micros() as u64;
             for (i, v) in [1, wall, n, times[0].load(Ordering::Relaxed), times[1].load(Ordering::Relaxed), times[2].load(Ordering::Relaxed)]

@@ -1,6 +1,6 @@
 @echo off
 setlocal EnableExtensions DisableDelayedExpansion
-title Darner v5 (perf-40fps-pipeline) - Async Submit, 3-Buffer Overlap, Shader & Shadow Opts
+title Darner v6 Pre-Test (pre-v6-gemini-test) - 20 Native FPS Pipeline Optimizations
 if not defined DARNER_GAME_DIR set "DARNER_GAME_DIR=E:\games\GTA6"
 if not exist "%DARNER_GAME_DIR%\game_scarlett_master.exe" (
   echo Set DARNER_GAME_DIR to your dump folder containing game_scarlett_master.exe. 1>&2
@@ -23,10 +23,16 @@ if not defined DARNER_LOG if not defined RUST_LOG set "DARNER_LOG=info"
  --dlss quality ^
  --reflex off ^
  --set DARNER_RT=hardware ^
+ --set DARNER_RT_WHOLE=1 ^
  --set DARNER_MAX_FRAME_LATENCY=1 ^
+ --set DARNER_SWAPCHAIN_BUFFERS=3 ^
  --set DARNER_LATE_MOST=512 ^
  --set DARNER_ASYNC_SUBMIT=1 ^
  --set DARNER_EARLY_COPY_FLUSH=1 ^
+ --set DARNER_REFRESH_ADD_SIFT=1 ^
+ --set DARNER_BUFFER_AHEAD_FRAME_MB=64 ^
+ --set DARNER_BUFFER_AHEAD_FRAME_N=64 ^
+ --set DARNER_BUFFER_AHEAD_IDLE_MB=256 ^
  --set DARNER_COPY_SLABS=1 ^
  --set DARNER_ONE_MAKER=1 ^
  --set DARNER_CORES=free ^

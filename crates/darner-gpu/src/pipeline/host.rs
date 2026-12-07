@@ -660,8 +660,6 @@ impl HostPipeline {
         let mut param_keys: Vec<RootParamKey> = Vec::new();
         let mut sampler_keys: Vec<StaticSamplerKey> = Vec::new();
         let mut bound = Vec::new();
-        // Where the driver keeps the static samplers (`super::samplers`).
-        let mut places = Vec::new();
         for &(shader, visibility, quad) in &stages {
             let translated = translation(shader, quad)?;
             let t = &translated.host;
@@ -741,7 +739,6 @@ impl HostPipeline {
                     });
                 }
             }
-            places.extend(super::samplers::places(&host.device, &t.static_samplers));
             for (n, s) in t.static_samplers.iter().enumerate() {
                 sampler_keys.push(StaticSamplerKey {
                     filter: s.filter as i32,
@@ -774,14 +771,7 @@ impl HostPipeline {
         };
         let root = cached_root.root.clone();
         // Only names the cached blobs from here on.
-        let mut blob_with_places;
-        let root_blob: &[u8] = if places.is_empty() {
-            &cached_root.blob
-        } else {
-            blob_with_places = cached_root.blob.to_vec();
-            blob_with_places.extend(places);
-            &blob_with_places
-        };
+        let root_blob: &[u8] = &cached_root.blob;
         let code = |i: usize| {
             stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)).map_or(
                 D3D12_SHADER_BYTECODE::default(),

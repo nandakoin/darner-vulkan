@@ -82,6 +82,10 @@ pub(crate) struct HostHeap {
     /// released the resource may still be read, and a freed host resource
     /// read there is a GPU page fault (the console reads stale memory).
     kept: Vec<Mutex<Option<ID3D12Resource>>>,
+    /// Set once any dynamic slot (`index >= dynamic_base`) stores a resource in
+    /// `kept`, allowing `HostHeap::release()` to skip scanning `kept` mutexes
+    /// when dynamic slots never hold kept resources.
+    dynamic_kept: std::sync::atomic::AtomicBool,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<(u32, Vec<bool>)>,
@@ -503,6 +507,7 @@ impl HostHeap {
                 })
                 .collect(),
             kept: (0..slots_end).map(|_| Mutex::new(None)).collect(),
+            dynamic_kept: std::sync::atomic::AtomicBool::new(false),
             // (A view heap's first dynamic slot is the heap view's for good:
             // `HostHeap::heap_view`; with the loop report its second is
             // the report's, `crate::loopreport`.)
@@ -1343,10 +1348,19 @@ impl HostHeap {
         let Some(at) = first.checked_sub(self.dynamic_base) else {
             return;
         };
-        let old = give_back(&self.next, &self.kept, self.dynamic_base, self.dynamic, at, n, |given| {
-            self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
-            self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
-        });
+        let old = give_back(
+            &self.next,
+            &self.kept,
+            self.dynamic_kept.load(std::sync::atomic::Ordering::Acquire),
+            self.dynamic_base,
+            self.dynamic,
+            at,
+            n,
+            |given| {
+                self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
+                self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+            },
+        );
         for old in old {
             crate::host::retire(old);
         }
@@ -1427,6 +1441,9 @@ impl HostHeap {
             crate::host::shown_after_let_go(resource, index, "kept by the slot");
         }
         if let Some(slot) = self.kept.get(index as usize) {
+            if resource.is_some() && index >= self.dynamic_base {
+                self.dynamic_kept.store(true, std::sync::atomic::Ordering::Release);
+            }
             let old = std::mem::replace(&mut *slot.lock().unwrap_or_else(|e| e.into_inner()), resource);
             // A running submission may still read the old resource through
             // this slot.
@@ -1446,6 +1463,9 @@ impl HostHeap {
         #[cfg(feature = "diagnostics")]
         crate::host::shown_after_let_go(resource, index, "kept by the slot");
         if let Some(slot) = self.kept.get(index as usize) {
+            if index >= self.dynamic_base {
+                self.dynamic_kept.store(true, std::sync::atomic::Ordering::Release);
+            }
             let mut kept = slot.lock().unwrap_or_else(|e| e.into_inner());
             if kept.as_ref().is_some_and(|k| k.as_raw() == resource.as_raw()) {
                 return;
@@ -3777,6 +3797,7 @@ pub(super) fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 fn give_back<T>(
     next: &Mutex<(u32, Vec<bool>)>,
     kept: &[Mutex<Option<T>>],
+    check_kept: bool,
     base: u32,
     dynamic: u32,
     at: u32,
@@ -3793,11 +3814,13 @@ fn give_back<T>(
                 continue;
             }
             count += 1;
-            let index = (base as usize).saturating_add(at as usize + i);
-            if let Some(slot) = kept.get(index)
-                && let Some(resource) = slot.lock().unwrap_or_else(|e| e.into_inner()).take()
-            {
-                old.push(resource);
+            if check_kept {
+                let index = (base as usize).saturating_add(at as usize + i);
+                if let Some(slot) = kept.get(index)
+                    && let Some(resource) = slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+                {
+                    old.push(resource);
+                }
             }
             *taken = false;
         }

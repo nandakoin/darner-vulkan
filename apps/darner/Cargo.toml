@@ -14,6 +14,9 @@ darner-loader.workspace = true
 darner-hle.workspace = true
 darner-shader = { workspace = true, features = ["host"] }
 darner-game.workspace = true
+# Only for the diagnostics build's counting allocator (`main.rs` `HEAP`).
+darner-gpu.workspace = true
+mimalloc.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
 memchr.workspace = true
@@ -41,6 +44,7 @@ windows = { workspace = true, features = ["Win32_Graphics_Dxgi"] }
 # the host debug layer, scripted keys). Off in a plain release build.
 diagnostics = [
     "darner-core/diagnostics",
+    "darner-gpu/diagnostics",
     "darner-hle/diagnostics",
     "darner-loader/diagnostics",
     "darner-shader/diagnostics",

@@ -2677,6 +2677,48 @@ impl Shadow {
         false
     }
 
+    /// Fast check under a submission-wide `watch::ask_once` snapshot: returns
+    /// `true` when `[address, address + len)` is guaranteed to copy 0 bytes on
+    /// `Shadow::update` (owned GPU copy, empty overlap, or write-watched with
+    /// no pending shader-written/final ranges and every covered page already
+    /// copied at or after its latest journal write).
+    pub(crate) fn nothing_new(&self, address: usize, len: usize) -> bool {
+        if self.owned {
+            return true;
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (address.max(start), (address + len).min(end));
+        if from >= to {
+            return true;
+        }
+        if self.watched.load(Ordering::Relaxed) == NOT_WATCHED {
+            return false;
+        }
+        if !self.pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty() || crate::finals::touches(from, to) {
+            return false;
+        }
+        let Some((_, written)) = crate::watch::asked(from, to) else {
+            return false;
+        };
+        let base = start / PAGE;
+        let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        let mut writes = written.iter().peekable();
+        for page in from / PAGE..=(to - 1) / PAGE {
+            let write = match writes.peek() {
+                Some(&&(p, w)) if p == page => {
+                    writes.next();
+                    w
+                }
+                _ => 0,
+            };
+            let at = copied[page - base];
+            if at == 0 || write > at {
+                return false;
+            }
+        }
+        true
+    }
+
     /// At submission: copies what changed of `[address, address + len)`
     /// since it was last copied (all of it if the memory is not
     /// write-watched). Returns the bytes copied.

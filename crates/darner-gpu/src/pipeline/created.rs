@@ -253,8 +253,9 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
     let disk = disk.get_or_insert_with(|| {
         let (records, whole) = parse(&std::fs::read(dir.join(FILE)).unwrap_or_default());
         let (stored, shaders_whole) = parse_shaders(&std::fs::read(dir.join(SHADERS_FILE)).unwrap_or_default());
+        let mut states = GraphicsStates::default();
         Disk {
-            keys: records.iter().map(Listed::key).collect(),
+            keys: records.iter().map(|r| r.key_cached(&mut states)).collect(),
             whole,
             shaders: stored.into_keys().collect(),
             shaders_whole,
@@ -340,6 +341,55 @@ pub(crate) fn quads() -> HashSet<String> {
     listed.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect()
 }
 
+/// Deduplicates identical serialized graphics-state subobject vectors across
+/// listed pipeline recipes so `GraphicsState` decoding and `describe()` run once
+/// per distinct render state.
+#[derive(Default)]
+pub(crate) struct GraphicsStates<'a>(HashMap<&'a [(u32, Vec<u8>)], std::sync::Arc<GraphicsState>>);
+
+impl<'a> GraphicsStates<'a> {
+    pub(crate) fn get(&mut self, raw: &'a [(u32, Vec<u8>)]) -> std::sync::Arc<GraphicsState> {
+        if let Some(cached) = self.0.get(raw) {
+            return std::sync::Arc::clone(cached);
+        }
+        let built = std::sync::Arc::new(decode_graphics_state(raw));
+        self.0.insert(raw, std::sync::Arc::clone(&built));
+        built
+    }
+}
+
+fn decode_graphics_state(raw: &[(u32, Vec<u8>)]) -> GraphicsState {
+    let mut graphics = GraphicsState::default();
+    for (kind, data) in raw {
+        if *kind == INPUT_LAYOUT {
+            let Some((names, elements)) = input_layout(data) else { continue };
+            let layout =
+                D3D12_INPUT_LAYOUT_DESC { pInputElementDescs: elements.as_ptr(), NumElements: elements.len() as u32 };
+            let mut subobject = [0u64; 3];
+            subobject[0] = u64::from(*kind);
+            // SAFETY: the layout fits at +8 of the 24 bytes; the state
+            // copies the elements and their names (`names` and
+            // `elements` live until after the call).
+            unsafe {
+                subobject.as_mut_ptr().cast::<u8>().add(8).cast::<D3D12_INPUT_LAYOUT_DESC>().write_unaligned(layout);
+                graphics.read(*kind, subobject.as_ptr().cast());
+            }
+            drop(names);
+        } else {
+            // The type, then the data as the title had it at +4; the
+            // room of the largest subobject, so a short record reads
+            // zeros.
+            let mut subobject = [0u8; 4 + 336];
+            subobject[..4].copy_from_slice(&kind.to_le_bytes());
+            let len = data.len().min(336);
+            subobject[4..4 + len].copy_from_slice(&data[..len]);
+            // SAFETY: a whole subobject of any type the state reads.
+            unsafe { graphics.read(*kind, subobject.as_ptr()) };
+        }
+    }
+    graphics
+}
+
 /// One creation read back from the file.
 pub(crate) struct Listed {
     /// Stage and container hash, as `Shader` has them.
@@ -349,37 +399,22 @@ pub(crate) struct Listed {
 }
 
 impl Listed {
+    /// The graphics state the title's call made of these subobjects,
+    /// deduplicated across identical subobject vectors via `cache`.
+    pub(crate) fn graphics_cached<'a>(&'a self, cache: &mut GraphicsStates<'a>) -> Option<std::sync::Arc<GraphicsState>> {
+        self.state.as_deref().map(|raw| cache.get(raw))
+    }
+
     /// The graphics state the title's call made of these subobjects.
-    pub(crate) fn graphics(&self) -> Option<Box<GraphicsState>> {
-        let mut graphics = Box::new(GraphicsState::default());
-        for (kind, data) in self.state.as_ref()? {
-            if *kind == INPUT_LAYOUT {
-                let Some((names, elements)) = input_layout(data) else { continue };
-                let layout =
-                    D3D12_INPUT_LAYOUT_DESC { pInputElementDescs: elements.as_ptr(), NumElements: elements.len() as u32 };
-                let mut subobject = [0u64; 3];
-                subobject[0] = u64::from(*kind);
-                // SAFETY: the layout fits at +8 of the 24 bytes; the state
-                // copies the elements and their names (`names` and
-                // `elements` live until after the call).
-                unsafe {
-                    subobject.as_mut_ptr().cast::<u8>().add(8).cast::<D3D12_INPUT_LAYOUT_DESC>().write_unaligned(layout);
-                    graphics.read(*kind, subobject.as_ptr().cast());
-                }
-                drop(names);
-            } else {
-                // The type, then the data as the title had it at +4; the
-                // room of the largest subobject, so a short record reads
-                // zeros.
-                let mut subobject = [0u8; 4 + 336];
-                subobject[..4].copy_from_slice(&kind.to_le_bytes());
-                let len = data.len().min(336);
-                subobject[4..4 + len].copy_from_slice(&data[..len]);
-                // SAFETY: a whole subobject of any type the state reads.
-                unsafe { graphics.read(*kind, subobject.as_ptr()) };
-            }
-        }
-        Some(graphics)
+    pub(crate) fn graphics(&self) -> Option<std::sync::Arc<GraphicsState>> {
+        self.state.as_deref().map(|raw| std::sync::Arc::new(decode_graphics_state(raw)))
+    }
+
+    /// The key the title pipeline has across runs (`make::key_of`), reusing
+    /// decoded graphics states and cached descriptions from `cache`.
+    pub(crate) fn key_cached<'a>(&'a self, cache: &mut GraphicsStates<'a>) -> String {
+        let graphics = self.graphics_cached(cache);
+        super::make::key_of(self.shaders.iter().map(|(stage, hash)| (*stage, hash.as_str())), graphics.as_deref())
     }
 
     /// The key the title pipeline has across runs (`make::key_of`).

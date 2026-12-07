@@ -1722,33 +1722,6 @@ struct Span {
     to: std::collections::BTreeMap<u64, u32>,
 }
 
-/// Per host view heap: what each slot's buffer view reads, kept from pass to
-/// pass ([`Picks`]). A heap's entry is dropped with the heap
-/// ([`forget_heap`]). Without that, entries for destroyed heaps outlive them
-/// for the run, and a recycled `HostHeap` address would reuse stale passes,
-/// slots, spans and copies — the stale state is the worse half of the bug.
-static HEAP_PICKS: std::sync::Mutex<Option<std::collections::HashMap<usize, Picks>>> =
-    std::sync::Mutex::new(None);
-
-/// Drops the per-heap buffer-view cache when a title descriptor heap's
-/// `HostHeap` is destroyed (`crate::descriptor::Heap::drop`).
-pub(crate) fn forget_heap(host: &crate::descriptor::host::HostHeap) {
-    forget_heap_at(std::ptr::from_ref(host) as usize);
-}
-
-/// [`forget_heap`] by the address `heap_buffers` keys `Picks` by.
-fn forget_heap_at(host_ptr: usize) {
-    // Take the entry out under the lock and drop it after: a large view
-    // heap's `Picks` holds tens of thousands of entries and `Arc<Shadow>`s,
-    // and every recording thread passes through this mutex.
-    let gone = HEAP_PICKS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_mut()
-        .and_then(|kept| kept.remove(&host_ptr));
-    drop(gone);
-}
-
 impl Picks {
     fn take(&mut self, slot: u32) -> Option<Picked> {
         let was = self.slots.remove(&slot)?;
@@ -3561,7 +3534,8 @@ impl State {
         // copies of its memory changed (`descriptor::stage::changes_in`).
         // At a heap's first pass, and after more releases or changes than
         // their logs keep, it looks at all of them.
-        let mut kept = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
+        static KEPT: std::sync::Mutex<Option<std::collections::HashMap<usize, Picks>>> = std::sync::Mutex::new(None);
+        let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
         let picks = kept
             .get_or_insert_with(Default::default)
             .entry(std::ptr::from_ref(host) as usize)
@@ -3741,14 +3715,23 @@ impl State {
             );
             picks.spans_dirty = false;
         }
-        let spans_len = picks.spans_flat.len();
-        let bytes: u64 = picks.spans_flat.iter().map(|s| s.2 - s.1).sum();
+        std::thread_local! {
+            static SPANS_SCRATCH: std::cell::RefCell<Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let mut spans = SPANS_SCRATCH.with(|cell| {
+            cell.try_borrow_mut().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default()
+        });
+        spans.clone_from(&picks.spans_flat);
+        drop(kept);
+        let spans_len = spans.len();
+        let bytes: u64 = spans.iter().map(|s| s.2 - s.1).sum();
         static WHOLE: std::sync::Mutex<Option<crate::host::FastMap<usize, u64>>> = std::sync::Mutex::new(None);
         let mut whole_guard = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
         let whole = whole_guard.get_or_insert_with(Default::default);
         let mut held_fallback = false;
         list.defer_refresh_batch(|batch| {
-            for (shadow, from, to) in &picks.spans_flat {
+            for (shadow, from, to) in &spans {
                 if shadow.unwatched() {
                     // By the copy's number: a copy made where one let go was
                     // (`shadow::let_go_idle`) has never been refreshed.
@@ -3776,13 +3759,20 @@ impl State {
         });
         drop(whole_guard);
         if held_fallback {
-            for (shadow, from, to) in &picks.spans_flat {
+            for (shadow, from, to) in &spans {
                 if shadow.only_held() && (cfg!(feature = "diagnostics") || shadow.fed() || shadow.has_uploaded()) {
                     shadow.owned_use(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
                 }
             }
         }
-        drop(kept);
+        spans.clear();
+        SPANS_SCRATCH.with(|cell| {
+            if let Ok(mut slot) = cell.try_borrow_mut() {
+                if spans.capacity() > slot.capacity() {
+                    *slot = spans;
+                }
+            }
+        });
         HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
         HEAP_PASS_VIEWS[1].fetch_add(spans_len as u64, Ordering::Relaxed);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
@@ -7429,25 +7419,5 @@ mod tests {
         assert_eq!(drawn() - before_drawn, 5);
         assert_eq!(dispatched() - before_dispatched, 3);
         assert_eq!(crate::host::CONSTANTS_IN_PLACE.load(Ordering::Relaxed) - before_const, 1);
-    }
-
-    #[test]
-    fn forgetting_a_heap_drops_only_that_heaps_picks() {
-        let (gone, kept) = (usize::MAX - 1, usize::MAX - 2);
-        {
-            let mut guard = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
-            let picks = guard.get_or_insert_with(Default::default);
-            picks.insert(gone, Picks::default());
-            picks.insert(kept, Picks::default());
-        }
-
-        forget_heap_at(gone);
-
-        let guard = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
-        let picks = guard.as_ref().expect("the cache is made");
-        assert!(!picks.contains_key(&gone), "the destroyed heap's picks must go");
-        assert!(picks.contains_key(&kept), "another heap's picks must stay");
-        drop(guard);
-        forget_heap_at(kept);
     }
 }

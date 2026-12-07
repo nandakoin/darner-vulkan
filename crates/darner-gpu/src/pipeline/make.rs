@@ -40,7 +40,7 @@ use super::host::{GraphicsState, HostPipeline};
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
-    pub(crate) graphics: Option<Box<GraphicsState>>,
+    pub(crate) graphics: Option<Arc<GraphicsState>>,
     queue_state: AtomicU8,
     made: OnceLock<Option<HostPipeline>>,
     /// What identifies it across runs (shader containers and state).
@@ -67,7 +67,7 @@ unsafe impl Send for Pending {}
 unsafe impl Sync for Pending {}
 
 impl Pending {
-    pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Box<GraphicsState>>) -> Pending {
+    pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Arc<GraphicsState>>) -> Pending {
         let key = key_of(shaders.iter().map(|s| (s.stage, s.hash.as_str())), graphics.as_deref());
         Pending {
             shaders,
@@ -896,23 +896,39 @@ fn listed() {
         let list = super::created::list();
         let containers = super::created::containers();
         let with_variant = super::created::quads();
-        let target_sets: HashSet<String> = list
-            .iter()
-            .filter(|listed| with_variant.contains(&listed.key()))
-            .filter_map(|listed| Some(listed.graphics()?.target_set()))
-            .collect();
+        let mut states = super::created::GraphicsStates::default();
+        let mut resolved_shaders: HashMap<(&'static str, &str), Arc<Shader>> = HashMap::new();
+        let target_sets: HashSet<String> = if with_variant.is_empty() {
+            HashSet::new()
+        } else {
+            list.iter()
+                .filter_map(|listed| {
+                    with_variant
+                        .contains(&listed.key_cached(&mut states))
+                        .then(|| listed.graphics_cached(&mut states).map(|g| g.target_set()))?
+                })
+                .collect()
+        };
         let [mut queued, mut variants, mut without_shader] = [0u64; 3];
         for listed in &list {
             let shaders: Option<Vec<Arc<Shader>>> = listed
                 .shaders
                 .iter()
-                .map(|(stage, hash)| containers.get(hash).map(|container| super::shader(stage, container)))
+                .map(|(stage, hash)| {
+                    if let Some(cached) = resolved_shaders.get(&(*stage, hash.as_str())) {
+                        return Some(Arc::clone(cached));
+                    }
+                    let container = containers.get(hash)?;
+                    let s = super::shader(stage, container);
+                    resolved_shaders.insert((*stage, hash.as_str()), Arc::clone(&s));
+                    Some(s)
+                })
                 .collect();
             let Some(shaders) = shaders else {
                 without_shader += 1;
                 continue;
             };
-            let graphics = listed.graphics();
+            let graphics = listed.graphics_cached(&mut states);
             let variant = graphics.as_ref().is_some_and(|g| target_sets.contains(&g.target_set()));
             let p = shared(Pending::new(shaders, graphics));
             queue(&p);

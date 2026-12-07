@@ -89,15 +89,15 @@ fn lead_ms() -> u64 {
 }
 fn frame_mb() -> u64 {
     static V: OnceLock<u64> = OnceLock::new();
-    *V.get_or_init(|| env_u64("DARNER_BUFFER_AHEAD_FRAME_MB", 32))
+    *V.get_or_init(|| env_u64("DARNER_BUFFER_AHEAD_FRAME_MB", 64))
 }
 fn frame_n() -> u64 {
     static V: OnceLock<u64> = OnceLock::new();
-    *V.get_or_init(|| env_u64("DARNER_BUFFER_AHEAD_FRAME_N", 32))
+    *V.get_or_init(|| env_u64("DARNER_BUFFER_AHEAD_FRAME_N", 64))
 }
 fn idle_mb() -> u64 {
     static V: OnceLock<u64> = OnceLock::new();
-    *V.get_or_init(|| env_u64("DARNER_BUFFER_AHEAD_IDLE_MB", 128))
+    *V.get_or_init(|| env_u64("DARNER_BUFFER_AHEAD_IDLE_MB", 256))
 }
 
 /// A range seen again after this long is handed over again (its copy may

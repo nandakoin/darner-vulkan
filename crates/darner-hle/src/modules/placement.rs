@@ -229,8 +229,8 @@ fn mode() -> Mode {
 /// bound to, and has the layer's frame threads bound as they start. Called
 /// once, before any title code runs.
 pub fn start() {
+    darner_gpu::on_frame_thread(frame_thread);
     if bound_to().is_some() {
-        darner_gpu::on_frame_thread(frame_thread);
         #[cfg(feature = "diagnostics")]
         darner_gpu::on_report(report);
     }
@@ -287,8 +287,42 @@ enum Side {
 /// the host refused.
 static BOUND_THREADS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-/// Binds `thread` to [`bound_to`]'s processors, if any.
+#[repr(C)]
+struct PowerThrottlingState {
+    version: u32,
+    control_mask: u32,
+    state_mask: u32,
+}
+
+/// Applies Windows 11 Thread Director QoS (`eco = false` -> High Performance,
+/// `eco = true` -> EcoQoS) when `kernel32!SetThreadInformation` is exported.
+fn apply_qos(thread: *mut c_void, eco: bool) {
+    static SET_INFO: OnceLock<Option<usize>> = OnceLock::new();
+    let Some(addr) = *SET_INFO.get_or_init(|| crate::host::function("kernel32.dll", "SetThreadInformation")) else {
+        return;
+    };
+    const THREAD_POWER_THROTTLING: i32 = 4;
+    const THREAD_POWER_THROTTLING_CURRENT_VERSION: u32 = 1;
+    const THREAD_POWER_THROTTLING_EXECUTION_SPEED: u32 = 1;
+    let state = PowerThrottlingState {
+        version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+        control_mask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+        state_mask: if eco { THREAD_POWER_THROTTLING_EXECUTION_SPEED } else { 0 },
+    };
+    // SAFETY: `SetThreadInformation` signature in kernel32.dll.
+    let set_info: extern "system" fn(*mut c_void, i32, *const c_void, u32) -> i32 =
+        unsafe { std::mem::transmute(addr) };
+    let _ = set_info(
+        thread,
+        THREAD_POWER_THROTTLING,
+        (&raw const state).cast(),
+        size_of::<PowerThrottlingState>() as u32,
+    );
+}
+
+/// Binds `thread` to [`bound_to`]'s processors, if any, and sets High-Performance QoS.
 fn bind(thread: *mut c_void, side: Side) {
+    apply_qos(thread, false);
     let Some(mask) = bound_to() else { return };
     let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
     if set(thread, mask) == 0 {
