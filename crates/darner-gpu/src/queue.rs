@@ -196,6 +196,251 @@ fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// RAII COM reference guard (`AddRef` on creation, `IUnknown::Release` via
+/// vtable slot 2 on drop) keeping guest `Queue`, `Fence`, and `Resource`
+/// objects alive while an operation sits in `darner-queue`.
+struct ComHold(usize);
+
+impl ComHold {
+    #[inline]
+    fn retain(this: This) -> Self {
+        if !this.is_null() {
+            object::add_ref(this);
+        }
+        Self(this as usize)
+    }
+
+    #[inline]
+    fn as_this(&self) -> This {
+        self.0 as This
+    }
+}
+
+impl Drop for ComHold {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            let this = self.0 as This;
+            // SAFETY: every non-null `This` retained via `ComHold::retain` starts
+            // with `Object` whose static function table has `IUnknown::Release`
+            // at slot 2.
+            unsafe {
+                let release_fn: extern "system" fn(This) -> u32 =
+                    std::mem::transmute(*(*this).table().add(2));
+                release_fn(this);
+            }
+        }
+    }
+}
+
+/// Owned snapshot of a `Plane` passed to `PresentX` so `darner-queue` can run
+/// `Host::present` after the title's stack/ring `Plane` array has been reused.
+struct CopiedPlane {
+    count: u32,
+    has_resources_ptr: bool,
+    resource: ComHold,
+}
+
+enum QueueOp {
+    SubmitCut {
+        queue: ComHold,
+        head: Option<(Vec<crate::list::Detached>, Vec<usize>)>,
+        tail: Option<crate::list::Parts>,
+    },
+    Signal {
+        queue: ComHold,
+        fence: ComHold,
+        value: u64,
+    },
+    Wait {
+        queue: ComHold,
+        fence: ComHold,
+        value: u64,
+    },
+    Present {
+        planes: Vec<CopiedPlane>,
+    },
+}
+
+// SAFETY: `Detached` holds closed, single-owner `HostList` / `draw::State`
+// values whose `windows_core::IUnknown` handles wrap free-threaded D3D12 COM
+// objects (the same invariant as `list::Idle` and `host::Flight`); `ComHold`
+// retains atomic COM reference counts.
+unsafe impl Send for QueueOp {}
+
+struct AsyncQueueState {
+    ops: std::collections::VecDeque<(u64, bool, QueueOp)>,
+    pending_presents: usize,
+    next_seq: u64,
+    done_seq: u64,
+}
+
+static ASYNC_STATE: std::sync::Mutex<AsyncQueueState> = std::sync::Mutex::new(AsyncQueueState {
+    ops: std::collections::VecDeque::new(),
+    pending_presents: 0,
+    next_seq: 0,
+    done_seq: 0,
+});
+static ASYNC_WORK_READY: std::sync::Condvar = std::sync::Condvar::new();
+static ASYNC_STATE_CHANGED: std::sync::Condvar = std::sync::Condvar::new();
+/// Count of `SubmitCut` + `Present` operations currently queued or executing on
+/// `darner-queue` so `host::retire` never drops resources inline before an
+/// enqueued submission has incremented `STARTED`.
+static ASYNC_PENDING_WORK: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    static ON_ASYNC_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[inline]
+pub(crate) fn has_pending_async_work() -> bool {
+    ASYNC_PENDING_WORK.load(Ordering::Acquire) > 0
+}
+
+#[inline]
+fn use_async_submit() -> bool {
+    crate::host::opt_async_submit()
+        && crate::host::late()
+        && crate::host::host().is_some()
+        && !ON_ASYNC_WORKER.get()
+}
+
+fn ensure_async_worker() {
+    static WORKER: std::sync::Once = std::sync::Once::new();
+    WORKER.call_once(|| {
+        if let Err(e) = std::thread::Builder::new()
+            .name("darner-queue".into())
+            .spawn(async_queue_worker)
+        {
+            tracing::error!(error = %e, "queues: failed to spawn darner-queue worker");
+        }
+    });
+}
+
+fn enqueue_async_op(op: QueueOp, is_present: bool, tracks_work: bool) {
+    ensure_async_worker();
+    if tracks_work {
+        ASYNC_PENDING_WORK.fetch_add(1, Ordering::AcqRel);
+    }
+    let mut st = lock(&ASYNC_STATE);
+    if is_present {
+        while st.pending_presents >= 1 {
+            st = ASYNC_STATE_CHANGED.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        st.pending_presents += 1;
+    }
+    st.next_seq += 1;
+    let seq = st.next_seq;
+    st.ops.push_back((seq, tracks_work, op));
+    drop(st);
+    ASYNC_WORK_READY.notify_one();
+}
+
+fn wait_no_pending_present() {
+    let mut st = lock(&ASYNC_STATE);
+    while st.pending_presents > 0 {
+        st = ASYNC_STATE_CHANGED.wait(st).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+/// Drains all operations queued on `darner-queue` up to this point when called
+/// from any thread other than `darner-queue` itself (`settle_now`, `queue::release`).
+pub(crate) fn flush_async_if_external() {
+    if ON_ASYNC_WORKER.get() {
+        return;
+    }
+    let mut st = lock(&ASYNC_STATE);
+    let target = st.next_seq;
+    while st.done_seq < target {
+        st = ASYNC_STATE_CHANGED.wait(st).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+fn async_queue_worker() {
+    ON_ASYNC_WORKER.set(true);
+    crate::host::frame_thread();
+    loop {
+        let (seq, tracks_work, op) = {
+            let mut st = lock(&ASYNC_STATE);
+            loop {
+                if let Some(item) = st.ops.pop_front() {
+                    break item;
+                }
+                let _idle = crate::stall::doing(crate::stall::Doing::Idle, 0);
+                st = ASYNC_WORK_READY.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        let mut is_present = false;
+        match op {
+            QueueOp::SubmitCut { queue, head, tail } => {
+                submit_cut_detached(queue.as_this(), head, tail);
+            }
+            QueueOp::Signal { queue, fence, value } => {
+                signal_inner(queue.as_this(), fence.as_this(), value);
+            }
+            QueueOp::Wait { queue, fence, value } => {
+                wait_inner(queue.as_this(), fence.as_this(), value);
+            }
+            QueueOp::Present { planes } => {
+                is_present = true;
+                present_copied(&planes);
+            }
+        }
+        if tracks_work {
+            ASYNC_PENDING_WORK.fetch_sub(1, Ordering::AcqRel);
+        }
+        let mut st = lock(&ASYNC_STATE);
+        if is_present {
+            st.pending_presents = st.pending_presents.saturating_sub(1);
+        }
+        st.done_seq = seq;
+        drop(st);
+        ASYNC_STATE_CHANGED.notify_all();
+    }
+}
+
+fn submit_cut_detached(
+    this: This,
+    head: Option<(Vec<crate::list::Detached>, Vec<usize>)>,
+    tail: Option<crate::list::Parts>,
+) {
+    let Some(host) = crate::host::host() else {
+        if let Some((taken, order)) = head {
+            crate::list::recycle(taken, &order);
+        }
+        if let Some(parts) = tail {
+            for (_, taken, order) in parts {
+                crate::list::recycle(taken, &order);
+            }
+        }
+        return;
+    };
+    let held_empty = lock(&queue(this).held).is_empty();
+    let mut queued_any = false;
+    if held_empty {
+        if let Some((taken, order)) = head {
+            host.execute_late(taken, order, crate::queues::for_kind(queue(this).kind), [0; 2]);
+        }
+    } else if let Some((taken, order)) = head {
+        lock(&queue(this).held).push(Held::Run(taken, order, [0; 2]));
+        queued_any = true;
+    }
+    if let Some(parts) = tail {
+        let mut held = lock(&queue(this).held);
+        for (waits, taken, order) in parts {
+            held.extend(waits.into_iter().map(Held::Value));
+            held.push(Held::Run(taken, order, [0; 2]));
+        }
+        queued_any = true;
+    }
+    if queued_any {
+        let mut waiting = lock(&WAITING);
+        if !waiting.contains(&(this as usize)) {
+            waiting.push(this as usize);
+        }
+    }
+    release_held(false, Releaser::Queue);
+}
+
 // Queues wait for fences, and a list is cut into host lists at its waits
 // for memory values (`crate::list::cut`): a queue runs a submission part by
 // part ([`submit_cut`]), standing at each wait until the value is in
@@ -613,6 +858,7 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
 /// neither.
 extern "system" fn release(this: This) -> u32 {
     object::release_boxed_held::<Queue, _>(this, || {
+        flush_async_if_external();
         let one = releasing(Releaser::Queue);
         let mut waiting = lock(&WAITING);
         waiting.retain(|&q| q != this as usize);
@@ -639,6 +885,28 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             lists.iter().flat_map(|&l| crate::list::host_parts(l)),
         );
         if !this.is_null() {
+            if use_async_submit() {
+                if crate::dlssfg::asked_at_start() > 0 {
+                    wait_no_pending_present();
+                }
+                let first_cut = lists
+                    .iter()
+                    .position(|&l| crate::list::cut_list(l))
+                    .unwrap_or(lists.len());
+                let head = (first_cut > 0).then(|| crate::list::detach(&lists[..first_cut]));
+                crate::dlssfg::submitted(lists);
+                let tail = (first_cut < lists.len()).then(|| crate::list::detach_parts(&lists[first_cut..]));
+                enqueue_async_op(
+                    QueueOp::SubmitCut {
+                        queue: ComHold::retain(this),
+                        head,
+                        tail,
+                    },
+                    false,
+                    true,
+                );
+                return;
+            }
             submit_cut(this, lists);
             return;
         }
@@ -734,13 +1002,7 @@ extern "system" fn signal2_x(
 }
 /// Markers and events only matter to profilers.
 extern "system" fn marker(_: This) {}
-extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
-    if fence.is_null() {
-        return E_INVALIDARG;
-    }
-    let _zones = crate::submitzones::enter(crate::submitzones::Place::Signal);
-    let _timed = crate::framewaits::call(crate::framewaits::Call::Signal);
-    crate::framewaits::signalled(fence as usize, value);
+fn signal_inner(this: This, fence: This, value: u64) -> HRESULT {
     // A queue that waits signals after what it holds.
     if hold(this, || Held::Signal(fence as usize, value)) {
         return S_OK;
@@ -753,6 +1015,28 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     let _ = this;
     crate::fence::signal(fence, value)
 }
+
+extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
+    if fence.is_null() {
+        return E_INVALIDARG;
+    }
+    let _zones = crate::submitzones::enter(crate::submitzones::Place::Signal);
+    let _timed = crate::framewaits::call(crate::framewaits::Call::Signal);
+    crate::framewaits::signalled(fence as usize, value);
+    if use_async_submit() {
+        enqueue_async_op(
+            QueueOp::Signal {
+                queue: ComHold::retain(this),
+                fence: ComHold::retain(fence),
+                value,
+            },
+            false,
+            false,
+        );
+        return S_OK;
+    }
+    signal_inner(this, fence, value)
+}
 /// From here on the queue runs nothing it is given until `fence` reaches
 /// `value`: how the console orders work between queues (the title's
 /// compute queue waits for the depth the graphics queue draws). Our
@@ -760,12 +1044,7 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
 /// reached is nothing; otherwise what the queue is given next is held
 /// ([`Held`]) until a signal or a list's bottom-of-pipe write gets the
 /// fence there.
-extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
-    if fence.is_null() {
-        return E_INVALIDARG;
-    }
-    let _zones = crate::submitzones::enter(crate::submitzones::Place::Wait);
-    let _timed = crate::framewaits::call(crate::framewaits::Call::Wait);
+fn wait_inner(this: This, fence: This, value: u64) {
     if !this.is_null() {
         let now = crate::fence::value(fence);
         // Whether the title uses this at all (the first calls).
@@ -807,6 +1086,27 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
             release_held(false, Releaser::Queue);
         }
     }
+}
+
+extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
+    if fence.is_null() {
+        return E_INVALIDARG;
+    }
+    let _zones = crate::submitzones::enter(crate::submitzones::Place::Wait);
+    let _timed = crate::framewaits::call(crate::framewaits::Call::Wait);
+    if !this.is_null() && use_async_submit() {
+        enqueue_async_op(
+            QueueOp::Wait {
+                queue: ComHold::retain(this),
+                fence: ComHold::retain(fence),
+                value,
+            },
+            false,
+            false,
+        );
+        return S_OK;
+    }
+    wait_inner(this, fence, value);
     let _ = (this, value);
     S_OK
 }
@@ -922,49 +1222,41 @@ pub(crate) fn presented() -> u64 {
     FRAMES.load(Ordering::Relaxed)
 }
 
-/// Shows the planes' first resources in our window, the later planes laid
-/// over the first (`crate::planes`).
-///
-/// shortcut: every plane whole over the whole window, whatever part and
-/// placement its parameters give; the sources expected in the common
-/// state.
-extern "system" fn present(
-    _: This,
-    planes: u32,
-    plane_parameters: *const Plane,
-    _parameters: *const u8,
-) -> HRESULT {
-    darner_tracy::title_thread_name("title: presents");
+fn copy_planes(planes: u32, plane_parameters: *const Plane) -> Vec<CopiedPlane> {
+    if planes == 0 || plane_parameters.is_null() {
+        return Vec::new();
+    }
+    let order = plane_order(planes, plane_parameters);
+    order
+        .into_iter()
+        .map(|i| {
+            // SAFETY: `order` contains indices in `0..planes` and `plane_parameters` is valid for `planes`.
+            let plane = unsafe { &*plane_parameters.add(i) };
+            let has_resources_ptr = !plane.resources.is_null();
+            let first = if plane.count > 0 && has_resources_ptr {
+                // SAFETY: the plane lists `count` resources.
+                unsafe { *plane.resources }
+            } else {
+                std::ptr::null()
+            };
+            CopiedPlane {
+                count: plane.count,
+                has_resources_ptr,
+                resource: ComHold::retain(first),
+            }
+        })
+        .collect()
+}
+
+fn present_copied(all: &[CopiedPlane]) {
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Present);
-    let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
     #[cfg(feature = "diagnostics")]
     crate::copystat::present_begins();
     #[cfg(feature = "diagnostics")]
     crate::passrec::present_begins();
-    // The present is sent ahead too: what waits for a value a flight will
-    // write runs behind that flight, and nothing is settled here; what a
-    // queue holds runs in its own order before anything is forced.
     if crate::host::late() {
         release_held(false, Releaser::Present);
     }
-    // shortcut: what a queue still holds at a present runs now, whatever
-    // its fence or memory value: a wait is not kept across frames.
-    //
-    // On the console the queue that stands at a wait stays there, and the
-    // present, posted behind it on the same queue, waits with it. The one
-    // wait the title leaves to time is its CPU gate:
-    // the frame's
-    // graphics lists wait on the GPU for the gate word, which a write-back
-    // job stores, and nothing on the title's CPU waits for that job before
-    // the present of the same frame is posted. So only time orders the
-    // gate's store before the present; on the console the present simply
-    // runs once the queue has passed the gate. Serving that faithfully
-    // means a present held in the queue behind the wait and made by another
-    // thread once the queue reaches it. The layer instead runs, at the
-    // present, everything a queue still holds, the wait passed unmet. A
-    // run's log shows when it happens: "a wait for a memory value was not
-    // met at a present" (each wait passed so, the first 16) and "a queue
-    // still held a submission at a present" (once).
     release_held(true, Releaser::Present);
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     if frame.is_power_of_two() {
@@ -996,14 +1288,11 @@ extern "system" fn present(
     if crate::capture::listed(frame) {
         crate::capture::dump_targets(frame);
     }
-    let order = plane_order(planes, plane_parameters);
-    if planes > 0
-        // SAFETY: the title passes `planes` plane descriptions.
-        && let Some(plane) = unsafe { plane_parameters.wrapping_add(order[0]).as_ref() }
+    if let Some(plane) = all.first()
         && plane.count > 0
-        && !plane.resources.is_null()
-        // SAFETY: the plane lists `count` resources.
-        && let resource = unsafe { *plane.resources }
+        && plane.has_resources_ptr
+        && let resource = plane.resource.as_this()
+        && !resource.is_null()
         && let Some((texture, _)) = crate::resource::host_side(resource)
         && let Some(host) = crate::host::host()
     {
@@ -1011,16 +1300,12 @@ extern "system" fn present(
         if crate::capture::listed(frame) {
             tracing::debug!(frame, resource = ?resource, layouts = ?texture.layouts(), "present: a captured frame's picture");
         }
-        // The planes after the first, each by its first resource.
-        let over: Vec<_> = order[1..]
+        let over: Vec<_> = all[1..]
             .iter()
-            // SAFETY: the title passes `planes` plane descriptions; each
-            // lists `count` resources.
-            .filter_map(|&i| unsafe {
-                let plane = &*plane_parameters.add(i);
-                (plane.count > 0 && !plane.resources.is_null())
-                    .then(|| crate::resource::host_copy(*plane.resources))
-                    .flatten()
+            .filter(|plane| plane.count > 0 && plane.has_resources_ptr)
+            .filter_map(|plane| {
+                let res = plane.resource.as_this();
+                (!res.is_null()).then(|| crate::resource::host_copy(res)).flatten()
             })
             .collect();
         let reflex = crate::reflex::present_begin();
@@ -1031,14 +1316,30 @@ extern "system" fn present(
         #[cfg(not(feature = "diagnostics"))]
         let _ = shown;
     }
-    // Diagnostics: the pass recorder's frame, triggers and saves.
     #[cfg(feature = "diagnostics")]
     crate::passrec::presented(frame);
     if let Some(hook) = ON_PRESENT.get() {
         hook();
     }
-    // The profiler's frame: from present to present.
     darner_tracy::frame_mark();
+}
+
+/// Shows the planes' first resources in our window, the later planes laid
+/// over the first (`crate::planes`).
+extern "system" fn present(
+    _: This,
+    planes: u32,
+    plane_parameters: *const Plane,
+    _parameters: *const u8,
+) -> HRESULT {
+    darner_tracy::title_thread_name("title: presents");
+    let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
+    let copied = copy_planes(planes, plane_parameters);
+    if use_async_submit() {
+        enqueue_async_op(QueueOp::Present { planes: copied }, true, true);
+        return S_OK;
+    }
+    present_copied(&copied);
     S_OK
 }
 /// Diagnostics: logs a presented frame that is black after one that was

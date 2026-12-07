@@ -29,6 +29,9 @@ struct Fence {
     value: AtomicU64,
     flags: u32,
     /// Events to set once the value reaches theirs (handles as integers).
+    /// Also serializes value publication with waiter selection so D3D12
+    /// fence rewinds cannot wake a waiter registered after a rewind.
+    /// Strict leaf lock: Win32 `SetEvent` calls always run outside this lock.
     waiters: Mutex<Vec<(u64, usize)>>,
 }
 
@@ -82,7 +85,7 @@ pub(crate) fn value(this: This) -> u64 {
 extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c_void) -> HRESULT {
     let _zone = darner_tracy::zone!("fence: SetEventOnCompletion");
     let fence = fence(this);
-    let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
+    // Lock-free fast path when the fence has already reached `value`.
     if fence.value.load(Ordering::Acquire) >= value {
         if !event.is_null() {
             set_event(event as usize);
@@ -94,7 +97,6 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
         // (`crate::host::late`) the signal may be behind them: they are
         // settled, which sets it.
         if crate::host::late() {
-            drop(waiters);
             crate::host::settle_for_fence();
             if fence.value.load(Ordering::Acquire) >= value {
                 return S_OK;
@@ -107,26 +109,55 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
         tracing::warn!(value, "fence: a blocking wait (no event) is not implemented; refused");
         return E_NOTIMPL;
     }
-    waiters.push((value, event as usize));
-    #[cfg(feature = "diagnostics")]
-    crate::copystat::fence_asked(event as usize);
+    let reached_now = {
+        let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
+        if fence.value.load(Ordering::Acquire) >= value {
+            true
+        } else {
+            waiters.push((value, event as usize));
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::fence_asked(event as usize);
+            false
+        }
+    };
+    if reached_now {
+        set_event(event as usize);
+    }
     S_OK
 }
 /// Moves the fence to `value` and sets the events that waited for it.
 pub(crate) fn set(this: This, value: u64) {
     let fence = fence(this);
-    let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
-    fence.value.store(value, Ordering::Release);
-    crate::framewaits::reached(this as usize, value);
-    waiters.retain(|&(wanted, event)| {
-        let reached = wanted <= value;
-        if reached {
-            set_event(event);
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::fence_set(event);
+    let mut inline = [0usize; 8];
+    let mut inline_len = 0usize;
+    let mut overflow: Vec<usize> = Vec::new();
+    {
+        let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
+        // Publish `value` and select reached waiters under the same lock so a
+        // concurrent D3D12 fence rewind can never let an older signal wake a
+        // waiter registered after the rewind.
+        fence.value.store(value, Ordering::Release);
+        if !waiters.is_empty() {
+            waiters.retain(|&(wanted, event)| {
+                let reached = wanted <= value;
+                if reached {
+                    if inline_len < inline.len() {
+                        inline[inline_len] = event;
+                        inline_len += 1;
+                    } else {
+                        overflow.push(event);
+                    }
+                }
+                !reached
+            });
         }
-        !reached
-    });
+    }
+    crate::framewaits::reached(this as usize, value);
+    for &event in inline[..inline_len].iter().chain(overflow.iter()) {
+        set_event(event);
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::fence_set(event);
+    }
 }
 pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
     set(this, value);

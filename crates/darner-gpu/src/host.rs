@@ -1032,11 +1032,59 @@ pub(crate) fn shown_after_let_go(texture: &ID3D12Resource, slot: u32, by: &str) 
     }
 }
 
-/// Drops `object` once every submission running now has finished: at once
-/// if none is.
+/// Minimum retirement submission number while `darner-queue` holds an enqueued
+/// submission or present that has not yet incremented `STARTED`: strictly above
+/// `finished` even when `started == finished`.
+#[inline]
+pub(crate) fn safe_async_retire_target(started: u64, finished: u64) -> u64 {
+    started.max(finished) + 1
+}
+
+/// `DARNER_EARLY_COPY_FLUSH`: kick copy-queue uploads ahead of CPU list
+/// preparation and signal `copy_fence` immediately (on by default; `0`/`off`
+/// restores deferred signalling).
+#[inline]
+pub(crate) fn opt_early_copy_flush() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let off = std::env::var("DARNER_EARLY_COPY_FLUSH")
+            .ok()
+            .is_some_and(|v| {
+                let t = v.trim();
+                t == "0" || t.eq_ignore_ascii_case("off") || t.eq_ignore_ascii_case("false")
+            });
+        !off
+    })
+}
+
+/// `DARNER_ASYNC_SUBMIT`: offload guest `ExecuteCommandLists`, `Signal`, `Wait`,
+/// and `PresentX` onto a strict-FIFO `darner-queue` worker (on by default;
+/// `0`/`off` restores synchronous execution).
+#[inline]
+pub(crate) fn opt_async_submit() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let off = std::env::var("DARNER_ASYNC_SUBMIT")
+            .ok()
+            .is_some_and(|v| {
+                let t = v.trim();
+                t == "0" || t.eq_ignore_ascii_case("off") || t.eq_ignore_ascii_case("false")
+            });
+        !off
+    })
+}
+
+/// Drops `object` once every submission running now (or queued on `darner-queue`)
+/// has finished: at once only if none is running and none is queued.
 pub(crate) fn retire<T: 'static>(object: T) {
     let started = STARTED.load(Ordering::Acquire);
-    if started <= FINISHED.load(Ordering::Acquire) {
+    let finished = FINISHED.load(Ordering::Acquire);
+    let target = if crate::queue::has_pending_async_work() {
+        safe_async_retire_target(started, finished)
+    } else {
+        started
+    };
+    if target <= finished {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
         drop(object);
         return;
@@ -1045,7 +1093,7 @@ pub(crate) fn retire<T: 'static>(object: T) {
     RETIRED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .push((started, Retired(Box::new(object))));
+        .push((target, Retired(Box::new(object))));
 }
 
 /// Drops what waited for submissions up to `finished`.
@@ -3899,8 +3947,8 @@ fn flagged_pieces(flags: &[(usize, u32, bool)]) -> std::collections::HashSet<(us
 }
 
 /// The most host lists in the air before the submitting thread waits for
-/// fewer (`DARNER_LATE_MOST`, default 128, clamped to 1..=1024).
-const LATE_MOST_DEFAULT: usize = 128;
+/// fewer (`DARNER_LATE_MOST`, default 512, clamped to 1..=1024).
+const LATE_MOST_DEFAULT: usize = 512;
 
 fn late_most() -> usize {
     static VALUE: OnceLock<usize> = OnceLock::new();
@@ -5525,6 +5573,7 @@ pub(crate) fn settle_now(why: usize) {
     if !late() {
         return;
     }
+    crate::queue::flush_async_if_external();
     let Some(host) = host() else {
         return;
     };
@@ -6653,12 +6702,31 @@ impl Host {
     /// are used again once submission `number` has finished; what they read
     /// and write (the upload buffers and the destinations) is the caller's
     /// to keep until then.
+    /// Signals `self.copy_fence` immediately on `self.copy_queue` behind the
+    /// copy command lists just submitted (under `self.submitted`), so PCIe DMA
+    /// completion advances `copy_fence` while CPU preparation continues and
+    /// `Host::behind_copies` sees `GetCompletedValue() >= value` without
+    /// injecting a GPU-side cross-queue `Wait`.
+    fn signal_copy_queue_now(&self) {
+        let value = self.copy_sent.load(Ordering::Acquire) + 1;
+        // SAFETY: our copy queue and its fence, serialized under `self.submitted`.
+        if let Err(e) = unsafe { self.copy_queue.Signal(&self.copy_fence, value) } {
+            fail(format_args!("the copy queue's fence could not be signalled ({e})"));
+        }
+        self.copy_sent.store(value, Ordering::Release);
+        COPY_COUNTS[COPY_SIGNAL_COUNT].fetch_add(1, Ordering::Relaxed);
+        COPIES_UNSIGNALLED.store(false, Ordering::Relaxed);
+    }
+
     pub(crate) fn copy_send(&self, number: u64, copies: &[CopyUp]) {
         let _zone = darner_tracy::zone!("copy_send");
         if copies.is_empty() {
             return;
         }
-        for run in copy_runs(copies) {
+        let runs = copy_runs(copies);
+        let ran = !runs.is_empty();
+        let early_signal = opt_early_copy_flush();
+        for run in runs {
             let Some((lease, list)) = self.copy_list() else {
                 fail(format_args!("no list for the copy queue"));
             };
@@ -6683,7 +6751,12 @@ impl Host {
                 COPY_COUNTS[2 * copy.class as usize + 1].fetch_add(copy.len, Ordering::Relaxed);
             }
             COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
-            COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
+            if !early_signal {
+                COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
+            }
+        }
+        if early_signal && ran {
+            self.signal_copy_queue_now();
         }
     }
 
@@ -9081,6 +9154,23 @@ impl Host {
         // (`crate::texevents`, the video planes): on the queue ahead of
         // every list of this submission.
         self.object_send(this_submission);
+        let early_copy_flush = opt_early_copy_flush();
+        if early_copy_flush {
+            // Kick copy-queue DMA (`pieces`, `texture_send`, `small_send`,
+            // `heapfeed`) up front so PCIe DMA overlaps CPU preparation
+            // instead of starting right before `behind_copies`.
+            crate::submitzones::to(crate::submitzones::Place::PiecesSend);
+            self.pieces_send(this_submission);
+            crate::submitzones::to(crate::submitzones::Place::TextureSend);
+            self.texture_send(this_submission);
+            crate::submitzones::to(crate::submitzones::Place::SmallSend);
+            if crate::shadow::owned_sends_waiting() {
+                self.small_send(this_submission);
+            }
+            if crate::heapfeed::queued() {
+                crate::heapfeed::send(self, this_submission);
+            }
+        }
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
         let started = std::time::Instant::now();
@@ -9289,12 +9379,14 @@ impl Host {
         }
         // The pieces' uploads (`crate::pieces`): ahead of everything of
         // this submission.
-        crate::submitzones::to(crate::submitzones::Place::PiecesSend);
-        self.pieces_send(this_submission);
-        // Textures of the title's events (`crate::texevents`): their copies
-        // ahead of this submission's lists, then the slots the events wrote.
-        crate::submitzones::to(crate::submitzones::Place::TextureSend);
-        self.texture_send(this_submission);
+        if !early_copy_flush {
+            crate::submitzones::to(crate::submitzones::Place::PiecesSend);
+            self.pieces_send(this_submission);
+            // Textures of the title's events (`crate::texevents`): their copies
+            // ahead of this submission's lists, then the slots the events wrote.
+            crate::submitzones::to(crate::submitzones::Place::TextureSend);
+            self.texture_send(this_submission);
+        }
         // Buffer objects (`crate::bufobj`, diagnostics): the lists that used
         // one while a write lock on it was open, against the lock now; and
         // the check's sweep, once a frame.
@@ -9324,15 +9416,17 @@ impl Host {
         crate::bufobj::check::sweep();
         // Taken buffers' and buffer objects' bytes
         // (`crate::shadow::owned_sends`): up ahead of everything.
-        crate::submitzones::to(crate::submitzones::Place::SmallSend);
-        if crate::shadow::owned_sends_waiting() {
-            self.small_send(this_submission);
-        }
-        // The fed heap's copies (`crate::heapfeed`), whichever threads
-        // queued them: to the copy queue, and this submission's lists behind
-        // them where they are sent ([`Host::behind_copies`]).
-        if crate::heapfeed::queued() {
-            crate::heapfeed::send(self, this_submission);
+        if !early_copy_flush {
+            crate::submitzones::to(crate::submitzones::Place::SmallSend);
+            if crate::shadow::owned_sends_waiting() {
+                self.small_send(this_submission);
+            }
+            // The fed heap's copies (`crate::heapfeed`), whichever threads
+            // queued them: to the copy queue, and this submission's lists behind
+            // them where they are sent ([`Host::behind_copies`]).
+            if crate::heapfeed::queued() {
+                crate::heapfeed::send(self, this_submission);
+            }
         }
         // Drain any direct ReBAR writes (buffer objects, taken buffers, and
         // the fed graphics heap) before card_before / ExecuteCommandLists.
@@ -12413,6 +12507,104 @@ fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 
 const BUFFERS: u32 = 2;
 
+fn parse_swapchain_buffers(raw: Option<&str>) -> Option<u32> {
+    raw?.trim().parse::<u32>().ok().map(|n| n.clamp(2, 4))
+}
+
+fn swapchain_buffers_override() -> Option<u32> {
+    static OVERRIDE: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *OVERRIDE.get_or_init(|| {
+        let parsed = parse_swapchain_buffers(std::env::var("DARNER_SWAPCHAIN_BUFFERS").ok().as_deref());
+        if let Some(buffers) = parsed {
+            tracing::info!(buffers, "swap chain: BufferCount overridden via DARNER_SWAPCHAIN_BUFFERS");
+        }
+        parsed
+    })
+}
+
+fn parse_max_frame_latency(raw: Option<&str>, reflex_unpaced: bool) -> Option<usize> {
+    match raw.map(str::trim) {
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") => None,
+        Some(v) if !v.is_empty() => v
+            .parse::<usize>()
+            .ok()
+            .map(|n| n.clamp(1, 4))
+            .or_else(|| reflex_unpaced.then_some(1)),
+        _ => reflex_unpaced.then_some(1),
+    }
+}
+
+/// Maximum number of previously presented frames allowed to stay in flight on
+/// the GPU when presenting to a real window without Reflex's pre-tick sleep
+/// (`DARNER_MAX_FRAME_LATENCY`: `0`/`off` disables; `1..=4` overrides; defaults
+/// to `1` when `!reflex::sleep_enabled()`).
+fn max_frame_latency() -> Option<usize> {
+    static CAP: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        let reflex_unpaced = !crate::reflex::sleep_enabled();
+        let raw = std::env::var("DARNER_MAX_FRAME_LATENCY").ok();
+        let cap = parse_max_frame_latency(raw.as_deref(), reflex_unpaced);
+        if let Some(max_in_flight) = cap {
+            tracing::info!(
+                max_in_flight,
+                reflex_unpaced,
+                "swap chain: D3D12 submission-fence pacer active (CPU/GPU overlap with bounded frame latency)"
+            );
+        }
+        cap
+    })
+}
+
+fn resolve_swapchain_buffers(
+    dlssfg_asked: u32,
+    explicit_override: Option<u32>,
+    reflex_unpaced: bool,
+    latency_cap: Option<usize>,
+) -> u32 {
+    if dlssfg_asked > 0 {
+        4
+    } else if let Some(n) = explicit_override {
+        n
+    } else if reflex_unpaced || latency_cap.is_some() {
+        latency_cap.map_or(3, |lat| (lat as u32 + 1).clamp(3, 4))
+    } else {
+        BUFFERS
+    }
+}
+
+fn prune_landed_present_flights(flights: &mut std::collections::VecDeque<u64>, finished: u64) {
+    while flights.front().is_some_and(|&f| f <= finished) {
+        flights.pop_front();
+    }
+}
+
+fn pop_excess_present_flight(
+    flights: &mut std::collections::VecDeque<u64>,
+    finished: u64,
+    max_in_flight: usize,
+) -> Option<u64> {
+    prune_landed_present_flights(flights, finished);
+    if max_in_flight == 0 {
+        return None;
+    }
+    (flights.len() >= max_in_flight).then(|| flights.pop_front()).flatten()
+}
+
+/// The swap chain's back buffers: [`BUFFERS`], `3` when Reflex pre-tick sleep
+/// is disabled (`DARNER_REFLEX_SLEEP=0` or `DARNER_REFLEX=off`, preventing
+/// 2-buffer DXGI flip-queue starvation while `Presenter::present_flights`
+/// paces latency), or `4` when frame generation is asked for.
+fn buffers() -> u32 {
+    let dlssfg_asked = crate::dlssfg::asked_at_start();
+    let reflex_unpaced = !crate::reflex::sleep_enabled();
+    resolve_swapchain_buffers(
+        dlssfg_asked,
+        swapchain_buffers_override(),
+        reflex_unpaced,
+        max_frame_latency(),
+    )
+}
+
 /// Whether the swap chain was made to present without waiting for the
 /// screen's refresh and with tearing allowed (the system says it can:
 /// `DXGI_FEATURE_PRESENT_ALLOW_TEARING`). A present that names it goes to the
@@ -12427,15 +12619,7 @@ fn frame_latency_limit() -> u32 {
         std::env::var("DARNER_FRAME_LATENCY")
             .ok()
             .and_then(|v| v.trim().parse::<u32>().ok())
-            .unwrap_or_else(|| {
-                // When Reflex is active, it paces the update thread directly; adding a
-                // waitable swap-chain stall before Present serializes CPU and GPU and
-                // drops FPS without improving latency.
-                let reflex_off = std::env::var("DARNER_REFLEX")
-                    .ok()
-                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("off"));
-                if reflex_off { 1 } else { 0 }
-            })
+            .unwrap_or(0)
             .min(3)
     })
 }
@@ -12469,6 +12653,10 @@ struct Presenter {
     /// present in the air, and the submission it last flew as (it is used
     /// again once that one has finished).
     ahead: Vec<(HostList, u64)>,
+    /// Submission numbers of previously presented frames kept to bound GPU
+    /// frame latency (`DARNER_MAX_FRAME_LATENCY`) when Reflex pre-tick sleep is
+    /// disabled (`DARNER_REFLEX_SLEEP=0` or `DARNER_REFLEX=off`).
+    present_flights: std::collections::VecDeque<u64>,
     hwnd: HWND,
     meter: Meter,
     /// The colour space the swap chain shows (`crate::hdr`): the SDR one
@@ -13080,11 +13268,13 @@ impl Host {
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
+            p.present_flights.clear();
             crate::dlssfg::before_resize();
+            let buffer_count = buffers();
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(BUFFERS, width, height, format, swap_chain_flags())
+                    .ResizeBuffers(buffer_count, width, height, format, swap_chain_flags())
             };
             match resized {
                 Ok(()) => {
@@ -13243,12 +13433,33 @@ impl Host {
                 crate::screenshot::save(path, &buffer, &footprint);
             }
             {
+                let pace_window = crate::dlssfg::asked_at_start() == 0;
+                if pace_window {
+                    if let Some(max_in_flight) = max_frame_latency() {
+                        loop {
+                            let finished = FINISHED.load(Ordering::Acquire);
+                            let Some(oldest) =
+                                pop_excess_present_flight(&mut p.present_flights, finished, max_in_flight)
+                            else {
+                                break;
+                            };
+                            relay_wait(WHY_SYNC, |_| FINISHED.load(Ordering::Acquire) >= oldest);
+                        }
+                    } else {
+                        p.present_flights.clear();
+                    }
+                } else {
+                    p.present_flights.clear();
+                }
                 let _zone = darner_tracy::zone!("swap chain Present");
                 if let Some(waitable) = p.latency_waitable {
                     WaitForSingleObject(HANDLE(waitable as *mut std::ffi::c_void), 1000);
                 }
                 let called = std::time::Instant::now();
                 presented(p.swap_chain.Present(0, present_flags()));
+                if pace_window && flown != 0 && max_frame_latency().is_some() {
+                    p.present_flights.push_back(flown);
+                }
                 if flown != 0 {
                     present_ahead(flown, air, called.elapsed());
                 }
@@ -13295,7 +13506,7 @@ impl Host {
                     Quality: 0,
                 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: BUFFERS,
+                BufferCount: buffers(),
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 Flags: swap_chain_flags().0 as u32,
                 ..Default::default()
@@ -13343,6 +13554,7 @@ impl Host {
                 format,
                 copy,
                 ahead: Vec::new(),
+                present_flights: std::collections::VecDeque::new(),
                 hwnd,
                 meter: Meter::new(),
                 color_space: crate::hdr::new_swap_chain(),

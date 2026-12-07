@@ -334,11 +334,27 @@ fn mark(api: &Api, frame: u64, kind: Kind) {
     }
 }
 
+/// Whether Reflex calls `NvAPI_D3D_Sleep` before each tick (`DARNER_REFLEX_SLEEP`,
+/// default `1`; `0`/`off`/`false` disables the pre-tick sleep while keeping PCL
+/// markers active when Reflex is enabled).
+pub(crate) fn sleep_enabled() -> bool {
+    static SLEEP_OPT: OnceLock<bool> = OnceLock::new();
+    let opt = *SLEEP_OPT.get_or_init(|| {
+        !std::env::var("DARNER_REFLEX_SLEEP")
+            .ok()
+            .is_some_and(|v| {
+                let t = v.trim();
+                t == "0" || t.eq_ignore_ascii_case("off") || t.eq_ignore_ascii_case("false")
+            })
+    });
+    opt && !std::env::var("DARNER_REFLEX").ok().is_some_and(|v| v.trim().eq_ignore_ascii_case("off"))
+}
+
 /// The title's update thread is about to run a game tick: the driver's
 /// sleep, then the simulation of a new frame begins.
 pub fn tick_begin() {
     let Some(api) = api() else { return };
-    {
+    if sleep_enabled() {
         let _zone = darner_tracy::zone!("Reflex: the driver's sleep before the game tick");
         let before = Instant::now();
         // SAFETY: the host device.
