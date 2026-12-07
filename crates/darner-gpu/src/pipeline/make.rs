@@ -157,7 +157,8 @@ impl Pending {
             made = host();
         }
         let compute = made.is_some() && self.computes();
-        let keep = made.is_none() || compute || {
+        let keep_quad = made.is_some() && self.base.is_some();
+        let keep = made.is_none() || compute || keep_quad || {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
             if !asked {
@@ -226,7 +227,7 @@ pub(crate) fn key_of<'a>(shaders: impl Iterator<Item = (&'a str, &'a str)>, grap
         key.update(stage.as_bytes());
         key.update(hash.as_bytes());
     }
-    key.update(graphics.map(|g| g.describe()).unwrap_or_default().as_bytes());
+    key.update(graphics.map(GraphicsState::describe).unwrap_or_default().as_bytes());
     key.finalize().to_hex()[..32].to_owned()
 }
 
@@ -341,6 +342,11 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
+        if p.base.is_some() && !p.lasting() && !quad_variant_waits() {
+            // `quad_mask` variant: `draw::State::quad_pipeline` seamlessly falls
+            // back to the base pipeline while workers compile the variant.
+            return None;
+        }
         if waits_for_all() {
             wait_for(p, frame);
         } else {
@@ -351,6 +357,22 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
     }
     p.made.get()?.as_ref()
+}
+
+/// Whether a draw waits for its quad mask variant (`Pending::quad_of`)
+/// being made (`DARNER_QUAD_VARIANT_WAIT=1` / `LARP_QUAD_VARIANT_WAIT=1`).
+/// By default it does not: drawn with its base pipeline meanwhile until
+/// the workers have made the variant.
+fn quad_variant_waits() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("DARNER_QUAD_VARIANT_WAIT").as_deref() == Ok("1")
+            || std::env::var("LARP_QUAD_VARIANT_WAIT").as_deref() == Ok("1");
+        if on {
+            tracing::info!("pipelines: draws wait for their quad mask variant being made (DARNER_QUAD_VARIANT_WAIT)");
+        }
+        on
+    })
 }
 
 /// Whether a draw or dispatch whose pipeline is being made waits for it,

@@ -59,6 +59,8 @@ mod fsrfg;
 pub mod capture;
 pub mod console;
 pub mod copyback;
+mod bufahead;
+mod copyslab;
 #[cfg(feature = "diagnostics")]
 mod constcheck;
 #[cfg(feature = "diagnostics")]

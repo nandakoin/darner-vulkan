@@ -118,13 +118,31 @@ impl Port {
         port
     }
 
-    fn submit(&self, task: Task) {
+    fn submit(&self, task: Task, terminated: &AtomicBool) -> bool {
         match self.mode {
-            Mode::Immediate => task.run(false),
-            Mode::ThreadPool => POOL.submit(task),
+            Mode::Immediate => {
+                if terminated.load(Ordering::Acquire) {
+                    return false;
+                }
+                task.run(false);
+                true
+            }
+            Mode::ThreadPool => {
+                if terminated.load(Ordering::Acquire) {
+                    return false;
+                }
+                POOL.submit(task);
+                true
+            }
             Mode::Manual | Mode::Serialized => {
-                lock(&self.tasks).push_back(task);
+                let mut tasks = lock(&self.tasks);
+                if terminated.load(Ordering::Acquire) {
+                    return false;
+                }
+                tasks.push_back(task);
+                drop(tasks);
                 self.ready.notify_one();
+                true
             }
         }
     }
@@ -221,21 +239,28 @@ impl Queue {
             return E_ABORT;
         }
         if delay_ms == 0 {
-            self.deliver(port, task);
+            if !self.deliver(port, task) {
+                return E_ABORT;
+            }
         } else {
             let queue = self.clone();
             std::thread::spawn(move || {
                 // (It delivers: the title's monitor callbacks, and an immediate port's task.)
                 super::placement::title_thread();
                 std::thread::sleep(Duration::from_millis(delay_ms.into()));
-                queue.deliver(port, task);
+                if !queue.deliver(port, task) {
+                    task.run(true);
+                }
             });
         }
         S_OK
     }
 
-    fn deliver(self: &Arc<Self>, port: u32, task: Task) {
-        self.ports[port as usize].submit(task);
+    /// Delivers `task` unless the queue was terminated; returns `false` if terminated.
+    fn deliver(self: &Arc<Self>, port: u32, task: Task) -> bool {
+        if !self.ports[port as usize].submit(task, &self.terminated) {
+            return false;
+        }
         // Copied out: a monitor may unregister itself.
         let monitors = lock(&self.monitors).clone();
         for (_, context, callback) in monitors {
@@ -243,6 +268,7 @@ impl Queue {
             let callback: MonitorCallback = unsafe { std::mem::transmute(callback) };
             callback(context as *mut c_void, Arc::as_ptr(self), port);
         }
+        true
     }
 }
 
@@ -546,12 +572,9 @@ pub fn XAsyncBegin(
     let Some(provider) = provider else {
         return E_INVALIDARG;
     };
-    if block.is_null() || call(block).is_some() {
+    if block.is_null() {
         return E_INVALIDARG;
     }
-    let (status, size) = words(block);
-    status.store(E_PENDING as u32 as usize, Ordering::Release);
-    size.store(0, Ordering::Release);
     let call = Arc::new(Call {
         provider,
         context: context as usize,
@@ -559,7 +582,16 @@ pub fn XAsyncBegin(
         done: Mutex::new(false),
         finished: Condvar::new(),
     });
-    lock(&CALLS).insert(block as usize, call.clone());
+    {
+        let mut calls = lock(&CALLS);
+        if calls.contains_key(&(block as usize)) {
+            return E_INVALIDARG;
+        }
+        let (status, size) = words(block);
+        status.store(E_PENDING as u32 as usize, Ordering::Release);
+        size.store(0, Ordering::Release);
+        calls.insert(block as usize, call.clone());
+    }
     // A failed begin fails the call, so the completion routine still runs.
     let hr = call.provider(OP_BEGIN, block, 0, std::ptr::null_mut());
     if hr < 0 {
