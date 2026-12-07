@@ -2012,11 +2012,26 @@ pub(crate) fn counters() -> Option<u64> {
 /// A listed program bound with its walks (its translation without queries).
 pub(crate) fn walks_bound(hash: &str) {
     count(hash, P_WALKS_BOUND);
+    std::thread_local! {
+        static SEEN: std::cell::RefCell<crate::host::FastSet<u64>> =
+            std::cell::RefCell::new(std::collections::HashSet::with_hasher(crate::host::FastHash::new()));
+    }
+    if let Ok(key) = u64::from_str_radix(hash, 16)
+        && SEEN.with_borrow(|seen| seen.contains(&key))
+    {
+        return;
+    }
     static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     if !said.iter().any(|h| h == hash) {
         said.push(hash.to_owned());
         tracing::warn!(hash, "host ray tracing: a program with query sites runs with its walks (its translation says why)");
+    }
+    drop(said);
+    if let Ok(key) = u64::from_str_radix(hash, 16) {
+        SEEN.with_borrow_mut(|seen| {
+            seen.insert(key);
+        });
     }
 }
 
@@ -2027,14 +2042,27 @@ pub(crate) fn walks_bound(hash: &str) {
 /// dispatches by program for the report.
 pub(crate) fn walks_unbuilt(hash: &str) {
     {
-        static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
-        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-        if !said.iter().any(|h| h == hash) {
-            said.push(hash.to_owned());
-            tracing::warn!(
-                hash,
-                "host ray tracing: a program runs with its walks of the console's structures, which nothing builds"
-            );
+        std::thread_local! {
+            static SEEN: std::cell::RefCell<crate::host::FastSet<u64>> =
+                std::cell::RefCell::new(std::collections::HashSet::with_hasher(crate::host::FastHash::new()));
+        }
+        let cached = u64::from_str_radix(hash, 16).ok().filter(|key| SEEN.with_borrow(|seen| seen.contains(key)));
+        if cached.is_none() {
+            static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+            let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+            if !said.iter().any(|h| h == hash) {
+                said.push(hash.to_owned());
+                tracing::warn!(
+                    hash,
+                    "host ray tracing: a program runs with its walks of the console's structures, which nothing builds"
+                );
+            }
+            drop(said);
+            if let Ok(key) = u64::from_str_radix(hash, 16) {
+                SEEN.with_borrow_mut(|seen| {
+                    seen.insert(key);
+                });
+            }
         }
     }
     #[cfg(feature = "diagnostics")]

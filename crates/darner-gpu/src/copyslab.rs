@@ -496,9 +496,7 @@ fn worker() {
         make_heap(s, i);
     }
     s.ready.store(true, Relaxed);
-    // The card kinds' 64 KiB class (F7: 16,491 of 16,510 card makes) is
-    // stocked at start with two heaps, under bound and the card target: its
-    // first makes come at the load in bursts.
+    // Stock card classes 0 (64 KiB) and 1 (128 KiB, hit right at boot) ahead.
     s.card_wanted[0].store(true, Relaxed);
     for _ in 0..2 {
         s.card_making[0].store(true, Relaxed);
@@ -508,6 +506,15 @@ fn worker() {
             break;
         }
         s.card_ready[0].store(true, Relaxed);
+    }
+    if CLASSES > 1 {
+        s.card_wanted[1].store(true, Relaxed);
+        s.card_making[1].store(true, Relaxed);
+        let made = make_card_heap(s, 1);
+        s.card_making[1].store(false, Relaxed);
+        if made {
+            s.card_ready[1].store(true, Relaxed);
+        }
     }
     tracing::info!(
         "DARNER_COPY_SLABS: standing heaps made at start: {:.1} MB in {} heaps",
@@ -565,7 +572,7 @@ fn worker() {
 const CARD_HEAP_TARGET: u64 = 16 << 20;
 const CARD_HEAP_OTHER: u64 = 2 << 20;
 /// Asks before a class other than 64 KiB gets a heap.
-const CARD_RARE_ASKS: u64 = 16;
+const CARD_RARE_ASKS: u64 = 4;
 /// The worker makes at most this many heaps of a class in one turn.
 const CARD_HEAPS_A_TURN: usize = 4;
 /// A low stock the worker has not answered in this long, then run dry on a
@@ -745,7 +752,7 @@ pub(crate) fn take_card(size: u64) -> Option<Slab> {
     let i = class_of(size)?;
     let s = slabs()?;
     s.card_wanted[i].store(true, Relaxed);
-    s.card_asks[i].fetch_add(1, Relaxed);
+    let asks = s.card_asks[i].fetch_add(1, Relaxed) + 1;
     let frame = false;
     let ahead = false;
     let piece = loop {
@@ -773,7 +780,7 @@ pub(crate) fn take_card(size: u64) -> Option<Slab> {
             add(C::CardOverBound, 1);
         } else if s.card_refused.load(Relaxed) {
             add(C::CardBudget, 1);
-        } else if i != 0 && s.card_asks[i].load(Relaxed) < CARD_RARE_ASKS {
+        } else if i != 0 && asks < CARD_RARE_ASKS {
             add(C::CardRare, 1);
         } else if low_since != 0
             && now_ns().saturating_sub(low_since) > CARD_LATE_NS
@@ -790,7 +797,9 @@ pub(crate) fn take_card(size: u64) -> Option<Slab> {
             // class's first heap, or the worker placing a heap's pieces now).
             add(C::CardBurst, 1);
         }
-        card_low(s, i);
+        if i == 0 || asks >= CARD_RARE_ASKS {
+            card_low(s, i);
+        }
         return None;
     };
     {

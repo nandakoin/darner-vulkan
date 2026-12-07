@@ -427,7 +427,7 @@ const DSV_TAG: u32 = u32::from_le_bytes(*b"vDSV");
 
 /// A shader view or sampler as the title described it (descriptions in the
 /// host's layout, kept as words), for the host to build its own from.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum View {
     /// Constant buffer: GPU address and size.
     Constant(u64, u32),
@@ -494,9 +494,9 @@ impl View {
 struct Views {
     /// Each entry's view and generation.
     list: Vec<(View, u32)>,
-    index: std::collections::BTreeMap<View, u32>,
+    index: crate::host::FastMap<View, u32>,
     /// Entries naming each resource.
-    by_resource: std::collections::BTreeMap<usize, Vec<u32>>,
+    by_resource: crate::host::FastMap<usize, Vec<u32>>,
     free: Vec<u32>,
     /// How many shapes of views of placed memory there are
     /// ([`SHAPE_PAGES`]; the number of each: [`SHAPE_INDEX`]).
@@ -505,8 +505,8 @@ struct Views {
 
 static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
     list: Vec::new(),
-    index: std::collections::BTreeMap::new(),
-    by_resource: std::collections::BTreeMap::new(),
+    index: std::collections::HashMap::with_hasher(crate::host::FastHash::new()),
+    by_resource: std::collections::HashMap::with_hasher(crate::host::FastHash::new()),
     free: Vec::new(),
     shapes: 0,
 });
@@ -1600,8 +1600,18 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
             // SAFETY: both ranges are descriptor slots the title owns.
             unsafe { std::ptr::copy((src + at) as *const u8, (dst + at) as *mut u8, step as usize) };
         }
-        for i in 0..u64::from(count) {
-            mirror(dst + i * step, host::By::Write);
+        // Resolve destination shader-visible heap once when the copied span stays inside it.
+        if let Some((heap, base)) = shader_slot(dst)
+            && u64::from(count) <= u64::from(heap.desc.count).saturating_sub(u64::from(base))
+            && let Some(Some(host)) = heap.host.get()
+        {
+            for i in 0..u64::from(count) {
+                host.mirror_by(base + i as u32, dst + i * step, host::By::Write);
+            }
+        } else {
+            for i in 0..u64::from(count) {
+                mirror(dst + i * step, host::By::Write);
+            }
         }
         // The only writes into the title's persistent tables.
         if kind == VIEWS_KIND {

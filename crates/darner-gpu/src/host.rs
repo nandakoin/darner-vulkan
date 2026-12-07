@@ -130,8 +130,7 @@ unsafe impl Sync for Host {}
 /// releases reach the host at once, from its own threads, while the host
 /// runs a submission: freeing there is a GPU page fault on the freed
 /// texture (a device hang).
-static RETIRED: Mutex<std::collections::BTreeMap<u64, Vec<Retired>>> =
-    Mutex::new(std::collections::BTreeMap::new());
+static RETIRED: Mutex<Vec<(u64, Retired)>> = Mutex::new(Vec::new());
 /// Lock-free count of objects currently queued in `RETIRED`.
 static RETIRED_WAITING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// Submissions started and finished (waited for).
@@ -1097,9 +1096,7 @@ pub(crate) fn retire<T: 'static>(object: T) {
     RETIRED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .entry(target)
-        .or_default()
-        .push(Retired(Box::new(object)));
+        .push((target, Retired(Box::new(object))));
 }
 
 /// Drops what waited for submissions up to `finished`.
@@ -1107,21 +1104,30 @@ fn bury(finished: u64) {
     if RETIRED_WAITING.load(Ordering::Relaxed) == 0 {
         return;
     }
-    let done: std::collections::BTreeMap<u64, Vec<Retired>> = {
+    let mut done: Vec<Retired> = Vec::new();
+    {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
         if retired.is_empty() {
             return;
         }
         if finished == u64::MAX {
-            std::mem::take(&mut *retired)
+            done.reserve(retired.len());
+            for (_, object) in retired.drain(..) {
+                done.push(object);
+            }
         } else {
-            let keep = retired.split_off(&(finished + 1));
-            std::mem::replace(&mut *retired, keep)
+            let mut i = 0usize;
+            while i < retired.len() {
+                if retired[i].0 <= finished {
+                    done.push(retired.swap_remove(i).1);
+                } else {
+                    i += 1;
+                }
+            }
         }
-    };
+    }
     if !done.is_empty() {
-        let count: usize = done.values().map(Vec::len).sum();
-        RETIRED_WAITING.fetch_sub(count, Ordering::Relaxed);
+        RETIRED_WAITING.fetch_sub(done.len(), Ordering::Relaxed);
         drop(done);
     }
 }

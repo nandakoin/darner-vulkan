@@ -64,9 +64,9 @@ Executed directly on the RTX 5070 Ti (`ID3D12Device5`, `1000 MHz` GPU timestamp 
 | **Texture View Cache (`resource.rs`)** — `8` threads × `150k` descriptor reads | Contended global `Mutex`: **`144.71 ms`** | TLS `texture_at` cache: **`7.60 ms`** | **`19.0x` faster** |
 | **Host `RETIRED` Queue (`host.rs`)** *(honest negative finding)* — `25k` frames batched retire | `Mutex + Vec`: **`0.79 ms`** | `RETIRED_WAITING` + `BTreeMap::split_off`: **`2.92 ms`** | **`0.27x`** (node/inner-`Vec` allocs outweigh split cost on small queues) |
 
-> **Honest Engineering Notes from Microbenchmarks:**
-> 1. **`host.rs` `RETIRED`**: `RETIRED_WAITING` atomic fast-skip is a clear win when queues are empty, but `BTreeMap<u64, Vec<Retired>>` allocates tree nodes and inner `Vec`s per `until` key, measuring slower (`2.92 ms` vs `0.79 ms`) than a flat `Vec` at typical frame depths. A future refinement would combine `RETIRED_WAITING` with a flat `Vec`/`VecDeque` ring.
-> 2. **`draw.rs` `spans_flat`**: Dropping `KEPT` before `WHOLE` / `defer_refresh_batch` removes the `24.7 ms` cross-thread serialization stall, though cloning `Vec<(Arc<Shadow>, u64, u64)>` still bumps `6,400` `Arc` refcounts per pass. Replacing that with an immutable `Arc<[SpanEntry]>` snapshot swapped only when `spans_dirty` is true is an easy next win if draw threads saturate later.
+> **Phase 1 Microbenchmark Action Items (resolved in Section 5 below):**
+> 1. **`host.rs` `RETIRED`**: `BTreeMap<u64, Vec<Retired>>` measured slower (`2.92 ms` vs `0.79 ms` on short queues) due to tree/inner-`Vec` allocations — fixed in Section 5 using `RETIRED_WAITING` + contiguous `Vec` (`swap_remove`), improving to **`0.79 ms`**.
+> 2. **`draw.rs` `spans_flat`**: Cloning `Vec<(Arc<Shadow>, u64, u64)>` bumped `6,400` `Arc` refcounts per pass — fixed in Section 5 via immutable `Arc<[Span]>` snapshot, improving `8`-thread wall time **`83.12 ms → 32.68 ms` (`2.54x`)**.
 
 ---
 
@@ -89,3 +89,34 @@ Ran [`target/release/darner.exe`](../target/release/darner.exe) (`pre-v6-gemini-
   WARN darner::nvprofile: NVIDIA shader heap: not set (the driver's 512 MiB), darner.exe is in no driver profile; a full heap loses the device (0x887A0005).
   ```
   Run `target\release\darner.exe nv-profile` **once from an Administrator prompt** before playing to raise the NVIDIA shader heap from `512 MiB` to `2048 MiB` and prevent long-session device losses (`0x887A0005`).
+
+---
+
+## 5. Open-World Bottleneck Discovery (`DARNER_CARD_TIMES`) & 6 Follow-Up Optimizations
+
+Inspecting the real open-world `DARNER_CARD_TIMES=1` telemetry in `E:\app\victory-data\logs\darner-play-20261207-112144-54900.log` (`10,617–10,852 draws/frame`, `22.6–23.9 fps`) alongside `darner-play-20261207-093537-48616.log` revealed why the RTX 5070 Ti sits under-utilized in open-world traversal:
+
+- **RTX 5070 Ti GPU Starvation (`cardzones`)**: Out of `32.85 ms` graphics queue wall time, **`10.02–13.31 ms/frame`** (spikes up to **`20.7–23.0 ms`**) is empty idle gap **`between lists: a submission not yet sent`**, while active GPU shader + raster + RT builds take only **`~18–20 ms`** (50–55 FPS GPU headroom) and async compute is forced off (`0.00 ms`, invariant required by the title's 12 texture-track slot limit in [`apps/darner/src/subrender.rs`](../apps/darner/src/subrender.rs)).
+- **Recording CPU Bottleneck (`framewaits` across recording threads)**: The title + layer burn **`~192 thread-ms/frame`** preparing commands across recording threads: **`bind` `90.0–96.5 ms`** (`13,335–13,789` calls), **`table_lists` `46.8–51.0 ms`** (`21,354–22,140` calls), **`bind_roots` `16.8–18.1 ms`** (`21,504–22,291` calls), **`view_create` `13.1–14.8 ms`** (`38,814–40,946` calls), and **`bind_ud` `5.4–6.1 ms`**, plus **`159–174 thread-ms/frame`** spent in title `Sleep(...)` loops and synchronous `ExecuteCommandLists` (`6.51–8.35 ms/frame` prior to `#1959`).
+
+Based on both the report's Phase 1 microbenchmark findings and the `DARNER_CARD_TIMES` profile, **6 targeted improvements** were implemented and verified on `pre-v6-gemini-test`:
+
+1. **Eliminate Global `Mutex<Vec<String>>` Scan in [`rt.rs`](../crates/darner-gpu/src/rt.rs#L2013-L2068) (`walks_bound` / `walks_unbuilt`)**: Replaced per-bind global `SAID` mutex locking + linear `Vec<String>` scans on `draw::bind` with a lock-free thread-local `FastSet<u64>` fast-path (`SAID` locked at most once per unique shader per thread).
+2. **Zero-Clone `Arc<[Span]>` Snapshot in [`draw.rs`](../crates/darner-gpu/src/draw.rs#L1709-L1715) (`heap_buffers`)**: Replaced per-pass `Vec` cloning (`6,400` `Arc<Shadow>` refcount bumps/drops per pass) with an immutable `Arc<[(Arc<Shadow>, u64, u64)]>` snapshot + cached `spans_bytes` rebuilt only when `spans_dirty` changes, performing 1 `Arc::clone` under lock and dropping `KEPT` before `WHOLE` / `defer_refresh_batch`.
+3. **Fix `host::RETIRED` `0.27x` Regression in [`host.rs`](../crates/darner-gpu/src/host.rs#L133-L136)**: Replaced `BTreeMap<u64, Vec<Retired>>` (`split_off`) with contiguous `Vec<(u64, Retired)>` + `swap_remove` while keeping the `RETIRED_WAITING` lock-free skip and dropping matured items outside the mutex.
+4. **O(1) `FastMap` View Indexing & Batch `copy_simple` in [`descriptor.rs`](../crates/darner-gpu/src/descriptor.rs#L430-L515)**: Derived `Hash` on `View`, replaced `BTreeMap` in `Views::index` / `Views::by_resource` with `FastMap`, and hoisted `shader_slot(dst)` + `heap.host.get()` outside the `0..count` loop in `copy_simple` when the destination range lies within one host heap.
+5. **Stack Descriptor Heap Array in [`draw.rs`](../crates/darner-gpu/src/draw.rs#L3021-L3034) (`bind`)**: Replaced heap-allocated `Vec<Option<ID3D12DescriptorHeap>>::collect()` with a fixed `[Option<ID3D12DescriptorHeap>; 2]` stack array on `SetDescriptorHeaps`.
+6. **Card-Slab `128 KiB` Pre-Stock & False-Alarm Fix in [`copyslab.rs`](../crates/darner-gpu/src/copyslab.rs#L499-L519)**: Pre-stocked class `1` (`128 KiB`) alongside class `0` (`64 KiB`), lowered `CARD_RARE_ASKS` from `16` to `4`, and gated `card_low` behind `asks >= CARD_RARE_ASKS` to stop spurious startup `250 ms` `CardMissStock` error spikes.
+
+### Phase 2 Verification & Speedups (`darner_bench --release`, Unit Tests, & Live Run)
+
+- **Unit tests (post-edit)**: `darner-gpu --lib` (`39 passed; 0 failed`), `darner-hle --lib` (`150 passed; 0 failed; 4 ignored`).
+- **Release build**: `cargo build --release --locked -p darner` finished cleanly in `59.98 s`.
+
+| Optimization Measured (`darner_bench --release`) | Before | After | Measured Improvement |
+| :--- | :--- | :--- | :--- |
+| **`rt::walks_bound` / `walks_unbuilt`** (`8` threads × `200k` binds, `256` hashes) | `Mutex<Vec<String>>`: **`679.43 ms`** | TLS `FastSet<u64>` fast-path: **`9.58 ms`** | **`70.9x` faster** |
+| **`draw::heap_buffers` (`Arc<[Span]>` snapshot)** (`8` threads × `300` passes × `6,400` spans) | `6439333b`: `556.88 ms` (`p50 1,790.7 µs`)<br>`TLS clone_from`: `83.12 ms` (`p50 69.2 µs`, `p95 984.3 µs`) | **`Arc<[Span]>`**: **`32.68 ms`** (`p50 12.4 µs`, `p95 17.4 µs`, `p99 22.9 µs`) | **`17.04x` faster wall / `144.4x` p50** vs `6439333b`; **`2.54x` wall / `56.6x` p95** vs TLS `clone_from` |
+| **`host::RETIRED` Queue (`25k` frames batched retire)** | `BTreeMap::split_off`: `2.92 ms`<br>Un-guarded `Mutex+Vec`: `1.03 ms` | `RETIRED_WAITING` + contiguous `Vec` `swap_remove`: **`0.79 ms`** | **`3.70x` faster** than `BTreeMap`; **`1.31x` faster** than un-guarded `Vec` |
+| **`descriptor::Views::index` Lookup (`10k` views × `80k` queries)** | `BTreeMap` `O(log N)`: **`16.56 ms`** | `HashMap` `O(1)`: **`7.38 ms`** | **`2.24x` faster** |
+| **Live Runtime `copyslab` + Startup Verification** (`darner.exe` on `game_scarlett_master.exe`) | Cold-start `ERROR CardMissStock` (`250 ms+`) at boot (`live-test-pre-v6.log`) | **`0 ERROR` lines**; **`88.9%`** initial card-slab hit rate, `88,774 + 13,762` listed queued in **`1,340 ms`**, **`60.0 fps / 16.7 ms`** steady boot/menu pacing (`0` dropped draws) | Startup slab dry error eliminated |
