@@ -1,0 +1,13 @@
+[package]
+name = "profile-summary"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Summarise a samply (Firefox-profiler format) CPU profile of darner.exe: hottest threads and functions"
+
+# Not a member of the darner workspace: a standalone helper.
+[workspace]
+
+[dependencies]
+serde_json = "1"
+flate2 = "1"
