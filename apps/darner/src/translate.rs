@@ -196,9 +196,16 @@ pub fn run(
                 .map_or("dxil.dll".into(), |p| p.display().to_string())
         );
     }
+    let native16_override = darner_gpu::host::native16_env_override();
     if pipelines {
-        Host::new().map_err(anyhow::Error::msg)?;
+        let host = Host::new().map_err(anyhow::Error::msg)?;
+        let probed = darner_gpu::host::probe_device_native16(&host.device);
+        darner_gpu::host::apply_host_native16(Some(probed), native16_override);
     }
+    // Native 16-bit shader lowering is opt-in via `DARNER_HOST_NATIVE16=1` (off
+    // by default everywhere) and never overrides a negative `--pipelines` or
+    // runtime `OPTIONS4` host probe.
+    configure_native16(pipelines, native16_override);
     let threads =
         jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
     let seen = Mutex::new(HashSet::new());
@@ -820,6 +827,20 @@ fn tally_structured(program: &ir::Program, s: &structure::Structured, t: &mut Ta
             }
         }
     }
+}
+
+fn configure_native16(pipelines: bool, env_override: Option<bool>) {
+    if pipelines {
+        if env_override != Some(true) {
+            darner_shader::emit::set_host_native16(false);
+        } else if !darner_shader::emit::host_native16() {
+            eprintln!(
+                "warning: DARNER_HOST_NATIVE16=1 ignored: host device does not support Native16BitShaderOpsSupported (--pipelines); keeping non-native fallback"
+            );
+        }
+        return;
+    }
+    darner_gpu::host::apply_host_native16(None, env_override);
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {

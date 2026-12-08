@@ -84,7 +84,7 @@ pub mod fullscreen;
 mod formatviews;
 mod halves;
 pub mod hdr;
-mod host;
+pub mod host;
 mod indirect;
 pub mod list;
 #[cfg(feature = "diagnostics")]
@@ -134,7 +134,10 @@ pub mod wcdemand;
 #[cfg(feature = "diagnostics")]
 mod writers;
 
-pub use host::{alt_enter, on_every_report, on_failure, on_frame_thread, on_report};
+pub use host::{
+    alt_enter, apply_host_native16, native16_env_override, on_every_report, on_failure,
+    on_frame_thread, on_report, probe_device_native16, resolve_host_native16,
+};
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;
 /// `DARNER_RT=off` (read once): every ray the title traces misses and no structure is

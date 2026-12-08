@@ -2006,6 +2006,86 @@ fn pick_high_performance_adapter() -> Option<IDXGIAdapter1> {
     }
 }
 
+/// Reads `DARNER_HOST_NATIVE16` from the environment (`None` when unset):
+/// `1`, `on`, `true` and `yes` opt in, `0`, `off`, `false`, `no` and an
+/// empty value stay off, and any other value is read as on with a warning
+/// (as LARP's `switch::on` does).
+pub fn native16_env_override() -> Option<bool> {
+    std::env::var_os("DARNER_HOST_NATIVE16").map(|v| {
+        let s = v.to_string_lossy();
+        let s = s.trim();
+        if s.is_empty()
+            || s == "0"
+            || s.eq_ignore_ascii_case("off")
+            || s.eq_ignore_ascii_case("false")
+            || s.eq_ignore_ascii_case("no")
+        {
+            false
+        } else if s == "1"
+            || s.eq_ignore_ascii_case("on")
+            || s.eq_ignore_ascii_case("true")
+            || s.eq_ignore_ascii_case("yes")
+        {
+            true
+        } else {
+            tracing::warn!("DARNER_HOST_NATIVE16: {s:?} is not a switch word, read as on; use 1 or 0");
+            true
+        }
+    })
+}
+
+/// Resolves whether SM 6.2 native 16-bit shader ops are enabled from an
+/// optional host `OPTIONS4` probe and optional `DARNER_HOST_NATIVE16`
+/// override, returning `(enabled, ignored_force_on)`.
+///
+/// Native 16-bit shader ops are off (`false`) by default everywhere when
+/// `DARNER_HOST_NATIVE16` is unset or `0`. `DARNER_HOST_NATIVE16=1` opts in
+/// when a host device reports `Native16BitShaderOpsSupported = true` (or in
+/// offline translation where `probed == None`), and is rejected with
+/// `ignored_force_on = true` when a probed host reports `Some(false)`.
+pub fn resolve_host_native16(probed: Option<bool>, env_override: Option<bool>) -> (bool, bool) {
+    match (probed, env_override) {
+        (Some(true), Some(true)) => (true, false),
+        (Some(false), Some(true)) => (false, true),
+        (None, Some(true)) => (true, false),
+        _ => (false, false),
+    }
+}
+
+/// Resolves and records the opt-in host native 16-bit shader ops setting in
+/// `darner_shader::emit`, logging when `DARNER_HOST_NATIVE16=1` enables SM
+/// 6.2 native 16-bit ops on a supported host or is ignored on an
+/// unsupported host.
+pub fn apply_host_native16(probed: Option<bool>, env_override: Option<bool>) -> (bool, bool) {
+    let (enabled, ignored_force_on) = resolve_host_native16(probed, env_override);
+    if ignored_force_on {
+        tracing::warn!(
+            "DARNER_HOST_NATIVE16=1 ignored: host device does not support Native16BitShaderOpsSupported; keeping non-native 16-bit fallback (force-on is offline translation only)"
+        );
+    } else if probed == Some(true) && enabled {
+        tracing::info!("DARNER_HOST_NATIVE16=1: enabling opt-in SM 6.2 native 16-bit shader ops");
+    }
+    darner_shader::emit::set_host_native16(enabled);
+    (enabled, ignored_force_on)
+}
+
+/// Queries `D3D12_FEATURE_D3D12_OPTIONS4` on `device` for
+/// `Native16BitShaderOpsSupported`.
+pub fn probe_device_native16(device: &ID3D12Device) -> bool {
+    let mut o4 = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
+    // SAFETY: `o4` is a valid `OPTIONS4` output buffer of `size_of_val(&o4)` bytes.
+    unsafe {
+        device
+            .CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS4,
+                (&raw mut o4).cast(),
+                size_of_val(&o4) as u32,
+            )
+            .is_ok()
+            && o4.Native16BitShaderOpsSupported.as_bool()
+    }
+}
+
 fn create() -> windows::core::Result<Host> {
     // Before the device: vkd3d-proton reads its options when it is made.
     crate::pipeline::prepare_host();
@@ -2080,6 +2160,13 @@ fn create() -> windows::core::Result<Host> {
             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host device: wave lanes");
             darner_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
         }
+        let probed = probe_device_native16(&device);
+        let (native_16bit, _) = apply_host_native16(Some(probed), native16_env_override());
+        tracing::info!(
+            probed,
+            native_16bit,
+            "host device: native 16-bit shader ops (opt-in via DARNER_HOST_NATIVE16=1)"
+        );
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
