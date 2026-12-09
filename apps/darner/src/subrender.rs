@@ -844,7 +844,24 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
         .map_err(|e| format!("the state record's clearing at title+{:#x} not replaced: {e}", s.track_made.rva))?;
     patch("the contexts' slot mask", s.context_slots.rva, s.context_slots.old, &with_last(&s.context_slots, &[((1u32 << threads) - 1) as u8]))?;
     detour("frame_run_render_phases", s.run_phases, run_phases as *const () as usize, &RUN_PHASES)?;
-    patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
+    // The title's init enables async compute (writes 1 to
+    // `g_rdev_async_compute_enabled_q`); the expansion forces it off, as
+    // ported from CNF, so the title's compute dispatches serialise on the
+    // graphics queue. `DARNER_KEEP_ASYNC_COMPUTE` keeps the title's own
+    // value, so its compute can run on the second host queue
+    // (`queues::COMPUTE`) instead -- the move RUN D prices. Unset forces
+    // off, as every measured run has had it.
+    let keep_async = std::env::var("DARNER_KEEP_ASYNC_COMPUTE")
+        .ok()
+        .is_some_and(|v| {
+            let t = v.trim();
+            t == "1" || t.eq_ignore_ascii_case("on") || t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("yes")
+        });
+    if keep_async {
+        tracing::info!("recording threads: DARNER_KEEP_ASYNC_COMPUTE set; the title keeps its async-compute value (on by default)");
+    } else {
+        patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
+    }
     patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
     Ok(s.replay.len())
 }
