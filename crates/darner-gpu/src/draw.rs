@@ -5310,6 +5310,21 @@ impl State {
             && built.live == self.live.serial()
             && built.heap == heap_key
             && built.writes == writes;
+        // DS2 item 4/15: on the rebuild path, record which field of the
+        // standing check above failed. A rebuild the state key did not cause
+        // means the descriptor data really changed; a rebuild one field
+        // causes means the key is too narrow. One relaxed add per differing
+        // field, nothing when no report is being printed.
+        if !stands {
+            crate::tablefill::rebuild(
+                u8::from(!built.made)
+                    | u8::from(built.part != self.part) << 1
+                    | u8::from(built.list != list.id()) << 2
+                    | u8::from(built.live != self.live.serial()) << 3
+                    | u8::from(built.heap != heap_key) << 4
+                    | u8::from(built.writes != writes) << 5,
+            );
+        }
         // The entries with a record: those in the heap ([`entries_in`]).
         let in_heap = entries_in(heap, table);
         let title = |k: u32| (k < in_heap).then_some(first + k);

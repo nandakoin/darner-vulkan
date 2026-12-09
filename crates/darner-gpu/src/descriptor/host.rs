@@ -889,6 +889,18 @@ pub(crate) mod drawstat {
             v[LIST_SINGLES],
         );
         crate::tablefill::line(frames);
+        // DS2 item 4/15: why table lists were rebuilt. Each field's share of
+        // the rebuilds, so a state key too narrow is separable from data that
+        // really changed.
+        {
+            let (built, r) = crate::tablefill::rebuild_report(frames);
+            tracing::debug!(
+                "  table lists rebuilt per frame: {built:.0}; by the standing check's field that differed (a rebuild \
+                 none accounts for is the descriptor data's): made {:.1}, part {:.1}, list {:.1}, live {:.1}, heap \
+                 {:.1}, writes {:.1}",
+                r[0], r[1], r[2], r[3], r[4], r[5],
+            );
+        }
         tracing::debug!(
             "  tables' constant views per frame: {:.0} entries built or walked again; {:.0} with no address or no bytes, read as zeros; \
              {:.0} read by a raw view made at a single slot ({:.0} of them filled into scratch memory at submission, the \

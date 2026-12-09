@@ -351,6 +351,57 @@ pub(crate) enum N {
     OddLayouts,
 }
 
+/// DS2 item 4/15: why a table's list was rebuilt (the standing check in
+/// `crate::draw`'s `State::stand` failed), one slot per field of that check.
+/// Divide a slot by [`BUILT`] to get the fraction of rebuilds that field
+/// caused; a rebuild none of them accounts for is caused by the descriptor
+/// data itself. `null`, `made` and `other` are not part of the mask: a
+/// rebuild that differs in only those is a rebuild the state key did not
+/// cause.
+pub(crate) const REBUILD_FIELDS: usize = 8;
+pub(crate) static REBUILDS: [AtomicU64; REBUILD_FIELDS] = [const { AtomicU64::new(0) }; REBUILD_FIELDS];
+pub(crate) static BUILT: AtomicU64 = AtomicU64::new(0);
+
+/// The names of [`REBUILDS`], for the report.
+#[allow(dead_code)]
+pub(crate) const REBUILD_NAMES: [&str; REBUILD_FIELDS] = [
+    "made",
+    "part",
+    "list",
+    "live",
+    "heap",
+    "writes",
+    "layout",
+    "descriptor",
+];
+
+/// DS2: a table's list was rebuilt; `why` has one bit per field of the
+/// standing check that differed (see [`REBUILD_NAMES`], bit i = field i).
+/// Cheap: eight relaxed adds on the rebuild path only, and nothing unless a
+/// report is being printed.
+pub(crate) fn rebuild(why: u8) {
+    if !(cfg!(feature = "diagnostics") || crate::cardzones::times()) {
+        return;
+    }
+    BUILT.fetch_add(1, Relaxed);
+    for (i, slot) in REBUILDS.iter().enumerate() {
+        if why & (1 << i) != 0 {
+            slot.fetch_add(1, Relaxed);
+        }
+    }
+}
+
+/// DS2: the rebuild causes since the last call: the rebuilds per frame, and
+/// per field of the standing check the rebuilds that field caused.
+pub(crate) fn rebuild_report(frames: f64) -> (f64, [f64; REBUILD_FIELDS]) {
+    let built = BUILT.swap(0, Relaxed) as f64 / frames;
+    let mut out = [0.0; REBUILD_FIELDS];
+    for (i, slot) in REBUILDS.iter().enumerate() {
+        out[i] = slot.swap(0, Relaxed) as f64 / frames;
+    }
+    (built, out)
+}
+
 const COUNTS: usize = N::OddLayouts as usize + 1;
 
 static TOTAL: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
