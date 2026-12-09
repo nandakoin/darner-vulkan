@@ -2346,6 +2346,43 @@ fn create() -> windows::core::Result<Host> {
                 "NVIDIA float forms enabled (DARNER_HOST_FLOAT: FMax/FMin, med3 clamp, legacy_mul)"
             );
         }
+        // Disable D3D12 dynamic background shader recompilation so `D3D Background Thread 0..7`
+        // do not burn 3-5 CPU cores in `nvgpucomp64.dll` during gameplay, while keeping the
+        // driver's implicit shader cache enabled so warm PSO creation stays fast (~12-17s).
+        // `DARNER_D3D_BG_OPT=1` opts in; unset/`0` keeps default D3D12 behavior so the
+        // Series X baseline and Run 17 stay untouched. `=nocache` also disables D3D12's
+        // implicit driver cache (diagnostics only).
+        let bg_opt = std::env::var("DARNER_D3D_BG_OPT")
+            .ok()
+            .map(|v| v.trim().to_ascii_lowercase());
+        let disable_bg = matches!(bg_opt.as_deref(), Some("1" | "on" | "true"));
+        let disable_cache = matches!(bg_opt.as_deref(), Some("2" | "nocache"));
+        if disable_bg {
+            let bg_res = device.cast::<ID3D12Device6>().and_then(|d6| {
+                d6.SetBackgroundProcessingMode(
+                    D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK,
+                    D3D12_MEASUREMENTS_ACTION_DISCARD_PREVIOUS,
+                    None,
+                    None,
+                )
+            });
+            let cache_res = if disable_cache {
+                Some(device.cast::<ID3D12Device9>().and_then(|d9| {
+                    d9.ShaderCacheControl(
+                        D3D12_SHADER_CACHE_KIND_FLAG_IMPLICIT_D3D_CACHE_FOR_DRIVER
+                            | D3D12_SHADER_CACHE_KIND_FLAG_IMPLICIT_D3D_CONVERSIONS,
+                        D3D12_SHADER_CACHE_CONTROL_FLAG_DISABLE,
+                    )
+                }))
+            } else {
+                None
+            };
+            tracing::info!(
+                bg_processing = ?bg_res,
+                shader_cache_control = ?cache_res,
+                "host device: D3D12 background shader work control applied (DARNER_D3D_BG_OPT)"
+            );
+        }
         tracing::info!("host device: D3D12 device made");
         Ok(Host {
             device,
