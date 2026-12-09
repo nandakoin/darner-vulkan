@@ -225,6 +225,9 @@ pub fn run(
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
     println!("title exited with {code}");
+    // The layer's end-of-run summaries (the frame-ahead counters and the
+    // rest, `darner_gpu`'s stall registry), once.
+    darner_gpu::exit_summaries();
     Ok(())
 }
 

@@ -835,6 +835,165 @@ pub fn reflex(blake3_hex: &str, base: usize) {
             Err(e) => tracing::warn!("hook: {name} at title+{:#x} not placed: {e}; {without}", f.rva),
         }
     }
+    frame_ahead(blake3_hex, base);
+}
+
+/// Runs our part `f` of the hook `name`; on a panic, one line names it and
+/// `R::default()` stands for our part: the title's own behaviour goes on.
+fn guard<R: Default>(name: &'static str, f: impl FnOnce() -> R) -> R {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(r) => r,
+        Err(p) => {
+            static CAUGHT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = CAUGHT.fetch_add(1, Ordering::Relaxed) + 1;
+            let what = if let Some(s) = p.downcast_ref::<&str>() {
+                (*s).to_owned()
+            } else if let Some(s) = p.downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "(not a text)".to_owned()
+            };
+            tracing::error!(
+                "hook guard: hook_panics_caught {n}: a panic in hook `{name}`: {what}; our part skipped, the title's own behaviour goes on"
+            );
+            R::default()
+        }
+    }
+}
+
+// `DARNER_FRAME_AHEAD` (`darner_gpu::queue::ahead`, here `darner_hle::ahead`): the
+// render thread's frame-end wait. Offsets in the image of the one build the
+// bytes below are checked against; nothing is placed unless the switch is
+// set, the build is known and every byte matches.
+
+/// The loop around the wait's call in `Frame_WaitPrevFrameFence`
+/// (0x142474740), from 0x142474799, ending in the call itself.
+const AHEAD_LOOP: usize = 0x0247_4799;
+const AHEAD_LOOP_BYTES: [u8; 22] = [
+    0x89, 0xf8, // mov eax, edi
+    0x83, 0xe0, 0x01, // and eax, 1
+    0x48, 0x8b, 0x0c, 0xc3, // mov rcx, [rbx+rax*8]
+    0x48, 0x83, 0xf9, 0xff, // cmp rcx, -1
+    0x74, 0x07, // jz +7
+    0xb2, 0x01, // mov dl, 1
+    0xe8, 0xa1, 0xc2, 0xb3, 0x02, // call Gfx_FenceWaitTagged
+];
+/// `call Gfx_FenceWaitTagged` (0x144fb0a50) at 0x1424747aa.
+const AHEAD_WAIT_CALL: usize = 0x0247_47aa;
+const AHEAD_WAIT_CALL_BYTES: [u8; 5] = [0xe8, 0xa1, 0xc2, 0xb3, 0x02];
+const AHEAD_WAIT: usize = 0x04fb_0a50;
+/// `Gfx_FenceWaitTagged`'s entry: `mov rax, rcx; mov r8d, edx`.
+const AHEAD_WAIT_PROLOGUE: [u8; 6] = [0x48, 0x89, 0xc8, 0x41, 0x89, 0xd0];
+/// `Frame_RenderEndOfFrame`'s call of `Frame_WaitPrevFrameFence`:
+/// `mov rcx, [rsi]; call 0x142474740; mov r15d, 1`, from 0x1424848bd.
+const AHEAD_ARM_FROM: usize = 0x0248_48bd;
+const AHEAD_ARM_BYTES: [u8; 14] = [0x48, 0x8B, 0x0E, 0xE8, 0x7B, 0xFE, 0xFE, 0xFF, 0x41, 0xBF, 0x01, 0x00, 0x00, 0x00];
+const AHEAD_FRAME_WAIT: usize = 0x0247_4740;
+/// `Gfx_FenceIsComplete` (0x144dad000), the title's fence polls: `mov rax,
+/// rcx; mov rdx, rcx`.
+const AHEAD_POLL: usize = 0x04da_d000;
+const AHEAD_POLL_PROLOGUE: [u8; 6] = [0x48, 0x89, 0xc8, 0x48, 0x89, 0xca];
+
+/// The image the frame-ahead hooks are in.
+static AHEAD_BASE: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of the call of `Gfx_FenceWaitTagged(value, 1)` in the frame-end
+/// loop: met early (`1` at the release point), else the title's wait.
+extern "system" fn ahead_frame_end_wait(value: u64, flag: u32) -> u64 {
+    let early = guard("Frame_WaitPrevFrameFence (DARNER_FRAME_AHEAD)", || darner_hle::ahead::frame_end(value));
+    let result = if early {
+        0
+    } else {
+        // SAFETY: the title's function at the address its call named (bytes
+        // checked at the install), called as the title called it.
+        let original: extern "system" fn(u64, u32) -> u64 =
+            unsafe { std::mem::transmute(AHEAD_BASE.load(Ordering::Acquire) + AHEAD_WAIT) };
+        darner_hle::ahead::our_wait(true);
+        let result = original(value, flag);
+        darner_hle::ahead::our_wait(false);
+        result
+    };
+    guard("Frame_WaitPrevFrameFence (DARNER_FRAME_AHEAD)", || darner_hle::ahead::frame_end_returned(value, early));
+    result
+}
+
+/// Before `Frame_RenderEndOfFrame` calls `Frame_WaitPrevFrameFence(rcx)`:
+/// the frame end that may be met early.
+unsafe extern "C" fn ahead_armed(regs: *mut darner_loader::callhook::Regs) {
+    // SAFETY: the thunk's saved registers.
+    let param = unsafe { (*regs).rcx };
+    guard("Frame_RenderEndOfFrame (DARNER_FRAME_AHEAD)", || darner_hle::ahead::armed(param));
+}
+
+/// At `Gfx_FenceWaitTagged`'s entry: a wait other than the frame end's.
+unsafe extern "C" fn ahead_other_wait(regs: *mut darner_loader::callhook::Regs) {
+    // SAFETY: the thunk's saved registers.
+    let tagged = unsafe { (*regs).rcx };
+    guard("Gfx_FenceWaitTagged (DARNER_FRAME_AHEAD)", || darner_hle::ahead::other_read(0, tagged));
+}
+
+/// At `Gfx_FenceIsComplete`'s entry: a poll of a fence value.
+unsafe extern "C" fn ahead_other_poll(regs: *mut darner_loader::callhook::Regs) {
+    // SAFETY: the thunk's saved registers.
+    let tagged = unsafe { (*regs).rcx };
+    guard("Gfx_FenceIsComplete (DARNER_FRAME_AHEAD)", || darner_hle::ahead::other_read(1, tagged));
+}
+
+/// With `DARNER_FRAME_AHEAD` set: hooks the render thread's frame-end wait
+/// (its call replaced, its one caller from the frame end armed) and, to
+/// count the title's other reads of its present fence, the entries of the
+/// fence wait and the fence poll. Each place's bytes are checked first; the
+/// frame-end pair goes in together or `1` releases nothing. Call before the
+/// title runs.
+fn frame_ahead(blake3_hex: &str, base: usize) {
+    if !darner_hle::ahead::on() {
+        return;
+    }
+    if darner_game::hooks::hooks(blake3_hex).is_none() {
+        tracing::warn!("frame ahead (DARNER_FRAME_AHEAD): not a build known here; nothing placed");
+        darner_hle::ahead::frame_end_hooked(false);
+        return;
+    }
+    // SAFETY: the known build's image, mapped at `base` (its hash checked),
+    // read before any title code runs.
+    let holds = |at: usize, expected: &[u8]| unsafe { std::slice::from_raw_parts((base + at) as *const u8, expected.len()) } == expected;
+    AHEAD_BASE.store(base, Ordering::Release);
+    darner_hle::ahead::image(base);
+    // The two counting hooks first: the frame end's own call of the wait
+    // then goes through the wait's entry too (told apart by `our_wait`).
+    for (name, at, prologue, routine) in [
+        ("Gfx_FenceWaitTagged", AHEAD_WAIT, &AHEAD_WAIT_PROLOGUE, ahead_other_wait as darner_loader::callhook::Before),
+        ("Gfx_FenceIsComplete", AHEAD_POLL, &AHEAD_POLL_PROLOGUE, ahead_other_poll as darner_loader::callhook::Before),
+    ] {
+        // SAFETY: as above; the prologue is checked there.
+        match unsafe { darner_loader::callhook::hook_entry(base + at, prologue, routine) } {
+            Ok(()) => tracing::debug!("hook: {name} at title+{at:#x} (DARNER_FRAME_AHEAD: the title's other fence reads counted)"),
+            Err(e) => tracing::warn!("hook: {name} at title+{at:#x} not placed: {e}; its present-fence reads are not counted (DARNER_FRAME_AHEAD)"),
+        }
+    }
+    let mut frame_end = false;
+    if holds(AHEAD_LOOP, &AHEAD_LOOP_BYTES) && holds(AHEAD_ARM_FROM, &AHEAD_ARM_BYTES) {
+        // SAFETY: as above; the five bytes are checked there.
+        match unsafe { darner_loader::call_site(base + AHEAD_WAIT_CALL, &AHEAD_WAIT_CALL_BYTES, ahead_frame_end_wait as *const () as usize) } {
+            Ok(()) => {
+                // SAFETY: as above; the call is checked there.
+                match unsafe { darner_loader::callhook::redirect_call(base + AHEAD_ARM_FROM + 3, base + AHEAD_FRAME_WAIT, ahead_armed) } {
+                    Ok(()) => frame_end = true,
+                    // The wait is replaced and never armed: every wait is the title's.
+                    Err(e) => tracing::warn!("frame ahead (DARNER_FRAME_AHEAD): the frame end's call of its wait not hooked: {e}; nothing is measured or released"),
+                }
+            }
+            Err(e) => tracing::warn!("frame ahead (DARNER_FRAME_AHEAD): the frame-end wait's call not replaced: {e}; nothing is measured or released"),
+        }
+    } else {
+        tracing::warn!("frame ahead (DARNER_FRAME_AHEAD): the frame-end wait's bytes are not those known; nothing placed there");
+    }
+    darner_hle::ahead::frame_end_hooked(frame_end);
+    tracing::info!(
+        frame_end,
+        "frame ahead (DARNER_FRAME_AHEAD): the render thread's frame-end wait {}",
+        if frame_end { "hooked" } else { "not hooked" }
+    );
 }
 
 /// The two functions that bind a global block's shared table, as they

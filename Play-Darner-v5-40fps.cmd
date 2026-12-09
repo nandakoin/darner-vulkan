@@ -40,7 +40,9 @@ if not defined DARNER_LOG if not defined RUST_LOG set "DARNER_LOG=info"
  --set DARNER_PIPELINE_WAIT_MS=8 ^
  --set DARNER_TEXTURE_AT_CACHE=1 ^
  --set DARNER_PRELOAD=1 ^
- --set DARNER_SKIP_BINK=1
+ --set DARNER_SKIP_BINK=1 ^
+ --set DARNER_HOST_FLOAT=1 ^
+ --set DARNER_HOST_NATIVE16=1
 echo.
 echo EXIT: %errorlevel%
 pause

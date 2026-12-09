@@ -110,6 +110,11 @@ enum Command {
         /// Also list the decoded native instructions (implies --verbose).
         #[arg(long)]
         disasm: bool,
+        /// Print each container's key — the first 16 hex of its BLAKE3, what
+        /// the layer's shader table and the card-time report key programs by
+        /// — with its kind and place.
+        #[arg(long)]
+        hashes: bool,
     },
     /// Run every shader found (containers, SGD5 files) through the
     /// translator and report what it cannot handle yet.
@@ -274,7 +279,8 @@ fn main() -> Result<()> {
             paths,
             verbose,
             disasm,
-        } => shader::run(paths, verbose || disasm, disasm),
+            hashes,
+        } => shader::run(paths, verbose || disasm, disasm, hashes),
         Command::Translate {
             paths,
             validate,

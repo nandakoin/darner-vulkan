@@ -250,6 +250,11 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     };
     crate::made::at("heap of placed buffers", heap_bytes);
     crate::hostmem::heap_of_pieces(kind.place(), heap_bytes);
+    crate::residency::set_heap(
+        device,
+        &heap,
+        if kind == Kind::Card { crate::residency::Priority::Critical } else { crate::residency::Priority::Low },
+    );
     crate::host::name(&heap, || "a heap of placed buffers".into());
     let mut free = BTreeMap::new();
     if heap_bytes > len {
@@ -965,8 +970,11 @@ fn ahead_make(kind: Kind) -> bool {
     let heap_bytes = kind.heap_bytes();
     crate::made::at("heap of placed buffers", heap_bytes);
     crate::hostmem::heap_of_pieces(kind.place(), kind.heap_bytes());
-    if kind != Kind::Card {
-    }
+    crate::residency::set_heap(
+        &host.device,
+        &heap,
+        if kind == Kind::Card { crate::residency::Priority::Critical } else { crate::residency::Priority::Low },
+    );
     crate::host::name(&heap, || "a heap of placed buffers (made ahead)".into());
     let mut free = BTreeMap::new();
     free.insert(0, heap_bytes);
@@ -1015,6 +1023,7 @@ fn upload_prestock() {
         PRESTOCK_NS.fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
         crate::made::at("heap of placed buffers", heap_bytes);
         crate::hostmem::heap_of_pieces(Kind::Upload.place(), heap_bytes);
+        crate::residency::set_heap(&host.device, &heap, crate::residency::Priority::Low);
         crate::host::name(&heap, || "a heap of placed buffers (upload, stocked at start)".into());
         let mut free = BTreeMap::new();
         free.insert(0, heap_bytes);

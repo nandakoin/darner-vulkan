@@ -186,6 +186,25 @@ fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str) -> Result<(), Stri
     compile_opt(dxc, from, to, profile, "-O3")
 }
 
+/// The RT diagnostics counters (`rt_count` in the replacements) compile in
+/// only when the build asks: `DARNER_SHADERS_RT_COUNTS=1`. Play builds ship
+/// without them (Run 15): the atomics cost GPU time in the hot RT passes and
+/// their only reader is the debug-level RT report (`crate::rt`), which play
+/// builds do not print. The replacements carry the `#ifdef LARP_RT_COUNTS`
+/// gate; without the define `rt_count` is a no-op and the `u252` binding the
+/// host makes stays unused.
+fn rt_counts_on() -> bool {
+    matches!(std::env::var("DARNER_SHADERS_RT_COUNTS").as_deref(), Ok("1"))
+}
+
+fn rt_counts_args() -> Vec<&'static str> {
+    if rt_counts_on() {
+        vec!["-DLARP_RT_COUNTS"]
+    } else {
+        Vec::new()
+    }
+}
+
 fn compile_opt(dxc: &Path, from: &Path, to: &Path, profile: &str, opt: &str) -> Result<(), String> {
     if let Some(parent) = to.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
@@ -193,6 +212,7 @@ fn compile_opt(dxc: &Path, from: &Path, to: &Path, profile: &str, opt: &str) -> 
     let part = to.with_extension("dxil.part");
     let run = Command::new(dxc)
         .args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", opt, "-Qstrip_reflect"])
+        .args(rt_counts_args())
         .arg(from)
         .arg("-Fo")
         .arg(&part)
@@ -212,10 +232,17 @@ fn replacements() {
     println!("cargo:rerun-if-changed={}", shaders.display());
     println!("cargo:rerun-if-changed={}", out.display());
     println!("cargo:rerun-if-env-changed=DXC");
+    println!("cargo:rerun-if-env-changed=DARNER_SHADERS_RT_COUNTS");
     let Ok(entries) = std::fs::read_dir(&sources) else {
         embed(&out);
         return;
     };
+    // The counters define changes what every gated replacement compiles to,
+    // and the sources do not change when it does: a marker beside the outputs
+    // records the state they were built with, and a mismatch recompiles all.
+    let counts_want = if rt_counts_on() { "on" } else { "off" };
+    let marker = out.join("rt-counts.txt");
+    let counts_stale = std::fs::read_to_string(&marker).map(|s| s.trim() != counts_want).unwrap_or(true);
     let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
     files.sort();
     std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
@@ -247,7 +274,8 @@ fn replacements() {
             continue;
         }
         let to = out.join(format!("{name}.dxil"));
-        if !modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include)
+        if (counts_stale
+            || !modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include))
             && let Err(e) = compile(compiler.get_or_insert_with(dxc), path, &to, profile)
         {
             failed.push(e);
@@ -256,12 +284,16 @@ fn replacements() {
         // so RTX 50 drivers avoid ptxas OOM and pixelated/black shadow corruption.
         if name == "191ecaed66eea3b1.compute" {
             let od_to = out.join("nvidia-od").join("191ecaed66eea3b1.compute.dxil");
-            if !modified(&od_to).is_some_and(|made| Some(made) >= from && Some(made) >= include)
+            if (counts_stale
+                || !modified(&od_to).is_some_and(|made| Some(made) >= from && Some(made) >= include))
                 && let Err(e) = compile_opt(compiler.get_or_insert_with(dxc), path, &od_to, profile, "-Od")
             {
                 failed.push(e);
             }
         }
+    }
+    if let Err(e) = std::fs::write(&marker, counts_want) {
+        failed.push(format!("{}: {e}", marker.display()));
     }
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
     embed(&out);

@@ -74,7 +74,7 @@ struct Totals {
     files_with_shaders: usize,
 }
 
-pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
+pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool, hashes: bool) -> Result<()> {
     let paths = crate::default_paths(paths)?;
     let mut t = Totals::default();
     for root in &paths {
@@ -177,6 +177,17 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
                     }
                     None => "no parsable DXIL program".to_owned(),
                 } + &native;
+                if hashes {
+                    // What the layer's shader table keys this container by
+                    // (darner-gpu pipeline.rs `shader`): the first 16 hex of
+                    // the BLAKE3 of exactly these bytes.
+                    let key = blake3::hash(&bytes).to_hex()[..16].to_owned();
+                    let kind = program
+                        .as_ref()
+                        .map(|p| format!("{:?}", p.kind))
+                        .unwrap_or_else(|| "unknown".to_owned());
+                    println!("{key} {kind} {}{}", path.display(), source.label());
+                }
                 if verbose {
                     println!("{}{}: {line}", path.display(), source.label());
                     for l in &listing {

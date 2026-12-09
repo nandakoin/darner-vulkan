@@ -41,6 +41,7 @@ pub use darner_gpu::console;
 pub use darner_gpu::copyback;
 pub use darner_gpu::descriptor::translate_as_host;
 pub use darner_gpu::reflex;
+pub use darner_gpu::queue::ahead;
 pub use modules::xmem::alias_pool_pages;
 pub use darner_gpu::title_wc_heap;
 pub use darner_gpu::wcdemand;

@@ -1644,10 +1644,12 @@ fn card_clock_watch(clock: &'static CardClock, queue: usize) {
 }
 
 /// Presents sent ahead ([`late`]), since the last frame-rate line: how many
-/// earlier ones the card had not finished at each, how long the swap
-/// chain's `Present` took, and how long after that call the present's own
-/// flight landed (the card had copied the frame to the back buffer). For
-/// the question of how far the title's frames run ahead of the picture.
+/// earlier ones the card had not finished at each, how long the wait for a
+/// free swap chain buffer took, how long the swap chain's `Present` took,
+/// and how long after that call the present's own flight landed (the card
+/// had copied the frame to the back buffer). For the question of how far
+/// the title's frames run ahead of the picture, and of the present op's
+/// own time (Run 8).
 #[derive(Default)]
 struct PresentsAhead {
     /// Presents in the air by the submission they flew as, and when their
@@ -1658,6 +1660,9 @@ struct PresentsAhead {
     air: (u64, u64),
     /// `Present` calls, microseconds: summed, the longest.
     call: (u64, u64),
+    /// Waiting for a free swap chain buffer (`latency_waitable`) before a
+    /// `Present`, microseconds: waits, summed, the longest, how many.
+    wait: (u64, u64, u64),
     /// From `Present` returning to the flight landing, microseconds:
     /// landings, summed, the longest.
     land: (u64, u64, u64),
@@ -1681,6 +1686,14 @@ fn present_ahead(flown: u64, air: u64, call: std::time::Duration) {
     p.flying.push_back((flown, std::time::Instant::now()));
 }
 
+/// Waiting for a free swap chain buffer before a present took `call`.
+fn present_waited(call: std::time::Duration) {
+    let mut p = presents_ahead();
+    let p = p.get_or_insert_with(PresentsAhead::default);
+    let us = call.as_micros() as u64;
+    p.wait = (p.wait.0 + us, p.wait.1.max(us), p.wait.2 + 1);
+}
+
 /// Submissions up to `last` have landed: the presents among them.
 fn presents_landed(last: u64) {
     let mut p = presents_ahead();
@@ -1695,7 +1708,85 @@ fn presents_landed(last: u64) {
     }
 }
 
-/// For the frame-rate line: [`PresentsAhead`].
+/// Run 9 (measurement-only): the present op split into phases, since the
+/// last presents line, microseconds: summed, the longest, per phase. The
+/// phases tile [`Host::present`]: 0 up to the presenter lock; 1 recording
+/// the copy (lock held to the submission's send); 2 sending it
+/// (`execute_own`/`execute`); 3 the wait on the `submitted` lock inside
+/// that send — a subset of 2, and the one no settle counter sees (the
+/// title thread's sync executes hold the same lock); 4 pacing and the
+/// `Present` call; 5 [`Meter::frame`]. The worker's whole-op time (its
+/// per-kind stats) minus these, `release_held` and the plane gathering
+/// around [`Host::present`] is what the op spends elsewhere: if that is
+/// where the long ones are, the op is not its own work but the thread's
+/// waiting to run. The meter phase's sample at the line's own second lands
+/// in the next line's sums (the line runs inside it).
+///
+/// Run 10: phase 1 (recording the copy) is split into sub-phases 6..=10,
+/// which tile it: 6 up to the swap chain's buffer index; 7 the buffer index
+/// itself; 8 the copy list's slot and reset; 9 recording its commands; 10
+/// closing it. Their sums add up to phase 1's. Run 11: phase 9 is split
+/// further into 11..=14, which tile it: 11 the barriers' build and record
+/// (with the layer's label); 12 the picture's copy; 13 the planes'
+/// recording; 14 the capture, screenshot, overlay and badge. Their sums add
+/// up to phase 9's.
+static PRESENT_PHASES: [std::sync::atomic::AtomicU64; 30] = [const { std::sync::atomic::AtomicU64::new(0) }; 30];
+
+/// One present op's phase `phase` (0..15, [`PRESENT_PHASES`]) took `us`
+/// microseconds.
+fn present_phase(phase: usize, us: u64) {
+    PRESENT_PHASES[phase * 2].fetch_add(us, Ordering::Relaxed);
+    PRESENT_PHASES[phase * 2 + 1].fetch_max(us, Ordering::Relaxed);
+}
+
+/// Run 13 candidate (`DARNER_PRESENT_PRIORITY=1`): the threads that present
+/// run above normal. Runs 10-12's ~22 ms s14 bursts are wall time in the
+/// present op's last region with no executable code left in it (Run 12's
+/// log: every gate in the region off in the busy city — the progress panel
+/// never spawns in play, the advisor and the notice are over within the
+/// first minute, the badge off, capture and screenshot unasked, diagnostics
+/// not compiled — the bursts nonetheless every minute of the session,
+/// scaling with the process's CPU load): the presenting thread preempted
+/// mid-present. [`THREAD_PRIORITY_ABOVE_NORMAL`] (1) puts it over the
+/// layer's below-normal workers and the title's other threads; the audio
+/// decoders (darner-hle `apu`) stay above it. Once per presenting thread.
+fn raise_present_priority() {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        let on = std::env::var_os("DARNER_PRESENT_PRIORITY").is_some_and(|v| v != "0");
+        if on {
+            tracing::info!("DARNER_PRESENT_PRIORITY: the threads that present run above normal");
+        }
+        on
+    });
+    if !on {
+        return;
+    }
+    thread_local! {
+        static RAISED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    RAISED.with(|raised| {
+        if raised.replace(true) {
+            return;
+        }
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
+        // SAFETY: the calling thread's own pseudo handle.
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+    });
+}
+
+// This thread is inside a present op's send ([`Host::present`] around
+// `execute_own`/`execute`): the `submitted` lock's wait there is counted
+// ([`PRESENT_PHASES`] 3), nowhere else — the title's sync executes that
+// hold the same lock are not a present op's.
+thread_local! {
+    static PRESENT_OP_SEND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// For the frame-rate line: [`PresentsAhead`], with the swap chain's buffer
+/// wait and the held lists' run added. With `DARNER_CARD_TIMES` the report
+/// goes to the log as info (release builds log info and above only, so the
+/// debug level never reaches it), else it stays debug.
 fn presents_ahead_line() {
     let mut p = presents_ahead();
     let Some(p) = p.as_mut() else { return };
@@ -1703,20 +1794,73 @@ fn presents_ahead_line() {
         return;
     }
     let n = p.presents as f64;
-    tracing::debug!(
+    let [released_sum, released_max] = crate::queue::present_released();
+    let phases: [u64; 30] = PRESENT_PHASES.each_ref().map(|phase| phase.swap(0, Ordering::Relaxed));
+    let phase_avg = |i: usize| phases[i * 2] as f64 / n / 1000.0;
+    let phase_max = |i: usize| phases[i * 2 + 1] as f64 / 1000.0;
+    let msg = format!(
         "presents sent ahead: {} since the last line; earlier presents the card had not finished at each: {:.2} on \
-         average, {} at most; the swap chain's Present call {:.2} ms on average, {:.1} ms the longest; from that call \
-         to the present's flight landing {:.1} ms on average, {:.1} ms the longest ({} landed)",
+         average, {} at most; waiting for a free swap chain buffer before the call {:.2} ms on average, {:.1} ms the \
+         longest; the swap chain's Present call {:.2} ms on average, {:.1} ms the longest; running the held lists \
+         before the present {:.2} ms on average, {:.1} ms the longest; from that call to the present's flight \
+         landing {:.1} ms on average, {:.1} ms the longest ({} landed); the present op's own phases since the last \
+         line: up to its lock {:.2} ms on average, {:.1} the longest; recording the copy {:.2} / {:.1}; sending the \
+         copy's submission {:.2} / {:.1}, of which waiting on the submission's lock {:.2} / {:.1}; pacing and the \
+         Present call {:.2} / {:.1}; the meter's frame {:.2} / {:.1}; the phases together {:.2} ms on average; \
+         recording the copy split: up to its buffer index {:.2} / {:.1}; the swap chain's buffer index {:.2} / \
+         {:.1}; the copy list's slot and reset {:.2} / {:.1}; recording its commands {:.2} / {:.1}; closing it \
+         {:.2} / {:.1}; split further: the barriers' build and record {:.2} / {:.1}; the picture's copy {:.2} / \
+         {:.1}; the planes' recording {:.2} / {:.1}; the capture, screenshot, overlay and badge {:.2} / {:.1}",
         p.presents,
         p.air.0 as f64 / n,
         p.air.1,
+        if p.wait.2 == 0 { 0.0 } else { p.wait.0 as f64 / p.wait.2 as f64 / 1000.0 },
+        p.wait.1 as f64 / 1000.0,
         p.call.0 as f64 / n / 1000.0,
         p.call.1 as f64 / 1000.0,
+        released_sum as f64 / n / 1000.0,
+        released_max as f64 / 1000.0,
         if p.land.0 == 0 { 0.0 } else { p.land.1 as f64 / p.land.0 as f64 / 1000.0 },
         p.land.2 as f64 / 1000.0,
         p.land.0,
+        phase_avg(0),
+        phase_max(0),
+        phase_avg(1),
+        phase_max(1),
+        phase_avg(2),
+        phase_max(2),
+        phase_avg(3),
+        phase_max(3),
+        phase_avg(4),
+        phase_max(4),
+        phase_avg(5),
+        phase_max(5),
+        (phases[0] + phases[2] + phases[4] + phases[8] + phases[10]) as f64 / n / 1000.0,
+        phase_avg(6),
+        phase_max(6),
+        phase_avg(7),
+        phase_max(7),
+        phase_avg(8),
+        phase_max(8),
+        phase_avg(9),
+        phase_max(9),
+        phase_avg(10),
+        phase_max(10),
+        phase_avg(11),
+        phase_max(11),
+        phase_avg(12),
+        phase_max(12),
+        phase_avg(13),
+        phase_max(13),
+        phase_avg(14),
+        phase_max(14),
     );
-    (p.presents, p.air, p.call, p.land) = (0, (0, 0), (0, 0), (0, 0, 0));
+    if crate::cardzones::times() {
+        tracing::info!("{msg}");
+    } else {
+        tracing::debug!("{msg}");
+    }
+    (p.presents, p.air, p.call, p.wait, p.land) = (0, (0, 0), (0, 0), (0, 0, 0), (0, 0, 0));
 }
 
 /// For the frame-rate line: [`CARD_CLOCK_US`] per frame, `ms` being the
@@ -4420,6 +4564,28 @@ struct Flight {
     layers: Vec<crate::cardzones::Layer>,
     /// As [`Sent`]'s.
     sent_at: crate::cardzones::Sending,
+    /// `DARNER_FRAME_AHEAD` (else false, not looked at): its landing writes
+    /// title memory ([`flight_effects`]).
+    effects: bool,
+}
+
+/// `DARNER_FRAME_AHEAD`: whether landing the submission `sent` (its `lists`)
+/// writes title memory: declared shader writes, a compare on the card,
+/// card-copy ranges, texture or buffer read-backs. Its bottom-of-pipe writes
+/// (labels, timestamps) are not counted: the title's CPU does not wait on
+/// them, and they land in order with their flight.
+fn flight_effects(sent: &Sent, lists: &[crate::list::Detached], order: &[usize]) -> bool {
+    if !crate::queue::ahead::on() {
+        return false;
+    }
+    sent.card.is_some()
+        || !sent.back.is_empty()
+        || !sent.closed.is_empty()
+        || !sent.backs.is_empty()
+        || order.iter().any(|&i| {
+            let d = lists[i].host().deferred();
+            !d.texture_backs.is_empty() || !d.readback_backs.is_empty() || !d.backs.is_empty()
+        })
 }
 
 impl Flight {
@@ -4806,15 +4972,22 @@ fn line() -> std::sync::MutexGuard<'static, Line> {
 
 /// Why flights were settled ([`LATE_STATS`]' places from 2 on).
 const WHY_SYNC: usize = 2;
+/// Settles made when the card's results ran low (`Host::submit`, ahead of
+/// the pieces/texture sends). Split out of [`WHY_MOST`] for Run 7: the two
+/// [`WHY_MOST`] sources (this one and the flying-limit wait below) must be
+/// told apart, and the worst-op waits must be attributed to one of them.
+const WHY_CARDLOW: usize = 3;
 const WHY_VALUE: usize = 4;
 const WHY_STALE: usize = 5;
 const WHY_READ: usize = 6;
 const WHY_RUN: usize = 7;
+/// The flying limit: until fewer lists than [`late_most`] are in the air
+/// (the send's own wait; see `Host::execute`'s `most` branch).
 const WHY_MOST: usize = 8;
 const WHY_FENCE: usize = 10;
 
 /// Since the last frame-rate line: submissions sent without a wait;
-/// settles; settles by reason ([`WHY_SYNC`]..; 3, 9 and 11 unused);
+/// settles; settles by reason ([`WHY_SYNC`]..; 9 and 11 unused);
 /// microseconds settles waited for the card; value waits met by a flight's
 /// bottom-of-pipe write; fence signals set behind flights.
 /// Then: the settles for title memory read, by what read it (a buffer
@@ -5815,12 +5988,50 @@ pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
     line.line.push(Late::Signal(fence, value));
     LATE_STATS[14].fetch_add(1, Ordering::Relaxed);
     drop(line);
+    // `DARNER_FRAME_AHEAD`: the title's present fence's signal is in the line,
+    // behind what each host queue was sent so far.
+    if crate::queue::ahead::on()
+        && let Some(host) = host()
+    {
+        crate::queue::ahead::pushed(fence, value, host.signalled.each_ref().map(|s| s.load(Ordering::Acquire)));
+    }
     // A signal alone (behind a settle under way) has no flight to wake
     // the helper thread for it.
     LINE_MOVED.notify_one();
     RELAY_MOVED.notify_one();
     true
 }
+
+/// `DARNER_FRAME_AHEAD` (`crate::queue::ahead`): whether `fence`'s signal of
+/// `value` (or a later one) is in the line with no flight ahead of it that
+/// still lands into title memory, nor such a flight being landed now: the
+/// release point. `None`: no such signal in the line (not sent yet, or
+/// being landed or landed).
+pub(crate) fn ahead_strict(fence: usize, value: u64) -> Option<bool> {
+    let line = line();
+    let mut effects = line.settling && BATCH_EFFECTS.load(Ordering::Relaxed);
+    for item in &line.line {
+        match item {
+            Late::Run(flight) => effects |= flight.effects,
+            Late::Signal(f, v) if *f == fence && crate::queue::ahead::reached(*v, value) => return Some(!effects),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// `DARNER_FRAME_AHEAD`: the host queues' fence values the card has reached.
+pub(crate) fn ahead_completed() -> [u64; 2] {
+    match host() {
+        // SAFETY: plain queries.
+        Some(host) => host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() }),
+        None => [u64::MAX; 2],
+    }
+}
+
+/// `DARNER_FRAME_AHEAD`: the batch the relay is landing now has a flight
+/// whose landing writes title memory (looked at with the line's `settling`).
+static BATCH_EFFECTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// A queue stands at `wait`, which memory does not meet now ([`late`]):
 /// whether it is met once the flights in the air have run. A flight's
@@ -6071,6 +6282,21 @@ fn relay_worker() {
                 }
                 line.settling = true;
                 let items: Vec<Late> = line.line.drain(..n).collect();
+                if crate::queue::ahead::on() {
+                    BATCH_EFFECTS.store(items.iter().any(|l| matches!(l, Late::Run(f) if f.effects)), Ordering::Relaxed);
+                    // A flight ahead of a released value's signal must have
+                    // landed before the release.
+                    crate::queue::ahead::landing(|fence, value| {
+                        for item in &items {
+                            match item {
+                                Late::Run(f) if f.effects => return true,
+                                Late::Signal(f, v) if *f == fence && crate::queue::ahead::reached(*v, value) => return false,
+                                _ => {}
+                            }
+                        }
+                        false
+                    });
+                }
                 line.in_hand = items
                     .iter()
                     .filter_map(|l| match l {
@@ -6082,7 +6308,12 @@ fn relay_worker() {
             }
         };
         match next {
-            Ok(items) => host.relay_land(items, &mut fetch),
+            Ok(items) => {
+                host.relay_land(items, &mut fetch);
+                if crate::queue::ahead::on() {
+                    crate::queue::ahead::relay_landed();
+                }
+            }
             Err((queue, target)) => {
                 let waiting = std::time::Instant::now();
                 // SAFETY: the flight's queue's fence and this thread's event.
@@ -6144,17 +6375,21 @@ fn relay_hand_back(back: &[Declared]) {
 }
 
 /// For the frame-rate line, with [`late`]: what the line of flights did
-/// per frame since the last one.
+/// per frame since the last one. With `DARNER_CARD_TIMES` the three reports
+/// go to the log as info (release builds log info and above only, so the
+/// debug level never reaches them), else they stay debug.
 fn late_line(frames: f64) {
     if !late() {
         return;
     }
+    let promoted = crate::cardzones::times();
     let s: Vec<f64> = LATE_STATS.iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
-    tracing::debug!(
+    let msg = format!(
         "submissions sent ahead per frame: {:.1} in {:.1} settles, {:.1} ms waiting for the card in them; \
          settled for: a synchronous submission or present {:.1}, a wait for a memory value {:.1}, \
          title memory changed under shader writes {:.1}, title memory read {:.1} (by a buffer copy {:.1}, a fill of upload memory {:.1}, \
          another copy {:.1}), a step of ours {:.1}, lists in the air {:.1}, \
+         settles for low card results {:.1}, \
          a blocking fence wait {:.1}; \
          {:.1} waits for memory values met by a flight's bottom-of-pipe write, {:.1} fence signals set behind flights",
         s[0],
@@ -6169,15 +6404,21 @@ fn late_line(frames: f64) {
         s[17],
         s[WHY_RUN],
         s[WHY_MOST],
+        s[WHY_CARDLOW],
         s[WHY_FENCE],
         s[13],
         s[14],
     );
+    if promoted {
+        tracing::info!("{msg}");
+    } else {
+        tracing::debug!("{msg}");
+    }
     {
         let most = LAND_STATS[0].swap(0, Ordering::Relaxed);
         let longest = LAND_STATS[1].swap(0, Ordering::Relaxed) as f64 / 1000.0;
         let r = crate::queue::release_waited().map(|us| us as f64 / 1000.0 / frames);
-        tracing::debug!(
+        let msg = format!(
             "landed lists: at most {most} waiting at once for their reset, {longest:.2} ms the longest from a landing to its reset; \
              waiting to look at what queues hold, per frame: the title's queue calls {:.2} ms, its presents {:.2}, \
              fence signals {:.2}, the thread that looks after a landing {:.2}, the memory value watcher {:.2}",
@@ -6187,21 +6428,33 @@ fn late_line(frames: f64) {
             r[3],
             r[4],
         );
+        if promoted {
+            tracing::info!("{msg}");
+        } else {
+            tracing::debug!("{msg}");
+        }
     }
     {
         let w: Vec<f64> = LATE_WAITED.iter().map(|w| w.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames).collect();
-        tracing::debug!(
+        let msg = format!(
             "of the waiting for the card in settles, per frame, by what settled: a synchronous submission or present {:.1} ms, \
              a wait for a memory value {:.1}, title memory changed under shader writes {:.1}, \
-             title memory read {:.1}, a step of ours {:.1}, lists in the air {:.1}, a blocking fence wait {:.1}",
+             title memory read {:.1}, a step of ours {:.1}, lists in the air {:.1}, settles for low card results {:.1} ms, \
+             a blocking fence wait {:.1}",
             w[WHY_SYNC],
             w[WHY_VALUE],
             w[WHY_STALE],
             w[WHY_READ],
             w[WHY_RUN],
             w[WHY_MOST],
+            w[WHY_CARDLOW],
             w[WHY_FENCE],
         );
+        if promoted {
+            tracing::info!("{msg}");
+        } else {
+            tracing::debug!("{msg}");
+        }
     }
     #[cfg(feature = "diagnostics")]
     {
@@ -7039,6 +7292,7 @@ impl Host {
         if copies.is_empty() {
             return;
         }
+        self.copy_ahead();
         let runs = copy_runs(copies);
         let ran = !runs.is_empty();
         let early_signal = opt_early_copy_flush();
@@ -7073,6 +7327,29 @@ impl Host {
         }
         if early_signal && ran {
             self.signal_copy_queue_now();
+        }
+    }
+
+    /// `DARNER_FRAME_AHEAD=1`: after the title was let go of a frame whose
+    /// card work may still run, the copy queue first waits on the card for
+    /// that work (a queue wait; the title's memory that frame read may be
+    /// rewritten now, and these copies may carry it over what it reads).
+    /// In front of every send of [`Host::copy_send`].
+    fn copy_ahead(&self) {
+        if crate::queue::ahead::on() {
+            let completed = ahead_completed();
+            if let Some(targets) = crate::queue::ahead::copy_barrier(completed) {
+                for (queue, &target) in targets.iter().enumerate() {
+                    if target > completed[queue] {
+                        // SAFETY: our copy queue and a host queue's fence, at a
+                        // value whose signal is on that queue.
+                        if let Err(e) = unsafe { self.copy_queue.Wait(&self.fences[queue], target) } {
+                            fail(format_args!("the copy queue could not be told to wait for a host queue ({e})"));
+                        }
+                    }
+                }
+            }
+            crate::queue::ahead::copy_sent(completed);
         }
     }
 
@@ -7267,6 +7544,19 @@ impl Host {
     /// under the lock of [`Host::copy_waited`], so that whatever any thread
     /// sends to the queue after it returns is behind the copies.
     fn behind_copies(&self, queue: usize) {
+        // `DARNER_FRAME_AHEAD=1`: after a frame was let go of early, this queue
+        // first waits on the card for that frame's work on the other queue.
+        if crate::queue::ahead::on() {
+            let completed = ahead_completed();
+            if let Some(target) = crate::queue::ahead::queue_barrier(queue, completed) {
+                let other = crate::queues::other(queue);
+                // SAFETY: our queue and the other host queue's fence, at a value
+                // whose signal is on that queue.
+                if let Err(e) = unsafe { self.queues[queue].Wait(&self.fences[other], target) } {
+                    fail(format_args!("a host queue could not be told to wait for the other ({e})"));
+                }
+            }
+        }
         if COPIES_UNSIGNALLED.swap(false, Ordering::Relaxed) {
             let value = self.copy_sent.load(Ordering::Acquire) + 1;
             // SAFETY: our queue and its fence.
@@ -8791,7 +9081,12 @@ impl Host {
                     landed.push((flight.lists, flight.order));
                 }
                 Late::Write(at, what, bytes, _) => what.write(at as *mut u8, bytes),
-                Late::Signal(fence, value) => crate::fence::set(fence as crate::object::This, value),
+                Late::Signal(fence, value) => {
+                    if crate::queue::ahead::on() {
+                        crate::queue::ahead::fence_set(fence, value);
+                    }
+                    crate::fence::set(fence as crate::object::This, value)
+                }
             }
         }
         if last > 0 {
@@ -9382,6 +9677,8 @@ impl Host {
             crate::list::recycle(lists, &order);
             return;
         };
+        // (Before the line's lock: the lists' own locks are not taken under it.)
+        let effects = flight_effects(&sent, &lists, &order);
         let most = {
             let mut line = line();
             let Line { line: items, written, by_copy, lists: flying, .. } = &mut *line;
@@ -9407,6 +9704,7 @@ impl Host {
             in_air_changed(written, by_copy);
             *flying += order.len();
             items.push(Late::Run(Flight {
+                effects,
                 number: sent.number,
                 queue: sent.queue,
                 fence: sent.fence,
@@ -9466,6 +9764,7 @@ impl Host {
             return 0;
         };
         let number = sent.number;
+        let effects = flight_effects(&sent, &[], &[]);
         {
             let mut line = line();
             let Line { line: items, written, by_copy, lists: flying, .. } = &mut *line;
@@ -9491,6 +9790,7 @@ impl Host {
             in_air_changed(written, by_copy);
             *flying += 1;
             items.push(Late::Run(Flight {
+                effects,
                 number,
                 queue: sent.queue,
                 fence: sent.fence,
@@ -9557,7 +9857,15 @@ impl Host {
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Begin);
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
+        // Run 9: the lock's wait, when this send is a present op's own
+        // ([`PRESENT_OP_SEND`]) — the one wait of the path no settle
+        // counter sees.
+        let ph_present = PRESENT_OP_SEND.with(|f| f.get());
+        let ph_lock = ph_present.then(std::time::Instant::now);
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(t) = ph_lock {
+            present_phase(3, t.elapsed().as_micros() as u64);
+        }
         #[cfg(feature = "diagnostics")]
         let locked = std::time::Instant::now();
         crate::submitzones::to(crate::submitzones::Place::Plan);
@@ -9872,7 +10180,7 @@ impl Host {
         let flown = late;
         if flown && self.card_results_low() {
             let settling = std::time::Instant::now();
-            self.settle(&mut submitted, WHY_MOST);
+            self.settle(&mut submitted, WHY_CARDLOW);
             settled += settling.elapsed();
         }
         // The pieces' uploads (`crate::pieces`): ahead of everything of
@@ -12956,6 +13264,7 @@ impl Host {
         match made {
             Ok(()) => buffer.inspect(|b| {
                 crate::hostmem::committed(pool, &heap, b);
+                crate::residency::set_resource(&self.device, b, crate::residency::Priority::Low);
                 note_buffer("read-back", b, size);
             }),
             Err(e) => {
@@ -13028,6 +13337,7 @@ impl Host {
             Ok(()) => Some((
                 buffer.inspect(|b| {
                     crate::hostmem::committed(pool, &heap, b);
+                    crate::residency::set_resource(&self.device, b, crate::residency::Priority::Low);
                     note_buffer("upload", b, size);
                 })?,
                 data.cast(),
@@ -13756,6 +14066,12 @@ impl Host {
         frame: u64,
     ) -> Option<bool> {
         let _zone = darner_tracy::zone!("present: copy and Present");
+        // Run 13 candidate: above normal when `DARNER_PRESENT_PRIORITY=1`,
+        // raised once per presenting thread.
+        raise_present_priority();
+        // Run 9: the present op's phase split ([`PRESENT_PHASES`]).
+        let ph_times = crate::cardzones::times();
+        let ph_t = ph_times.then(std::time::Instant::now);
         let texture = &shown.texture;
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
@@ -13807,6 +14123,14 @@ impl Host {
             }
         }
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(t) = &ph_t {
+            present_phase(0, t.elapsed().as_micros() as u64);
+        }
+        let ph_t = ph_times.then(std::time::Instant::now);
+        // Run 10: recording the copy (phase 1) split into sub-phases 6..=10,
+        // which tile it. `sub_t` is the sub-phase in progress; each boundary
+        // prints the one done and starts the next.
+        let mut sub_t = ph_t;
         if presenter.is_none() {
             *presenter = match self.presenter(width, height, format) {
                 Ok(p) => Some(p),
@@ -13862,12 +14186,24 @@ impl Host {
             p.meter.frame(p.hwnd);
             return Some(false);
         }
+        // Run 10 sub-phase 6 (up to the buffer index) done; 7 (the swap
+        // chain's buffer index) starts.
+        if let Some(t) = sub_t {
+            present_phase(6, t.elapsed().as_micros() as u64);
+            sub_t = Some(std::time::Instant::now());
+        }
         // SAFETY: our swap chain, list and a live source texture.
         unsafe {
             let index = p.swap_chain.GetCurrentBackBufferIndex();
             let Ok(back) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
                 return None;
             };
+            // Run 10 sub-phase 7 (the buffer index) done; 8 (the copy list's
+            // slot and reset) starts.
+            if let Some(t) = sub_t {
+                present_phase(7, t.elapsed().as_micros() as u64);
+                sub_t = Some(std::time::Instant::now());
+            }
             // Sent ahead ([`late`]) unless the frame is to be
             // read back at once (a saved or listed frame): then a list of
             // its own, one whose last flight has finished or a new one.
@@ -13889,6 +14225,16 @@ impl Host {
                 None => &p.copy,
             };
             copy.reset();
+            // Run 10 sub-phase 8 (the slot and reset) done; 9 (recording the
+            // copy's commands) starts.
+            if let Some(t) = sub_t {
+                present_phase(8, t.elapsed().as_micros() as u64);
+                sub_t = Some(std::time::Instant::now());
+            }
+            // Run 11: phase 9 split further into 11..=14, which tile it.
+            // `sub9_t` starts at the same instant as `sub_t` (which still
+            // measures the whole of 9); both are Some together or None.
+            let mut sub9_t = sub_t;
             let list = &copy.list;
             // Its card time under its own name; it goes with the
             // submission made of it below (`crate::cardzones::layer`).
@@ -13901,6 +14247,12 @@ impl Host {
                 unread.extend(from);
             }
             crate::barriers::record_textures(list, &read);
+            // Run 11 sub-phase 11 (the barriers' build and record, with the
+            // layer's label) done; 12 (the picture's copy) starts.
+            if let Some(t) = sub9_t {
+                present_phase(11, t.elapsed().as_micros() as u64);
+                sub9_t = Some(std::time::Instant::now());
+            }
             // The picture: the first plane, then the others over it. With
             // planes drawn, a saved frame is read from the picture.
             let drawn = !whole || !over.is_empty();
@@ -13913,6 +14265,12 @@ impl Host {
                 to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
                 list.CopyResource(&back, texture);
             }
+            // Run 11 sub-phase 12 (the picture's copy) done; 13 (the planes'
+            // recording) starts.
+            if let Some(t) = sub9_t {
+                present_phase(12, t.elapsed().as_micros() as u64);
+                sub9_t = Some(std::time::Instant::now());
+            }
             if drawn {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 if !whole {
@@ -13921,6 +14279,12 @@ impl Host {
                 for plane in &over {
                     crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);
                 }
+            }
+            // Run 11 sub-phase 13 (the planes' recording) done; 14 (the
+            // capture, screenshot, overlay and badge) starts.
+            if let Some(t) = sub9_t {
+                present_phase(13, t.elapsed().as_micros() as u64);
+                sub9_t = Some(std::time::Instant::now());
             }
             let capture = crate::capture::wanted(frame)
                 .then(|| {
@@ -13955,12 +14319,33 @@ impl Host {
             // Diagnostics: rows for the pass recorder's flash detector.
             #[cfg(feature = "diagnostics")]
             let rows = crate::passrec::rows(list, texture, frame);
+            // Run 11 sub-phase 14 (the capture and friends) done; Run 10
+            // sub-phase 9 (recording the commands, the whole) done; 10
+            // (closing the copy) starts.
+            if let Some(t) = sub9_t {
+                present_phase(14, t.elapsed().as_micros() as u64);
+            }
+            if let Some(t) = sub_t {
+                present_phase(9, t.elapsed().as_micros() as u64);
+                sub_t = Some(std::time::Instant::now());
+            }
             crate::barriers::record_textures(list, &unread);
             if state != D3D12_RESOURCE_STATE_PRESENT {
                 list.ResourceBarrier(&[transition(&back, state, D3D12_RESOURCE_STATE_PRESENT)]);
             }
             crate::cardzones::layer_close(list);
             copy.close();
+            // Run 10 sub-phase 10 (closing the copy) done.
+            if let Some(t) = sub_t {
+                present_phase(10, t.elapsed().as_micros() as u64);
+            }
+            if let Some(t) = &ph_t {
+                present_phase(1, t.elapsed().as_micros() as u64);
+            }
+            let ph_send = ph_times.then(std::time::Instant::now);
+            if ph_times {
+                PRESENT_OP_SEND.with(|f| f.set(true));
+            }
             let flown = match slot {
                 Some(i) => {
                     let flown = self.execute_own(copy);
@@ -13972,6 +14357,13 @@ impl Host {
                     0
                 }
             };
+            if ph_times {
+                PRESENT_OP_SEND.with(|f| f.set(false));
+            }
+            if let Some(t) = &ph_send {
+                present_phase(2, t.elapsed().as_micros() as u64);
+            }
+            let ph_t = ph_times.then(std::time::Instant::now);
             #[cfg(feature = "diagnostics")]
             crate::passrec::rows_sent(rows, flown);
             if let Some(panel) = overlay {
@@ -14005,7 +14397,9 @@ impl Host {
                 }
                 let _zone = darner_tracy::zone!("swap chain Present");
                 if let Some(waitable) = p.latency_waitable {
+                    let waited = std::time::Instant::now();
                     WaitForSingleObject(HANDLE(waitable as *mut std::ffi::c_void), 1000);
+                    present_waited(waited.elapsed());
                 }
                 let called = std::time::Instant::now();
                 presented(p.swap_chain.Present(0, present_flags()));
@@ -14016,7 +14410,14 @@ impl Host {
                     present_ahead(flown, air, called.elapsed());
                 }
             }
+            if let Some(t) = &ph_t {
+                present_phase(4, t.elapsed().as_micros() as u64);
+            }
+            let ph_meter = ph_times.then(std::time::Instant::now);
             p.meter.frame(p.hwnd);
+            if let Some(t) = &ph_meter {
+                present_phase(5, t.elapsed().as_micros() as u64);
+            }
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));
             #[cfg(not(feature = "diagnostics"))]
@@ -14414,6 +14815,7 @@ impl Host {
             Ok(()) => Some((
                 buffer.inspect(|b| {
                     crate::hostmem::committed(pool, &heap, b);
+                    crate::residency::set_resource(&self.device, b, crate::residency::Priority::Low);
                     note_buffer("shared", b, size);
                 })?,
                 data.cast(),
@@ -14488,6 +14890,7 @@ impl Host {
             Ok(()) => Some((
                 buffer.inspect(|b| {
                     crate::hostmem::committed(pool, &heap, b);
+                    crate::residency::set_resource(&self.device, b, crate::residency::Priority::Elevated);
                     note_buffer("mapped in the card's memory", b, size);
                 })?,
                 data.cast(),
@@ -14616,6 +15019,7 @@ impl Host {
         match made {
             Ok(()) => buffer.inspect(|b| {
                 crate::hostmem::committed(pool, &heap, b);
+                crate::residency::set_resource(&self.device, b, crate::residency::Priority::Elevated);
                 note_buffer("unordered access", b, size);
             }),
             Err(e) => {
@@ -14657,6 +15061,7 @@ impl Host {
             }
         };
         crate::hostmem::heap(pool, &heap);
+        crate::residency::set_heap(&self.device, &heap, crate::residency::Priority::Elevated);
         let buffer = self.uav_buffer_from(&heap, 0, size)?;
         note_buffer("unordered access, over a heap of its own", &buffer, size);
         Some((buffer, heap))

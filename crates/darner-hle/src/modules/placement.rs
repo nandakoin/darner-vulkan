@@ -234,6 +234,7 @@ pub fn start() {
         #[cfg(feature = "diagnostics")]
         darner_gpu::on_report(report);
     }
+    boost_start();
 }
 
 /// The processors the title's threads and the layer's frame threads are
@@ -372,6 +373,75 @@ fn report() {
     );
 }
 
+/// MXCSR's flush-to-zero (results) and denormals-are-zero (inputs) bits.
+const FTZ_DAZ: u32 = 0x8000 | 0x0040;
+
+/// Whether title threads get [`FTZ_DAZ`] (`DARNER_DENORMALS`, ported from
+/// GIMZZY's fork via larp-dilih): unset, `0` or `off` leave the host's mode
+/// (the default here, so behavior is unchanged unless it is set); `flush` or
+/// `1` flush, with the thread set.
+fn flush_denormals() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = std::env::var("DARNER_DENORMALS").ok().map(|v| v.trim().to_ascii_lowercase());
+        let flush = match asked.as_deref() {
+            None => false,
+            Some("flush") | Some("1") => true,
+            Some("keep") | Some("0") | Some("off") => false,
+            Some(other) => {
+                tracing::warn!("denormals: DARNER_DENORMALS={other} is neither flush nor keep; off");
+                false
+            }
+        };
+        if flush {
+            tracing::info!("title threads: denormal floats flushed to zero as on the console (DARNER_DENORMALS=flush)");
+        }
+        flush
+    })
+}
+
+/// Sets flush-to-zero and denormals-are-zero on the calling thread, as the
+/// console runs title code. A Windows thread starts with both off, and the
+/// title's audio (reverb tails, filters and voices fading out) then decays
+/// into denormal floats, which the processor handles 10 to 100 times slower:
+/// the more tails a session has left decaying, the more CPU the mixer needs.
+pub fn console_float_mode() {
+    if flush_denormals() {
+        set_ftz_daz();
+    }
+}
+
+/// [`FTZ_DAZ`] on for the calling thread.
+fn set_ftz_daz() {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut csr = 0u32;
+        // SAFETY: reads and writes this thread's SSE control word; only the
+        // two denormal bits change.
+        unsafe {
+            std::arch::asm!("stmxcsr [{}]", in(reg) &raw mut csr, options(nostack));
+            csr |= FTZ_DAZ;
+            std::arch::asm!("ldmxcsr [{}]", in(reg) &raw const csr, options(nostack));
+        }
+    }
+}
+
+/// A title thread's start routine and its parameter, for [`title_start`].
+struct Start {
+    start: extern "system" fn(*mut c_void) -> u32,
+    parameter: *mut c_void,
+}
+
+/// Where a title image's new thread starts: the console's floating point
+/// mode first, then the title's own start routine.
+extern "system" fn title_start(start: *mut c_void) -> u32 {
+    // SAFETY: made by `CreateThread` below with `Box::into_raw`, for this
+    // thread alone.
+    let Start { start, parameter } = *unsafe { Box::from_raw(start.cast::<Start>()) };
+    console_float_mode();
+    start(parameter)
+}
+
 /// `CREATE_SUSPENDED`.
 const CREATE_SUSPENDED: u32 = 4;
 
@@ -387,10 +457,27 @@ pub extern "system" fn CreateThread(
     id: *mut u32,
 ) -> *mut c_void {
     let create = host!("kernel32.dll", "CreateThread": extern "system" fn(*const c_void, usize, *const c_void, *mut c_void, u32, *mut u32) -> *mut c_void);
+    // The title's start routine behind ours, which sets the console's
+    // floating point mode first (DARNER_DENORMALS; [`title_start`]).
+    let (start, parameter, wrapped) = if !start.is_null() && flush_denormals() {
+        // SAFETY: the title passes a thread start routine.
+        let routine = unsafe { std::mem::transmute::<*const c_void, extern "system" fn(*mut c_void) -> u32>(start) };
+        let wrapped = Box::into_raw(Box::new(Start { start: routine, parameter }));
+        (title_start as *const c_void, wrapped.cast::<c_void>(), Some(wrapped))
+    } else {
+        (start, parameter, None)
+    };
+    let free_if_not_made = |thread: *mut c_void| {
+        if thread.is_null() && let Some(wrapped) = wrapped {
+            // SAFETY: no thread was made to take it.
+            drop(unsafe { Box::from_raw(wrapped) });
+        }
+        thread
+    };
     if bound_to().is_none() {
-        return create(attributes, stack, start, parameter, flags, id);
+        return free_if_not_made(create(attributes, stack, start, parameter, flags, id));
     }
-    let thread = create(attributes, stack, start, parameter, flags | CREATE_SUSPENDED, id);
+    let thread = free_if_not_made(create(attributes, stack, start, parameter, flags | CREATE_SUSPENDED, id));
     if thread.is_null() {
         return thread;
     }
@@ -533,6 +620,142 @@ pub extern "system" fn SetThreadGroupAffinity(
     }
 }
 
+/// What `DARNER_PRIORITY_BOOST` asks for about the title's
+/// `SetProcessPriorityBoost` (the title turns the host's wake boost off for
+/// the whole process at its start, so the layer's threads lose it too):
+/// unset, `0` or `off` pass it on as asked (the default here, so behavior is
+/// unchanged unless it is set); `report` counts and says, passed on as asked;
+/// `keep` answers a call asking the boost off done and not passed on
+/// (counted), so the boost stays on as on any Windows process; a call asking
+/// it on is passed on. (Ported from larp-dilih, where `keep` is the default.)
+#[derive(Clone, Copy, PartialEq)]
+enum Boost {
+    Off,
+    Report,
+    Keep,
+}
+
+fn boost_mode() -> Boost {
+    static MODE: OnceLock<Boost> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("DARNER_PRIORITY_BOOST").as_deref().map(str::trim) {
+        Err(_) => Boost::Off,
+        Ok("") | Ok("0") | Ok("off") => Boost::Off,
+        Ok("report") => Boost::Report,
+        Ok("keep") => Boost::Keep,
+        Ok(other) => {
+            tracing::warn!("priority boost: DARNER_PRIORITY_BOOST={other} is neither report nor keep; off");
+            Boost::Off
+        }
+    })
+}
+
+fn boost_text() -> &'static str {
+    match boost_mode() {
+        Boost::Off => "unset",
+        Boost::Report => "report",
+        Boost::Keep => "keep",
+    }
+}
+
+/// The title's `SetProcessPriorityBoost` calls: all, those asking the boost
+/// off, those not passed on.
+static BOOST_CALLS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// What the title last asked: 0 nothing, 1 the boost on, 2 off.
+static BOOST_ASKED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether this process's wake boost is off now (`None`: not told).
+fn boost_now() -> Option<bool> {
+    let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
+    let get = host!("kernel32.dll", "GetProcessPriorityBoost": extern "system" fn(*mut c_void, *mut i32) -> i32);
+    let mut disabled = 0i32;
+    (get(process, &mut disabled) != 0).then_some(disabled != 0)
+}
+
+fn boost_now_text() -> &'static str {
+    match boost_now() {
+        Some(true) => "off",
+        Some(false) => "on",
+        None => "not told",
+    }
+}
+
+/// The title's `SetProcessPriorityBoost` ([`Boost`]: under `keep` a call
+/// asking the boost off is held, not passed on).
+pub extern "system" fn SetProcessPriorityBoost(process: *mut c_void, disable: i32) -> i32 {
+    let set = host!("kernel32.dll", "SetProcessPriorityBoost": extern "system" fn(*mut c_void, i32) -> i32);
+    if boost_mode() == Boost::Off {
+        return set(process, disable);
+    }
+    BOOST_CALLS[0].fetch_add(1, Relaxed);
+    if disable != 0 {
+        BOOST_CALLS[1].fetch_add(1, Relaxed);
+    }
+    BOOST_ASKED.store(if disable != 0 { 2 } else { 1 }, Relaxed);
+    let own = {
+        let id = host!("kernel32.dll", "GetProcessId": extern "system" fn(*mut c_void) -> u32)(process);
+        id != 0 && id == host!("kernel32.dll", "GetCurrentProcessId": extern "system" fn() -> u32)()
+    };
+    if disable != 0 && boost_mode() == Boost::Keep {
+        BOOST_CALLS[2].fetch_add(1, Relaxed);
+        tracing::info!(
+            disable,
+            own_process = own,
+            calls = BOOST_CALLS[0].load(Relaxed),
+            boost_now = boost_now_text(),
+            "priority boost (DARNER_PRIORITY_BOOST=keep): the title's SetProcessPriorityBoost asks the wake boost off; \
+             answered done, not passed on"
+        );
+        return 1;
+    }
+    let done = set(process, disable);
+    tracing::info!(
+        disable,
+        own_process = own,
+        done,
+        calls = BOOST_CALLS[0].load(Relaxed),
+        boost_now = boost_now_text(),
+        "priority boost (DARNER_PRIORITY_BOOST={}): the title's SetProcessPriorityBoost, passed on as asked",
+        boost_text()
+    );
+    done
+}
+
+/// Says `DARNER_PRIORITY_BOOST`'s mode and has its line said at exit.
+fn boost_start() {
+    if boost_mode() == Boost::Off {
+        return;
+    }
+    tracing::info!(
+        "priority boost (DARNER_PRIORITY_BOOST={}): {}; the process's wake boost is {} now; a line at each of the title's \
+         calls and at exit",
+        boost_text(),
+        if boost_mode() == Boost::Keep {
+            "the title's calls asking the wake boost off are answered done and not passed on"
+        } else {
+            "the title's calls are counted and passed on as asked"
+        },
+        boost_now_text()
+    );
+    unsafe extern "C" {
+        fn atexit(f: extern "C" fn()) -> i32;
+    }
+    extern "C" fn at_crt_exit() {
+        let _ = std::panic::catch_unwind(|| {
+            tracing::info!(
+                "priority boost (DARNER_PRIORITY_BOOST={}, at exit): the title's SetProcessPriorityBoost calls {}, asking \
+                 the boost off {}, not passed on {}; the process's wake boost is {} now",
+                boost_text(),
+                BOOST_CALLS[0].load(Relaxed),
+                BOOST_CALLS[1].load(Relaxed),
+                BOOST_CALLS[2].load(Relaxed),
+                boost_now_text()
+            )
+        });
+    }
+    // SAFETY: registers a function of ours with the C runtime.
+    unsafe { atexit(at_crt_exit) };
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "placement",
@@ -542,6 +765,11 @@ pub(crate) fn module() -> HleModule {
             "api-ms-win-core-processtopology-*",
             "api-ms-win-core-processthreads-*",
         ],
-        exports: vec![hle_export!(SetThreadGroupAffinity), hle_export!(SetThreadAffinityMask), hle_export!(CreateThread)],
+        exports: vec![
+            hle_export!(SetThreadGroupAffinity),
+            hle_export!(SetThreadAffinityMask),
+            hle_export!(CreateThread),
+            hle_export!(SetProcessPriorityBoost),
+        ],
     }
 }

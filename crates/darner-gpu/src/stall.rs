@@ -395,3 +395,25 @@ pub(crate) fn say(why: &str) {
         tracing::warn!("  stall: {line}");
     }
 }
+
+/// The end-of-run summary lines ([`on_exit`]).
+static EXIT_FNS: std::sync::Mutex<Vec<fn()>> = std::sync::Mutex::new(Vec::new());
+
+/// Adds `f` to the end-of-run summaries ([`exit_summaries`]); callers add
+/// theirs once.
+pub(crate) fn on_exit(f: fn()) {
+    EXIT_FNS.lock().unwrap_or_else(|e| e.into_inner()).push(f);
+}
+
+/// Every end-of-run summary of this crate ([`on_exit`]: the frame-ahead
+/// counters), once a run; later calls do nothing. Each under `catch_unwind`.
+pub fn exit_summaries() {
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if DONE.swap(true, Relaxed) {
+        return;
+    }
+    let fns = EXIT_FNS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    for f in fns {
+        let _ = std::panic::catch_unwind(f);
+    }
+}

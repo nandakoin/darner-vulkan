@@ -331,9 +331,6 @@ impl Badge {
         if making == 0 {
             return;
         }
-        #[cfg(feature = "diagnostics")]
-        let _ours = crate::replay::record::unrecorded();
-
         let scale = scale(height);
         if self.gpu.as_ref().is_none_or(|g| (g.format, g.scale) != (format, scale)) {
             std::mem::forget(self.gpu.take());

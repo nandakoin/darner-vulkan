@@ -2,6 +2,8 @@
 //! so fence signals complete at once.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+pub mod ahead;
+
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, QUEUE, S_OK, Table, This, guid};
@@ -113,6 +115,17 @@ fn releasing(by: Releaser) -> std::sync::MutexGuard<'static, ()> {
 /// zeroed.
 pub(crate) fn release_waited() -> [u64; 5] {
     RELEASE_WAITED.each_ref().map(|w| w.swap(0, Ordering::Relaxed))
+}
+
+/// Since the last frame-rate line: microseconds the present op spent
+/// running the held lists (`release_held`) before presenting — what of
+/// the present's own time is not the swap chain ([`present_copied`]).
+static PRESENT_RELEASED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// For the frame-rate line: [`PRESENT_RELEASED`] since the last one, and
+/// zeroed (microseconds: summed, the longest).
+pub(crate) fn present_released() -> [u64; 2] {
+    PRESENT_RELEASED.each_ref().map(|w| w.swap(0, Ordering::Relaxed))
 }
 
 /// Whether a queue stands at a wait for a memory value that is not met
@@ -268,10 +281,62 @@ enum QueueOp {
 unsafe impl Send for QueueOp {}
 
 struct AsyncQueueState {
-    ops: std::collections::VecDeque<(u64, bool, QueueOp)>,
+    /// Each operation with the time its thread queued it (`DARNER_CARD_TIMES`
+    /// on; `None` otherwise), so the worker can count how long the title's
+    /// operations waited for it to take them.
+    ops: std::collections::VecDeque<(u64, bool, Option<std::time::Instant>, QueueOp)>,
     pending_presents: usize,
     next_seq: u64,
     done_seq: u64,
+}
+
+/// Since the last frame-rate line: the queue worker's own accounting
+/// (`DARNER_CARD_TIMES`): [0] operations taken; [1] microseconds the
+/// title's operations waited for the worker to take them; [2] the longest
+/// such wait; [3] microseconds the worker spent in the operations it took;
+/// [4] the longest such operation; [5] of it, microseconds submitting (a
+/// queue's held empty, its lists run at once); [6] microseconds releasing
+/// what the queues held; [7] operations that found a queue holding.
+/// Which kind of operation the long ones are: [8..12] microseconds in each
+/// kind (submits, signals, waits, presents), [12..16] the longest of each.
+static WORKER_STATS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+
+/// For the frame-rate line: [`WORKER_STATS`] since the last one, printed
+/// when the title's operations went through the worker (`DARNER_CARD_TIMES`
+/// set).
+pub(crate) fn worker_report(frames: f64) {
+    if !crate::cardzones::times() {
+        return;
+    }
+    let s: Vec<f64> = WORKER_STATS.iter().map(|s| s.swap(0, Ordering::Relaxed) as f64).collect();
+    if s[0] == 0.0 {
+        return;
+    }
+    tracing::info!(
+        "the queue worker's time (DARNER_CARD_TIMES), per frame over {frames:.0} frames: the title's {:.1} operations \
+         a frame waited {:.3} ms a frame for the worker to take them (each {:.3} ms a frame, {:.3} ms at most); the \
+         worker spent {:.3} ms a frame in them ({:.3} ms at most), of it {:.3} submitting and {:.3} releasing what \
+         the queues held; {:.1} operations a frame found a queue holding; of the worker's time by the operation's \
+         kind a frame: submits {:.3} ms (at most {:.3} ms), signals {:.3} (at most {:.3}), waits {:.3} (at most {:.3}), \
+         presents {:.3} (at most {:.3})",
+        s[0] / frames,
+        s[1] / 1000.0 / frames,
+        s[1] / 1000.0 / s[0],
+        s[2] / 1000.0,
+        s[3] / 1000.0 / frames,
+        s[4] / 1000.0,
+        s[5] / 1000.0 / frames,
+        s[6] / 1000.0 / frames,
+        s[7] / frames,
+        s[8] / 1000.0 / frames,
+        s[12] / 1000.0,
+        s[9] / 1000.0 / frames,
+        s[13] / 1000.0,
+        s[10] / 1000.0 / frames,
+        s[14] / 1000.0,
+        s[11] / 1000.0 / frames,
+        s[15] / 1000.0,
+    );
 }
 
 static ASYNC_STATE: std::sync::Mutex<AsyncQueueState> = std::sync::Mutex::new(AsyncQueueState {
@@ -330,7 +395,8 @@ fn enqueue_async_op(op: QueueOp, is_present: bool, tracks_work: bool) {
     }
     st.next_seq += 1;
     let seq = st.next_seq;
-    st.ops.push_back((seq, tracks_work, op));
+    let enqueued = crate::cardzones::times().then(std::time::Instant::now);
+    st.ops.push_back((seq, tracks_work, enqueued, op));
     drop(st);
     ASYNC_WORK_READY.notify_one();
 }
@@ -359,7 +425,7 @@ fn async_queue_worker() {
     ON_ASYNC_WORKER.set(true);
     crate::host::frame_thread();
     loop {
-        let (seq, tracks_work, op) = {
+        let (seq, tracks_work, enqueued, op) = {
             let mut st = lock(&ASYNC_STATE);
             loop {
                 if let Some(item) = st.ops.pop_front() {
@@ -368,6 +434,21 @@ fn async_queue_worker() {
                 let _idle = crate::stall::doing(crate::stall::Doing::Idle, 0);
                 st = ASYNC_WORK_READY.wait(st).unwrap_or_else(|e| e.into_inner());
             }
+        };
+        if let Some(enqueued) = enqueued {
+            let waited = enqueued.elapsed().as_micros() as u64;
+            WORKER_STATS[0].fetch_add(1, Ordering::Relaxed);
+            WORKER_STATS[1].fetch_add(waited, Ordering::Relaxed);
+            WORKER_STATS[2].fetch_max(waited, Ordering::Relaxed);
+        }
+        let began = crate::cardzones::times().then(std::time::Instant::now);
+        // The kind of this operation, for the per-kind op-time split
+        // (`WORKER_STATS` [8..16]): which kind the long ones are.
+        let kind = match &op {
+            QueueOp::SubmitCut { .. } => 0,
+            QueueOp::Signal { .. } => 1,
+            QueueOp::Wait { .. } => 2,
+            QueueOp::Present { .. } => 3,
         };
         let mut is_present = false;
         match op {
@@ -395,6 +476,13 @@ fn async_queue_worker() {
         st.done_seq = seq;
         drop(st);
         ASYNC_STATE_CHANGED.notify_all();
+        if let Some(began) = began {
+            let took = began.elapsed().as_micros() as u64;
+            WORKER_STATS[3].fetch_add(took, Ordering::Relaxed);
+            WORKER_STATS[4].fetch_max(took, Ordering::Relaxed);
+            WORKER_STATS[8 + kind].fetch_add(took, Ordering::Relaxed);
+            WORKER_STATS[12 + kind].fetch_max(took, Ordering::Relaxed);
+        }
     }
 }
 
@@ -414,15 +502,23 @@ fn submit_cut_detached(
         }
         return;
     };
+    let times = crate::cardzones::times();
     let held_empty = lock(&queue(this).held).is_empty();
     let mut queued_any = false;
     if held_empty {
         if let Some((taken, order)) = head {
+            let began = times.then(std::time::Instant::now);
             host.execute_late(taken, order, crate::queues::for_kind(queue(this).kind), [0; 2]);
+            if let Some(began) = began {
+                WORKER_STATS[5].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+            }
         }
     } else if let Some((taken, order)) = head {
         lock(&queue(this).held).push(Held::Run(taken, order, [0; 2]));
         queued_any = true;
+        if times {
+            WORKER_STATS[7].fetch_add(1, Ordering::Relaxed);
+        }
     }
     if let Some(parts) = tail {
         let mut held = lock(&queue(this).held);
@@ -438,7 +534,11 @@ fn submit_cut_detached(
             waiting.push(this as usize);
         }
     }
+    let began = times.then(std::time::Instant::now);
     release_held(false, Releaser::Queue);
+    if let Some(began) = began {
+        WORKER_STATS[6].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+    }
 }
 
 // Queues wait for fences, and a list is cut into host lists at its waits
@@ -698,7 +798,13 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
                     // for, if anything was.
                     Held::Signal(fence, value) => {
                         if !crate::host::late_signal(fence, value) {
+                            if ahead::on() {
+                                ahead::fence_set(fence, value);
+                            }
                             crate::fence::set(fence as This, value);
+                            if ahead::on() {
+                                ahead::relay_landed();
+                            }
                         }
                     }
                 }
@@ -1013,7 +1119,15 @@ fn signal_inner(this: This, fence: This, value: u64) -> HRESULT {
         return S_OK;
     }
     let _ = this;
-    crate::fence::signal(fence, value)
+    // `DARNER_FRAME_AHEAD`: nothing in the air, the fence is set at once.
+    if ahead::on() {
+        ahead::fence_set(fence as usize, value);
+    }
+    let result = crate::fence::signal(fence, value);
+    if ahead::on() {
+        ahead::relay_landed();
+    }
+    result
 }
 
 extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
@@ -1254,10 +1368,16 @@ fn present_copied(all: &[CopiedPlane]) {
     crate::copystat::present_begins();
     #[cfg(feature = "diagnostics")]
     crate::passrec::present_begins();
+    let released = std::time::Instant::now();
     if crate::host::late() {
         release_held(false, Releaser::Present);
     }
     release_held(true, Releaser::Present);
+    if crate::cardzones::times() {
+        let took = released.elapsed().as_micros() as u64;
+        PRESENT_RELEASED[0].fetch_add(took, Ordering::Relaxed);
+        PRESENT_RELEASED[1].fetch_max(took, Ordering::Relaxed);
+    }
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     if frame.is_power_of_two() {
         let (draws, dispatches) = crate::list::take_counts();
@@ -1309,6 +1429,10 @@ fn present_copied(all: &[CopiedPlane]) {
             })
             .collect();
         let reflex = crate::reflex::present_begin();
+        // `DARNER_FRAME_AHEAD`: the numbers must still rise present by present.
+        if ahead::on() {
+            ahead::present_number(reflex);
+        }
         let shown = host.present(&texture, &over, frame);
         crate::reflex::present_end(reflex);
         #[cfg(feature = "diagnostics")]

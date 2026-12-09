@@ -186,6 +186,11 @@ uint rt_triangle(uint copy, uint geometry, uint primitive)
     return copy + 4u * (geometries + 2u) + 36u * (first.x + primitive);
 }
 // Adds the active lanes where `lanes` holds to counter `i`, once a wave.
+// Diagnostics only: the counters feed the RT report (crates/darner-gpu/src/rt.rs,
+// debug level), which play builds do not print, and the atomics cost GPU time in
+// the hot passes (Run 15 candidate). The play build leaves them out; a build that
+// asks for them (DARNER_SHADERS_RT_COUNTS=1 at build time) compiles them in.
+#ifdef LARP_RT_COUNTS
 void rt_count(uint i, bool lanes)
 {
     uint n = WaveActiveCountBits(lanes);
@@ -195,6 +200,9 @@ void rt_count(uint i, bool lanes)
         rt_counts.InterlockedAdd(RT_COUNTS_AT + 4u * i, n, was);
     }
 }
+#else
+void rt_count(uint i, bool lanes) { }
+#endif
 cbuffer _63_65 : register(b0, space0)
 {
     float4 _65_m0[5] : packoffset(c0);
