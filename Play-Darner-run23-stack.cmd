@@ -1,6 +1,6 @@
 @echo off
 setlocal EnableExtensions DisableDelayedExpansion
-title Darner RUN 22 - THE STACK: Series S + RT off (the only arithmetic that reaches ~40), ~4 minutes
+title Darner RUN 23 - THE STACK: Series S + RT off (the only arithmetic that reaches ~40), ~4 minutes
 if not defined DARNER_GAME_DIR set "DARNER_GAME_DIR=E:\games\GTA6"
 if not exist "%DARNER_GAME_DIR%\game_scarlett_master.exe" (
   echo Set DARNER_GAME_DIR to your dump folder containing game_scarlett_master.exe. 1>&2
@@ -19,7 +19,7 @@ if not defined DARNER_LOG if not defined RUST_LOG set "DARNER_LOG=info"
 
 echo.
 echo ============================================================
-echo  RUN 22 - THE STACK: SERIES S + RT OFF
+echo  RUN 23 - THE STACK: SERIES S + RT OFF
 echo.
 echo  This is the ONLY candidate left that can reach ~40 fps.
 echo  Both levers are measured alone:
