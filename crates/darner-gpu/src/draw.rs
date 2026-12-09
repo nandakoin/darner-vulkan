@@ -7057,13 +7057,18 @@ fn readable(
     // reaches an arm of the `match (view, kind)` below, so the whole
     // classification — the staged view's kept texture, `placed_texture`,
     // `buffer_copy`, `is_buffer` — used to run only to reach the `_ => {}`
-    // arm and return `None`. Samplers and views of nothing are 57.5 % of the
-    // asks a frame in the measured profile (`deepseek2-worklog`, item 6), so
-    // the ones that can be answered here are.
+    // arm. Samplers and views of nothing are 57.5 % of the asks a frame in
+    // the measured profile (`deepseek2-worklog`, item 6), and this answer
+    // is steady: a sampler has nothing to make readable, now or later, so
+    // its entry stops being owed (`OWED`) instead of being asked again at
+    // every use of every list (the doc above `Built`: "a view with no
+    // steady answer is made readable at every use"). The record a sampler's
+    // word came from is rebuilt with the table, so a rewritten sampler
+    // descriptor still reaches this call.
     if matches!(view, View::Sampler(_) | View::ConsoleSampler(_)) {
         #[cfg(feature = "diagnostics")]
         drawstat::add(found, 1);
-        return None;
+        return Some(Steady::Any);
     }
     // A view of nothing: nothing to make readable, now or later.
     if crate::descriptor::stage::of_nothing(view) {
