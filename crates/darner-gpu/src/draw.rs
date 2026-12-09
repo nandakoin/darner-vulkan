@@ -7053,6 +7053,18 @@ fn readable(
     #[cfg(feature = "diagnostics")]
     let mut found = drawstat::OTHER;
     const UNORDERED_ACCESS: u32 = 0x8;
+    // A sampler names no memory: neither a sampler nor either sampler kind
+    // reaches an arm of the `match (view, kind)` below, so the whole
+    // classification — the staged view's kept texture, `placed_texture`,
+    // `buffer_copy`, `is_buffer` — used to run only to reach the `_ => {}`
+    // arm and return `None`. Samplers and views of nothing are 57.5 % of the
+    // asks a frame in the measured profile (`deepseek2-worklog`, item 6), so
+    // the ones that can be answered here are.
+    if matches!(view, View::Sampler(_) | View::ConsoleSampler(_)) {
+        #[cfg(feature = "diagnostics")]
+        drawstat::add(found, 1);
+        return None;
+    }
     // A view of nothing: nothing to make readable, now or later.
     if crate::descriptor::stage::of_nothing(view) {
         #[cfg(feature = "diagnostics")]

@@ -393,6 +393,7 @@ pub(crate) fn rebuild(why: u8) {
 
 /// DS2: the rebuild causes since the last call: the rebuilds per frame, and
 /// per field of the standing check the rebuilds that field caused.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn rebuild_report(frames: f64) -> (f64, [f64; REBUILD_FIELDS]) {
     let built = BUILT.swap(0, Relaxed) as f64 / frames;
     let mut out = [0.0; REBUILD_FIELDS];
