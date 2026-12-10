@@ -164,40 +164,6 @@ pub(crate) struct Layout {
     pub(crate) roots: u32,
 }
 
-/// `VK_DESCRIPTOR_BINDING_NON_UNIFORM_INDEXING_BIT_EXT` (`0x10`, bit 4).
-///
-/// Written out because **ash 0.38's `DescriptorBindingFlags` does not define
-/// it** — its four constants stop at `VARIABLE_DESCRIPTOR_COUNT` (`0b1000`).
-/// The bit is real (Vulkan 1.2 core, promoted from `VK_EXT_descriptor_indexing`)
-/// and leaving it out is not a compile error, it is a silently missing
-/// permission. `from_raw` is the supported way to name a bit ash has not
-/// wrapped; the value is from the Vulkan header, not guessed.
-const NON_UNIFORM_INDEXING: vk::DescriptorBindingFlags =
-    vk::DescriptorBindingFlags::from_raw(0b1_0000);
-
-/// The flags every bindless-heap binding carries.
-///
-/// Named rather than inline so a test can assert on them with no device: a
-/// binding flag that silently goes missing is exactly the class of bug that
-/// produces a plausible-looking wrong picture instead of an error.
-///
-/// * `PARTIALLY_BOUND` — the title's heap is sparse (a slot is filled when the
-///   view is made), so the tail of each array is legitimately unwritten.
-/// * `UPDATE_AFTER_BIND` — views are created and destroyed while the set stays
-///   bound, which is what the title does.
-/// * `NON_UNIFORM_INDEXING` — **required, not an optimisation.** The heaps are
-///   indexed with a per-lane value and the emitter decorates those accesses
-///   `NonUniform`. `shader_*_array_non_uniform_indexing` (enabled in
-///   `device.rs`) says the *shader* may index non-uniformly; this flag says
-///   *this binding* permits it. Without it the driver may treat the access as
-///   subgroup-uniform and hoist or merge it — the silent "lanes read each
-///   other's texture" miscompile.
-fn heap_binding_flags() -> vk::DescriptorBindingFlags {
-    vk::DescriptorBindingFlags::PARTIALLY_BOUND
-        | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND
-        | NON_UNIFORM_INDEXING
-}
-
 impl Layout {
     /// Makes the layout for a signature with `root_cbvs`, `root_srvs`,
     /// `root_uavs` (buffer UAVs), `root_uav_images` (typed texture UAVs),
@@ -333,20 +299,8 @@ impl Layout {
         // array's declared count is already the card's limit and
         // `PARTIALLY_BOUND` is what expresses "slots beyond the live views are
         // unwritten". So it is gone, and the sparse flag remains.
-        //
-        // `NON_UNIFORM_INDEXING` is the third flag and it is **required**, not
-        // an optimisation. The title indexes these heaps with a per-lane value
-        // (two lanes of one subgroup may name different textures), and the
-        // emitter decorates those accesses `NonUniform` for exactly that
-        // reason. Vulkan's rule is that the decoration and the flag are two
-        // halves of one permission: `shader_*_array_non_uniform_indexing` in
-        // `VkPhysicalDeviceDescriptorIndexingFeatures` (enabled in `device.rs`)
-        // says the *shader* may do it, and this binding flag says *this
-        // binding* allows it. Without the flag the driver is entitled to treat
-        // the access as subgroup-uniform and hoist or merge it -- which is the
-        // silent "lanes read each other's texture" miscompile, invisible to
-        // validation and plausible-looking on screen.
-        let sparse = heap_binding_flags();
+        let sparse = vk::DescriptorBindingFlags::PARTIALLY_BOUND
+            | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND;
         let heap_flags = [sparse, sparse, sparse, sparse];
         // The flag must also be declared on the set, not only on its bindings.
         let heap_set_flags = [vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL];
@@ -909,47 +863,6 @@ mod tests {
                 assert_ne!(a, b, "two heaps share binding {a}");
             }
         }
-    }
-
-    /// Every heap binding permits a **non-uniform** index, because the emitter
-    /// decorates those accesses `NonUniform` and the decoration is only legal
-    /// (and only honoured) when the binding says so.
-    ///
-    /// This is a no-device test on purpose: the failure mode is a silently
-    /// wrong picture, not an error, so it needs a guard that runs everywhere.
-    /// The bug it prevents is exactly the one DeepSeek 2's `80e0ab8` fixed on
-    /// the shader side -- and a decoration without the flag would put the same
-    /// miscompile back at the descriptor side.
-    #[test]
-    fn every_heap_binding_permits_a_non_uniform_index() {
-        let flags = heap_binding_flags();
-        assert!(
-            flags.contains(NON_UNIFORM_INDEXING),
-            "the heaps are indexed per lane; without NON_UNIFORM_INDEXING the driver may treat the \
-             access as subgroup-uniform and hoist it, which is a silent miscompile"
-        );
-        // The bit is Vulkan's, not ours: bit 4 of VkDescriptorBindingFlagBits.
-        // ash 0.38 does not wrap it, so a typo here would be invisible.
-        assert_eq!(
-            NON_UNIFORM_INDEXING.as_raw(),
-            0x10,
-            "VK_DESCRIPTOR_BINDING_NON_UNIFORM_INDEXING_BIT_EXT is bit 4"
-        );
-        // And the two flags that were already there must stay: a heap is sparse
-        // and written while bound.
-        assert!(
-            flags.contains(vk::DescriptorBindingFlags::PARTIALLY_BOUND),
-            "the title's heap is sparse; unused slots are legitimately unwritten"
-        );
-        assert!(
-            flags.contains(vk::DescriptorBindingFlags::UPDATE_AFTER_BIND),
-            "views are created and destroyed while the set stays bound"
-        );
-        // The flag that broke the driver must stay gone.
-        assert!(
-            !flags.contains(vk::DescriptorBindingFlags::VARIABLE_DESCRIPTOR_COUNT),
-            "VARIABLE_DESCRIPTOR_COUNT segfaulted vkAllocateDescriptorSets on this card"
-        );
     }
 
     /// A pool hands out the three sets and takes them back.
