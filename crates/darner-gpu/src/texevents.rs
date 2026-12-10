@@ -976,6 +976,14 @@ fn send_late(late: &Arc<Late>) {
             let p = pool.clone();
             let work = move || {
                 crate::host::frame_thread();
+                // Texture detile keeps up with city streaming above the
+                // layer's other workers (v10 S2.1, larp #2733): above
+                // normal, under the presenting thread. Unmeasured in Darner.
+                // SAFETY: a plain call on our own thread.
+                unsafe {
+                    use windows::Win32::System::Threading::*;
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+                }
                 loop {
                     let item = {
                         let mut q = p.queue.lock().unwrap_or_else(|e| e.into_inner());
