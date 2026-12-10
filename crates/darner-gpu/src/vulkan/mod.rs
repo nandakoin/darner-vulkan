@@ -33,6 +33,7 @@ pub(crate) mod barriers;
 pub(crate) mod cmd;
 pub(crate) mod descriptor;
 pub(crate) mod device;
+pub(crate) mod format;
 pub(crate) mod memory;
 pub(crate) mod retire;
 pub(crate) mod suballoc;
