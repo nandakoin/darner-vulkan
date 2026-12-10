@@ -99,6 +99,41 @@ pub fn active() -> Result<Backend, &'static str> {
     resolve(requested())
 }
 
+/// Whether the Vulkan host runs in **bring-up** mode: `DARNER_VULKAN_BRINGUP=1`.
+///
+/// Bring-up is how the real game is made to boot far enough to show a cleared
+/// frame, which is milestone M0 of the port. In this mode a guest call the
+/// Vulkan host cannot answer is **counted and skipped**, loudly, instead of
+/// stopping: the guest keeps going, and the list of what it asked for becomes
+/// the work list. Every frame carries its coverage numbers, so a picture from
+/// a bring-up run cannot be mistaken for the game working.
+///
+/// This is **not** a silent fallback to D3D12. Nothing is served by the D3D12
+/// path: the call is not performed at all, and it is counted as *not
+/// performed*. The default without this variable is still the named refusal,
+/// because a run that silently did less than asked would be worse than one
+/// that stopped.
+///
+/// Read once, like the back end itself: a mode that changed mid-run would make
+/// the coverage numbers mean two different things.
+pub fn bringup() -> bool {
+    static BRINGUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *BRINGUP.get_or_init(|| {
+        let asked = std::env::var("DARNER_VULKAN_BRINGUP")
+            .map(|v| {
+                let v = v.trim().to_ascii_lowercase();
+                v == "1" || v == "true" || v == "yes"
+            })
+            .unwrap_or(false);
+        if asked && !cfg!(feature = "vulkan") {
+            tracing::warn!(
+                "DARNER_VULKAN_BRINGUP is set but this build has no `vulkan` feature, so there is nothing to bring up"
+            );
+        }
+        asked
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -142,5 +177,22 @@ mod tests {
                 "a build without the feature must refuse, not silently run D3D12"
             );
         }
+    }
+
+    /// Bring-up is off unless asked for, and only an affirmative value asks.
+    /// It is read once, so the test cannot change it after the fact: it
+    /// asserts the *unset* state, which is the state a normal run is in.
+    #[test]
+    fn bring_up_is_off_unless_asked_for() {
+        if std::env::var_os("DARNER_VULKAN_BRINGUP").is_some() {
+            // A developer running the suite with the variable set: the
+            // assertion would be about their environment, not the code.
+            return;
+        }
+        assert!(
+            !bringup(),
+            "a run that did not ask for bring-up must not do it: skipping guest calls silently is exactly the \
+             fallback the port refuses"
+        );
     }
 }

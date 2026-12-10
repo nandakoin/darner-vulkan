@@ -31,8 +31,10 @@
 
 pub(crate) mod addresses;
 pub(crate) mod barriers;
+pub(crate) mod bringup;
 pub(crate) mod cache;
 pub(crate) mod cmd;
+pub(crate) mod coverage;
 pub(crate) mod descriptor;
 pub(crate) mod device;
 pub(crate) mod format;

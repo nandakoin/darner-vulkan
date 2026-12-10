@@ -2092,13 +2092,33 @@ pub(crate) fn host() -> Option<&'static Host> {
         match crate::backend::active() {
             Ok(crate::backend::Backend::D3d12) => {}
             Ok(crate::backend::Backend::Vulkan) => {
-                // The Vulkan path cannot draw a frame yet (no pipeline, no
-                // shader, no draw). Saying so here is better than starting and
-                // failing at the first draw with no explanation.
-                tracing::error!(
-                    "DARNER_BACKEND=vulkan: the Vulkan host has no draw path yet (device, memory, \
-                     command buffers, sync, swapchain, barriers and descriptors are in place; \
-                     pipelines and shaders are not). Run with DARNER_BACKEND=d3d12."
+                // M0 of the bring-up ladder: the real guest reaches the Vulkan
+                // host, its calls are counted, and `Present` shows a cleared
+                // frame. Without `DARNER_VULKAN_BRINGUP=1` the named refusal
+                // stands, because a run that quietly did less than asked would
+                // be worse than one that stopped.
+                if !crate::backend::bringup() {
+                    tracing::error!(
+                        "DARNER_BACKEND=vulkan: the Vulkan host has no draw path yet (device, memory, \
+                         command buffers, sync, swapchain, barriers, descriptors, pipelines and the \
+                         texture upload path are in place; the guest's draw calls are not wired to \
+                         them). Set DARNER_VULKAN_BRINGUP=1 to boot as far as a cleared frame and \
+                         see the counted list of what the title asked for, or run with \
+                         DARNER_BACKEND=d3d12."
+                    );
+                    return None;
+                }
+                // Bring-up is asked for. If M0 is not built yet, say so in the
+                // terms of the gate rather than handing back something with no
+                // device behind it.
+                if !crate::vulkan::bringup::READY {
+                    tracing::error!("{}", crate::vulkan::bringup::NOT_READY);
+                    return None;
+                }
+                tracing::warn!(
+                    "DARNER_BACKEND=vulkan with DARNER_VULKAN_BRINGUP=1: the guest's calls are counted \
+                     and skipped, not performed. Frames show their coverage numbers. This is not the \
+                     game running on Vulkan."
                 );
                 return None;
             }
