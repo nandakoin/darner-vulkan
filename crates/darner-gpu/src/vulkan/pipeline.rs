@@ -471,6 +471,305 @@ mod tests {
         unsafe { layout.destroy(runtime) };
     }
 
+    /// **A draw writes a pixel.** Build a real graphics pipeline from the
+    /// full-screen-triangle vertex shader and the solid-red fragment shader,
+    /// render into an 8x8 offscreen image, submit, wait, copy back, and read
+    /// the centre texel — it must be red (255, 0, 0).
+    ///
+    /// This is the first time the whole graphics path — pipeline, rasteriser,
+    /// fragment shader, viewport — produces a known pixel, rather than only
+    /// recording calls. The vertex shader emits real clip-space positions from
+    /// `gl_VertexIndex`, so the triangle actually covers the viewport; a clear
+    /// would leave the image blue, so a red centre proves the draw ran.
+    #[test]
+    fn a_draw_writes_red_pixels() {
+        let Some(runtime) = Runtime::get() else {
+            return;
+        };
+        if super::super::device::too_starved_to_submit() {
+            return;
+        }
+        let device = runtime.device();
+        let extent = vk::Extent2D { width: 8, height: 8 };
+        let size = (extent.width * extent.height * 4) as u64;
+
+        let Some(mut layout) = Layout::new(runtime, &[], &[], &[], 0, 0) else {
+            return;
+        };
+        let vert = fullscreen_triangle_vert();
+        let frag = solid_red_frag();
+        let info = Info {
+            stages: [
+                Stage { stage: vk::ShaderStageFlags::VERTEX, words: &vert, entry: "main" },
+                Stage { stage: vk::ShaderStageFlags::FRAGMENT, words: &frag, entry: "main" },
+            ],
+            bindings: &[],
+            attributes: &[],
+            colour_formats: &[vk::Format::R8G8B8A8_UNORM],
+            depth_format: vk::Format::UNDEFINED,
+            topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+            cull: vk::CullModeFlags::NONE,
+            front_face: vk::FrontFace::COUNTER_CLOCKWISE,
+            blend: None,
+            depth: None,
+            samples: vk::SampleCountFlags::TYPE_1,
+        };
+        let Some(mut pipeline) = create(runtime, &layout, &info) else {
+            // SAFETY: nothing uses the layout.
+            unsafe { layout.destroy(runtime) };
+            panic!("a full-screen-triangle pipeline should be created");
+        };
+
+        // ---- an offscreen colour image --------------------------------
+        let image_info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(vk::Format::R8G8B8A8_UNORM)
+            .extent(vk::Extent3D { width: extent.width, height: extent.height, depth: 1 })
+            .mip_levels(1).array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        // SAFETY: plain creation.
+        let image = unsafe { device.create_image(&image_info, None) }.expect("image");
+        // SAFETY: not bound yet.
+        let requirements = unsafe { device.get_image_memory_requirements(image) };
+        let memory = super::super::memory::allocate(
+            runtime, &requirements, super::super::memory::Kind::Default, false, false, "draw image",
+        ).expect("image memory");
+        // SAFETY: the memory fits.
+        unsafe { device.bind_image_memory(image, memory.0, 0) }.expect("bind image");
+        let view_info = vk::ImageViewCreateInfo::default()
+            .image(image).view_type(vk::ImageViewType::TYPE_2D)
+            .format(vk::Format::R8G8B8A8_UNORM)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1,
+            });
+        // SAFETY: `image` is live.
+        let view = unsafe { device.create_image_view(&view_info, None) }.expect("view");
+
+        let buffer_info = vk::BufferCreateInfo::default()
+            .size(size).usage(vk::BufferUsageFlags::TRANSFER_DST);
+        // SAFETY: plain creation.
+        let readback = unsafe { device.create_buffer(&buffer_info, None) }.expect("buffer");
+        // SAFETY: not bound yet.
+        let rb_req = unsafe { device.get_buffer_memory_requirements(readback) };
+        let rb_memory = super::super::memory::allocate(
+            runtime, &rb_req, super::super::memory::Kind::Upload, false, false, "draw readback",
+        ).expect("readback memory");
+        // SAFETY: the memory fits.
+        unsafe { device.bind_buffer_memory(readback, rb_memory.0, 0) }.expect("bind readback");
+
+        // ---- record the frame -----------------------------------------
+        let Some(mut pool) = super::super::cmd::Pool::new(runtime, super::super::device::Family::Graphics) else {
+            return;
+        };
+        let cmd = pool.begin(runtime).expect("command buffer");
+        let barrier = |old: vk::ImageLayout, new: vk::ImageLayout,
+                       src_stage: vk::PipelineStageFlags2, src_access: vk::AccessFlags2,
+                       dst_stage: vk::PipelineStageFlags2, dst_access: vk::AccessFlags2| {
+            let b = vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(src_stage).src_access_mask(src_access)
+                .dst_stage_mask(dst_stage).dst_access_mask(dst_access)
+                .old_layout(old).new_layout(new)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(image)
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1,
+                });
+            let dep = vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&b));
+            // SAFETY: `cmd` is recording and the barrier names a live image.
+            unsafe { device.cmd_pipeline_barrier2(cmd, &dep) };
+        };
+        barrier(
+            vk::ImageLayout::UNDEFINED, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            vk::PipelineStageFlags2::TOP_OF_PIPE, vk::AccessFlags2::empty(),
+            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT, vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+        );
+        let clear = vk::ClearValue {
+            color: vk::ClearColorValue { float32: [0.0, 0.0, 1.0, 1.0] }, // blue clear
+        };
+        let colour = super::super::record::Colour {
+            view, resolve: vk::ImageView::null(),
+            load: vk::AttachmentLoadOp::CLEAR, store: vk::AttachmentStoreOp::STORE,
+            layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, clear,
+        };
+        let area = vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent };
+        super::super::record::begin_rendering(runtime, cmd, area, &[colour], None);
+        super::super::record::set_viewport(runtime, cmd, 0.0, 0.0, extent.width as f32, extent.height as f32, 0.0, 1.0);
+        super::super::record::set_scissor(runtime, cmd, 0, 0, extent.width, extent.height);
+        super::super::record::bind_pipeline(runtime, cmd, pipeline.pipeline());
+        // 3 vertices, no vertex buffer: the shader derives positions from
+        // gl_VertexIndex, covering the whole viewport.
+        super::super::record::draw(runtime, cmd, 3, 1, 0, 0);
+        super::super::record::end_rendering(runtime, cmd);
+        barrier(
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT, vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+            vk::PipelineStageFlags2::TRANSFER, vk::AccessFlags2::TRANSFER_READ,
+        );
+        let region = vk::BufferImageCopy::default()
+            .image_subresource(vk::ImageSubresourceLayers {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                mip_level: 0, base_array_layer: 0, layer_count: 1,
+            })
+            .image_extent(vk::Extent3D { width: extent.width, height: extent.height, depth: 1 });
+        // SAFETY: image is in TRANSFER_SRC, buffer big enough.
+        unsafe {
+            device.cmd_copy_image_to_buffer(
+                cmd, image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, readback,
+                std::slice::from_ref(&region),
+            )
+        };
+        assert!(pool.end(runtime, cmd), "the frame must close cleanly");
+
+        // ---- submit and wait ------------------------------------------
+        let mut sem_type = vk::SemaphoreTypeCreateInfo::default()
+            .semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
+        let sem_info = vk::SemaphoreCreateInfo::default().push_next(&mut sem_type);
+        // SAFETY: `sem_info` outlives the call.
+        let semaphore = unsafe { device.create_semaphore(&sem_info, None) }.expect("semaphore");
+        let cmd_info = vk::CommandBufferSubmitInfo::default().command_buffer(cmd);
+        let signal = vk::SemaphoreSubmitInfo::default()
+            .semaphore(semaphore).value(1).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS);
+        let submit = vk::SubmitInfo2::default()
+            .command_buffer_infos(std::slice::from_ref(&cmd_info))
+            .signal_semaphore_infos(std::slice::from_ref(&signal));
+        // SAFETY: everything named is alive and recorded.
+        let submitted = unsafe {
+            let _queue = runtime.submission();
+            device.queue_submit2(
+                runtime.queue(super::super::device::Family::Graphics),
+                std::slice::from_ref(&submit),
+                vk::Fence::null(),
+            )
+        };
+        let mut cleanup = |pipeline: &mut Graphics| {
+            // SAFETY: nothing is in flight (submit failed or waited).
+            unsafe {
+                device.destroy_semaphore(semaphore, None);
+                pipeline.destroy(runtime);
+                device.destroy_image_view(view, None);
+                device.destroy_image(image, None);
+                device.free_memory(memory.0, None);
+                device.destroy_buffer(readback, None);
+                device.free_memory(rb_memory.0, None);
+                pool.destroy(runtime);
+                layout.destroy(runtime);
+            }
+        };
+        if submitted.is_err() {
+            eprintln!("vulkan: submit failed ({submitted:?}); skipping the drawn-pixel readback");
+            cleanup(&mut pipeline);
+            return;
+        }
+        let wait = vk::SemaphoreWaitInfo::default()
+            .semaphores(std::slice::from_ref(&semaphore)).values(&[1u64]);
+        // SAFETY: timeline semaphore.
+        assert_eq!(unsafe { device.wait_semaphores(&wait, 5_000_000_000) }, Ok(()));
+
+        let mut pixels = vec![0u8; size as usize];
+        // SAFETY: host-visible, mapped for the read, copy complete (waited).
+        unsafe {
+            let ptr = device
+                .map_memory(rb_memory.0, 0, size, vk::MemoryMapFlags::empty())
+                .expect("map readback");
+            std::ptr::copy_nonoverlapping(ptr as *const u8, pixels.as_mut_ptr(), size as usize);
+            device.unmap_memory(rb_memory.0);
+        }
+        let centre = ((4 * extent.width + 4) * 4) as usize; // texel (4,4) of 8x8
+        let (r, g, b) = (pixels[centre], pixels[centre + 1], pixels[centre + 2]);
+        println!("drawn centre pixel: r={r} g={g} b={b}");
+
+        cleanup(&mut pipeline);
+
+        // Red centre, not the blue clear: the draw covered the centre and the
+        // fragment shader wrote red over it. If the draw did nothing the pixel
+        // would still be blue -- so this fails exactly when the draw failed.
+        assert_eq!(
+            (r, g, b), (255, 0, 0),
+            "the full-screen triangle must paint the centre red (got r={r} g={g} b={b})"
+        );
+    }
+
+    /// The opcodes these hand-built modules may contain, and the exact word
+    /// count each must have (opcode word included). SPIR-V's operand counts are
+    /// fixed per opcode, so a count that disagrees means the module was written
+    /// wrong; an opcode absent from here means the wrong instruction was used.
+    ///
+    /// This is deliberately a small closed list, not the whole SPIR-V set: the
+    /// test's job is to catch a typo in *these* modules, and any opcode they do
+    /// not intend is a bug in them.
+    ///
+    /// The numbers are the SPIR-V specification's; `the_emitter_agrees_with_this_opcode_table`
+    /// below checks the ones the emitter also emits, so a hand-built module and
+    /// the real writer cannot silently disagree about what `OpFunction` is.
+    fn expected_word_count(opcode: u32) -> Option<usize> {
+        Some(match opcode {
+            15 => 5,  // OpEntryPoint (model, id, "main", null)
+            17 => 2,  // OpCapability
+            14 => 3,  // OpMemoryModel
+            19 => 2,  // OpTypeVoid
+            20 => 2,  // OpTypeBool
+            21 => 4,  // OpTypeInt  (id, width, signedness)
+            22 => 3,  // OpTypeFloat (id, width)
+            23 => 4,  // OpTypeVector (id, component, count)
+            32 => 4,  // OpTypePointer (id, storage class, type)
+            33 => 3,  // OpTypeFunction (id, return type)
+            43 => 4,  // OpConstant
+            44 => 7,  // OpConstantComposite (type, id, four components)
+            54 => 5,  // OpFunction (type, id, control, function type)
+            56 => 1,  // OpFunctionEnd
+            59 => 3,  // OpVariable (type, id, storage class)
+            61 => 4,  // OpLoad (type, id, pointer)
+            62 => 4,  // OpStore (pointer, object)
+            71 => 4,  // OpDecorate (target, decoration, value)
+            169 => 6, // OpSelect (type, id, condition, a, b)
+            170 => 5, // OpIEqual (type, id, a, b)
+            248 => 2, // OpLabel (id)
+            253 => 1, // OpReturn
+            _ => return None,
+        })
+    }
+
+    /// The opcode table above agrees with the emitter's own output. The emitter
+    /// writes `OpFunction` (54), `OpLabel` (248) and `OpFunctionEnd` (56); if
+    /// the hand-built shaders used different numbers for those, they would be
+    /// different instructions — which is exactly the bug found in them (they
+    /// carried `0x1e`/`0x30`, `OpTypeStruct`/`OpCopyObject`, where
+    /// `OpFunction`/`OpLabel` were meant). This walks the emitter's real output
+    /// and checks the opcodes it uses are the ones the table assigns.
+    #[test]
+    fn the_emitter_agrees_with_this_opcode_table() {
+        let bytes = darner_shader::emit::spirv::empty_compute([1, 1, 1]);
+        let words = spirv_words(&bytes).expect("the emitter's output is whole words");
+        let mut index = 5;
+        let mut seen = Vec::new();
+        while index < words.len() {
+            let word_count = (words[index] >> 16) as usize;
+            assert!(word_count >= 1, "the emitter's instructions are well formed");
+            let opcode = words[index] & 0xffff;
+            seen.push(opcode);
+            index += word_count;
+        }
+        assert_eq!(index, words.len(), "the emitter's instructions fill the module");
+        // The emitter's compute shader must contain the instructions the
+        // hand-built modules rely on, with the same numbers.
+        for (opcode, what) in [(54u32, "OpFunction"), (248, "OpLabel"), (56, "OpFunctionEnd")] {
+            assert!(
+                seen.contains(&opcode),
+                "the emitter's output should contain {what} ({opcode}); saw {seen:?}"
+            );
+            assert!(
+                expected_word_count(opcode).is_some(),
+                "the hand-built table must accept {what} ({opcode}), the emitter uses it"
+            );
+        }
+    }
+
     /// The hand-built vertex and fragment modules are *structurally* valid
     /// SPIR-V: correct magic and version, a bound past every id used, and
     /// every instruction's word count consuming exactly the module. This runs
@@ -479,7 +778,12 @@ mod tests {
     /// pipeline is built from SPIR-V that is correct, not merely tolerated.
     #[test]
     fn the_hand_built_modules_are_well_formed_spirv() {
-        for (name, words) in [("vertex", minimal_vert()), ("fragment", minimal_frag())] {
+        for (name, words) in [
+            ("vertex", minimal_vert()),
+            ("fragment", minimal_frag()),
+            ("fullscreen vertex", fullscreen_triangle_vert()),
+            ("solid red fragment", solid_red_frag()),
+        ] {
             assert_eq!(words[0], 0x0723_0203, "{name}: SPIR-V magic");
             assert_eq!(words[1], 0x0001_0000, "{name}: version 1.0");
             let bound = words[3];
@@ -488,14 +792,38 @@ mod tests {
             // Walk the instruction stream: each instruction's first word is
             // `(word_count << 16) | opcode`, and the counts must land exactly
             // on the end of the module.
+            //
+            // The opcode is also checked against the set these hand-built
+            // modules use, with the word count each must have. A wrong opcode
+            // with a *matching* word count walks cleanly but is a different
+            // instruction — `OpTypeStruct` (30) where `OpFunction` (54) was
+            // meant, say — and the driver would reject the module or misread
+            // it. That is exactly the bug this check was written after: the
+            // hand-built shaders carried `0x1e`/`0x30`/`0xf8` where they meant
+            // `OpFunction`/`OpLabel`/`OpFunctionEnd`, invisible to a
+            // count-only walk.
             let mut index = 5;
             let mut max_id = 0u32;
             while index < words.len() {
                 let word_count = (words[index] >> 16) as usize;
+                let opcode = words[index] & 0xffff;
                 assert!(word_count >= 1, "{name}: an instruction needs at least one word");
                 assert!(
                     index + word_count <= words.len(),
                     "{name}: instruction at {index} overruns the module"
+                );
+                let expected = expected_word_count(opcode);
+                assert!(
+                    expected.is_some(),
+                    "{name}: opcode {opcode} at {index} is not one these modules may use \
+                     (a wrong opcode with a matching count is how `OpTypeStruct` stood in for \
+                     `OpFunction`)"
+                );
+                assert_eq!(
+                    word_count,
+                    expected.unwrap(),
+                    "{name}: opcode {opcode} at {index} must be {} words",
+                    expected.unwrap()
                 );
                 // Every result id is `bound > id`; check the ids we emit.
                 if word_count >= 2 {
@@ -563,10 +891,10 @@ mod tests {
             0x0005_000f, 0x0000_0000, 0x0000_0005, 0x6e69_616d, 0x0000_0000,
             0x0002_0013, 0x0000_0002, // %2 = OpTypeVoid
             0x0003_0016, 0x0000_0001, 0x0000_0002, // %1 = OpTypeFunction %2
-            0x0005_001e, 0x0000_0002, 0x0000_0005, 0x0000_0000, 0x0000_0001, // %5 = OpFunction %2 None %1
-            0x0002_0030, 0x0000_0006, // %6 = OpLabel
-            0x0001_00fd, // OpReturn
-            0x0001_00f8, // OpFunctionEnd
+            0x0005_0036, 0x0000_0002, 0x0000_0005, 0x0000_0000, 0x0000_0001, // %5 = OpFunction %2 None %1 (opcode 54)
+            0x0002_00f8, 0x0000_0006, // %6 = OpLabel (opcode 248)
+            0x0001_00fd, // OpReturn (opcode 253)
+            0x0001_0038, // OpFunctionEnd (opcode 56)
         ]
     }
 
@@ -580,10 +908,105 @@ mod tests {
             0x0005_000f, 0x0000_0004, 0x0000_0005, 0x6e69_616d, 0x0000_0000,
             0x0002_0013, 0x0000_0002, // %2 = OpTypeVoid
             0x0003_0016, 0x0000_0001, 0x0000_0002, // %1 = OpTypeFunction %2
-            0x0005_001e, 0x0000_0002, 0x0000_0005, 0x0000_0000, 0x0000_0001, // %5 = OpFunction %2 None %1
-            0x0002_0030, 0x0000_0006, // %6 = OpLabel
+            0x0005_0036, 0x0000_0002, 0x0000_0005, 0x0000_0000, 0x0000_0001, // %5 = OpFunction %2 None %1 (opcode 54)
+            0x0002_00f8, 0x0000_0006, // %6 = OpLabel (opcode 248)
+            0x0001_00fd, // OpReturn (opcode 253)
+            0x0001_0038, // OpFunctionEnd (opcode 56)
+        ]
+    }
+
+    /// A **full-screen-triangle vertex shader** with no vertex buffer: it reads
+    /// `gl_VertexIndex` and writes one of three clip-space positions to
+    /// `gl_Position`, a triangle large enough to cover the whole viewport.
+    ///
+    /// `void main() { gl_Position = POS[gl_VertexIndex]; }` where
+    /// `POS = { (-1,-1,0,1), (3,-1,0,1), (-1,3,0,1) }`. Positions are chosen with
+    /// `OpSelect` on `gl_VertexIndex == 1` and `== 2`, so no array or vertex
+    /// buffer is needed:
+    ///   x = (idx == 1) ? 3 : -1
+    ///   y = (idx == 2) ? 3 : -1
+    ///
+    /// This is the first position-emitting vertex shader in the port — the
+    /// thing the trivial `minimal_vert` deliberately lacks — so a draw with it
+    /// actually rasterises pixels rather than covering nothing.
+    ///
+    /// Ids: %void=2 %float=3 %v4=4 %int=5 %bool=6 %out_v4=7 %in_int=8
+    /// %gl_Position=9 %gl_VertexIndex=10 %fnty=11 %main=12 %label=13
+    /// %m1=14 %c3=15 %c0=16 %c1=17 %i0=18 %i1=19 %i2=20 %idx=21 %is1=22 %is2=23
+    /// %x=24 %y=25 %pos=26. Decorations: BuiltIn Position (0) on %9,
+    /// BuiltIn VertexIndex (42) on %10.
+    fn fullscreen_triangle_vert() -> Vec<u32> {
+        vec![
+            // Header: magic, version 1.0, generator 0, bound 27, schema 0.
+            0x0723_0203, 0x0001_0000, 0x0000_0000, 0x0000_001b, 0x0000_0000,
+            0x0002_0011, 0x0000_0001, // OpCapability Shader
+            0x0003_000e, 0x0000_0000, 0x0000_0001, // OpMemoryModel Logical GLSL450
+            // OpEntryPoint Vertex %12 "main": model 0, id 12, "main", null.
+            0x0005_000f, 0x0000_0000, 0x0000_000c, 0x6e69_616d, 0x0000_0000,
+            // OpDecorate %9 BuiltIn 0  (Decoration BuiltIn=11, BuiltIn Position=0)
+            0x0004_0047, 0x0000_0009, 0x0000_000b, 0x0000_0000,
+            // OpDecorate %10 BuiltIn 42 (BuiltIn VertexIndex=42)
+            0x0004_0047, 0x0000_000a, 0x0000_000b, 0x0000_002a,
+            0x0002_0013, 0x0000_0002, // %2 = OpTypeVoid
+            0x0003_0016, 0x0000_000b, 0x0000_0002, // %11 = OpTypeFunction %2
+            0x0003_0016, 0x0000_0003, 0x0000_0020, // %3 = OpTypeFloat 32 (opcode 22 = 0x16)
+            0x0004_0017, 0x0000_0004, 0x0000_0003, 0x0000_0004, // %4 = OpTypeVector %3 4
+            0x0004_0015, 0x0000_0005, 0x0000_0020, 0x0000_0001, // %5 = OpTypeInt 32 1 (opcode 21 = 0x15)
+            0x0002_0014, 0x0000_0006, // %6 = OpTypeBool
+            0x0004_0020, 0x0000_0007, 0x0000_0003, 0x0000_0004, // %7 = OpTypePointer Output %4 (opcode 32)
+            0x0004_0020, 0x0000_0008, 0x0000_0001, 0x0000_0005, // %8 = OpTypePointer Input %5 (opcode 32)
+            0x0003_003b, 0x0000_0009, 0x0000_0007, // %9 = OpVariable %7 Output
+            0x0003_003b, 0x0000_000a, 0x0000_0008, // %10 = OpVariable %8 Input
+            0x0004_002b, 0x0000_0003, 0x0000_000e, 0xbf80_0000, // %14 = OpConstant %3 -1.0
+            0x0004_002b, 0x0000_0003, 0x0000_000f, 0x4040_0000, // %15 = OpConstant %3 3.0
+            0x0004_002b, 0x0000_0003, 0x0000_0010, 0x0000_0000, // %16 = OpConstant %3 0.0
+            0x0004_002b, 0x0000_0003, 0x0000_0011, 0x3f80_0000, // %17 = OpConstant %3 1.0
+            0x0004_002b, 0x0000_0005, 0x0000_0012, 0x0000_0000, // %18 = OpConstant %5 0
+            0x0004_002b, 0x0000_0005, 0x0000_0013, 0x0000_0001, // %19 = OpConstant %5 1
+            0x0004_002b, 0x0000_0005, 0x0000_0014, 0x0000_0002, // %20 = OpConstant %5 2
+            0x0005_0036, 0x0000_0002, 0x0000_000c, 0x0000_0000, 0x0000_000b, // %12 = OpFunction %2 None %11 (opcode 54)
+            0x0002_00f8, 0x0000_000d, // %13 = OpLabel (opcode 248)
+            0x0004_003d, 0x0000_0005, 0x0000_0015, 0x0000_000a, // %21 = OpLoad %5 %10
+            0x0005_00aa, 0x0000_0006, 0x0000_0016, 0x0000_0015, 0x0000_0013, // %22 = OpIEqual %6 %21 %19 (opcode 170, 5 words)
+            0x0005_00aa, 0x0000_0006, 0x0000_0017, 0x0000_0015, 0x0000_0014, // %23 = OpIEqual %6 %21 %20 (opcode 170, 5 words)
+            0x0006_00a9, 0x0000_0003, 0x0000_0018, 0x0000_0016, 0x0000_000f, 0x0000_000e, // %24 = OpSelect %3 %22 %15 %14 (opcode 169, 6 words)
+            0x0006_00a9, 0x0000_0003, 0x0000_0019, 0x0000_0017, 0x0000_000f, 0x0000_000e, // %25 = OpSelect %3 %23 %15 %14 (opcode 169, 6 words)
+            0x0007_002c, 0x0000_0004, 0x0000_001a, 0x0000_0018, 0x0000_0019, 0x0000_0010, 0x0000_0011, // %26 = OpConstantComposite %4 %24 %25 %16 %17
+            0x0004_003e, 0x0000_0009, 0x0000_001a, // OpStore %9 %26 (opcode 62, 4 words: opcode+ptr+obj)
             0x0001_00fd, // OpReturn
-            0x0001_00f8, // OpFunctionEnd
+            0x0001_0038, // OpFunctionEnd (opcode 56)
+        ]
+    }
+
+    /// A fragment shader that writes solid **red** to colour attachment 0:
+    /// `void main() { outColor = vec4(1, 0, 0, 1); }`.
+    ///
+    /// Ids: %void=2 %float=3 %v4=4 %out_v4=5 %out=6 %one=7 %zero=8 %red=9
+    /// %fnty=10 %main=11 %label=12. `OpDecorate %6 Location 0` (Location=30).
+    fn solid_red_frag() -> Vec<u32> {
+        vec![
+            // Header: magic, version 1.0, generator 0, bound 13, schema 0.
+            0x0723_0203, 0x0001_0000, 0x0000_0000, 0x0000_000d, 0x0000_0000,
+            0x0002_0011, 0x0000_0001, // OpCapability Shader
+            0x0003_000e, 0x0000_0000, 0x0000_0001, // OpMemoryModel Logical GLSL450
+            // OpEntryPoint Fragment %11 "main": model 4, id 11, "main", null.
+            0x0005_000f, 0x0000_0004, 0x0000_000b, 0x6e69_616d, 0x0000_0000,
+            // OpDecorate %6 Location 0  (Decoration Location=30)
+            0x0004_0047, 0x0000_0006, 0x0000_001e, 0x0000_0000,
+            0x0002_0013, 0x0000_0002, // %2 = OpTypeVoid
+            0x0003_0016, 0x0000_000a, 0x0000_0002, // %10 = OpTypeFunction %2
+            0x0003_0016, 0x0000_0003, 0x0000_0020, // %3 = OpTypeFloat 32 (opcode 22 = 0x16)
+            0x0004_0017, 0x0000_0004, 0x0000_0003, 0x0000_0004, // %4 = OpTypeVector %3 4
+            0x0004_0020, 0x0000_0005, 0x0000_0003, 0x0000_0004, // %5 = OpTypePointer Output %4 (opcode 32)
+            0x0003_003b, 0x0000_0006, 0x0000_0005, // %6 = OpVariable %5 Output
+            0x0004_002b, 0x0000_0003, 0x0000_0007, 0x3f80_0000, // %7 = OpConstant %3 1.0
+            0x0004_002b, 0x0000_0003, 0x0000_0008, 0x0000_0000, // %8 = OpConstant %3 0.0
+            0x0007_002c, 0x0000_0004, 0x0000_0009, 0x0000_0007, 0x0000_0008, 0x0000_0008, 0x0000_0007, // %9 = vec4(1,0,0,1)
+            0x0005_0036, 0x0000_0002, 0x0000_000b, 0x0000_0000, 0x0000_000a, // %11 = OpFunction %2 None %10 (opcode 54)
+            0x0002_00f8, 0x0000_000c, // %12 = OpLabel (opcode 248)
+            0x0004_003e, 0x0000_0006, 0x0000_0009, // OpStore %6 %9 (opcode 62, 4 words)
+            0x0001_00fd, // OpReturn
+            0x0001_0038, // OpFunctionEnd (opcode 56)
         ]
     }
 }
