@@ -219,3 +219,122 @@ pub fn user_data_to_uav_compute(threads: [u32; 3]) -> Vec<u8> {
     write(&m.view(), &flow, Stage::Compute { threads })
         .expect("a user-data-reading compute shader always writes")
 }
+
+/// A compute module that reads a dword from a root SRV (`t0 space1`) and writes
+/// it to a root UAV: `u0[0] = s0[0]`.
+///
+/// This proves the read path the same way the others prove theirs: the root-SRV
+/// handle decodes to a `StorageBuffer`, the `rawBufferLoad.f32` reads the first
+/// dword through an access chain, and the value is stored through the UAV. The
+/// host fills the SRV with a known value; the shader copies it.
+pub fn root_srv_to_uav_compute(threads: [u32; 3]) -> Vec<u8> {
+    use crate::emit::bitcode::{Attr, Cast, Module, Term};
+    use crate::emit::spirv::writer::{write, Stage};
+    use crate::ir::{Block, Exit, Program};
+
+    let mut s = crate::emit::shader::Shader::new(false);
+    let b = s.entry;
+    let srv = s.root_srv_handle(0);
+    let uav = s.root_uav_handle(0);
+    let zero = s.m.i32(0);
+    let undef = s.m.undef(s.t.i32);
+    let mask = s.m.i8(1);
+    let align = s.m.i32(4);
+    // Read the first f32 of the SRV; element 0 of the 5-word result.
+    let r = s.op(
+        b,
+        "rawBufferLoad.f32",
+        Attr::ReadOnly,
+        s.t.res_ret,
+        139,
+        &[srv, zero, undef, mask, align],
+    );
+    let f = s.m.extract(b, r, 0);
+    // Bitcast to i32 so the UAV store writes the raw bits.
+    let bits = s.m.cast(b, Cast::Bitcast, f, s.t.i32);
+    let undef2 = s.m.undef(s.t.i32);
+    let all = s.m.i8(3);
+    s.op(
+        b,
+        "rawBufferStore.i32",
+        Attr::NoUnwind,
+        s.t.void,
+        140,
+        &[uav, zero, undef2, bits, bits, bits, bits, all, align],
+    );
+    s.m.terminate(b, Term::Ret);
+
+    let m: Module = s.m;
+    let program = Program {
+        wave64: false,
+        vgprs: 4,
+        blocks: vec![Block {
+            offset: 0,
+            preds: Vec::new(),
+            phis: Vec::new(),
+            insts: Vec::new(),
+            exit: Exit::End,
+        }],
+        inputs: Vec::new(),
+    };
+    let flow = structure::structure(&program);
+    write(&m.view(), &flow, Stage::Compute { threads })
+        .expect("a root-SRV-reading compute shader always writes")
+}
+
+/// A compute module that reads a dword from a root CBV (`b1 space1`) and writes
+/// it to a root UAV: `u0[0] = cb0[0]`.
+///
+/// The root CBV is a `Uniform` block of `i32`; the load is the same
+/// `cbufferLoadLegacy.i32` lowering as the user-data block, but through a
+/// descriptor binding instead of push constants.
+pub fn root_cbv_to_uav_compute(threads: [u32; 3]) -> Vec<u8> {
+    use crate::emit::bitcode::{Attr, Module, Term};
+    use crate::emit::spirv::writer::{write, Stage};
+    use crate::ir::{Block, Exit, Program};
+
+    let mut s = crate::emit::shader::Shader::new(false);
+    let b = s.entry;
+    let cbv = s.root_cbv_handle(0);
+    let uav = s.root_uav_handle(0);
+    let row = s.m.i32(0);
+    let r = s.op(
+        b,
+        "cbufferLoadLegacy.i32",
+        Attr::ReadOnly,
+        s.t.cbuf_ret,
+        59,
+        &[cbv, row],
+    );
+    let d0 = s.m.extract(b, r, 0);
+    let zero = s.m.i32(0);
+    let undef = s.m.undef(s.t.i32);
+    let all = s.m.i8(3);
+    let align = s.m.i32(4);
+    s.op(
+        b,
+        "rawBufferStore.i32",
+        Attr::NoUnwind,
+        s.t.void,
+        140,
+        &[uav, zero, undef, d0, d0, d0, d0, all, align],
+    );
+    s.m.terminate(b, Term::Ret);
+
+    let m: Module = s.m;
+    let program = Program {
+        wave64: false,
+        vgprs: 4,
+        blocks: vec![Block {
+            offset: 0,
+            preds: Vec::new(),
+            phis: Vec::new(),
+            insts: Vec::new(),
+            exit: Exit::End,
+        }],
+        inputs: Vec::new(),
+    };
+    let flow = structure::structure(&program);
+    write(&m.view(), &flow, Stage::Compute { threads })
+        .expect("a root-CBV-reading compute shader always writes")
+}

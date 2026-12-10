@@ -530,3 +530,406 @@ fn user_data_dispatches_and_reads_back() {
     }
     println!("user-data pipeline: the push constant reached the shader and the UAV");
 }
+
+/// The root-SRV read path: a shader copies `s0[0]` to `u0[0]`. The host fills the
+/// SRV with a known bit pattern and reads it back from the UAV.
+///
+/// Two storage buffers in one dispatch, at set 1 binding 1024 (SRV) and 2048
+/// (UAV), prove the two base offsets do not collide and that the load lowering
+/// (access chain, `OpLoad`, bitcast, composite) matches what the store expects.
+#[test]
+fn root_srv_copy_dispatches_and_reads_back() {
+    let Some(runtime) = Runtime::get() else {
+        eprintln!("vulkan: no device on this machine, skipping");
+        return;
+    };
+    let device = runtime.device();
+    let spirv = darner_shader::emit::spirv::root_srv_to_uav_compute([1, 1, 1]);
+    // SAFETY: `spirv` is whole words; the slice borrows it.
+    let words: &[u32] =
+        unsafe { std::slice::from_raw_parts(spirv.as_ptr() as *const u32, spirv.len() / 4) };
+    let code = vk::ShaderModuleCreateInfo::default().code(words);
+    // SAFETY: `words` outlives the call, `device` is live.
+    let module = unsafe { device.create_shader_module(&code, None) }
+        .expect("vkCreateShaderModule accepted the root-SRV shader");
+
+    // Set 1 has two storage buffers: 1024 (SRV) and 2048 (UAV).
+    let srv_binding = vk::DescriptorSetLayoutBinding::default()
+        .binding(1024)
+        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+        .descriptor_count(1)
+        .stage_flags(vk::ShaderStageFlags::COMPUTE);
+    let uav_binding = vk::DescriptorSetLayoutBinding::default()
+        .binding(2048)
+        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+        .descriptor_count(1)
+        .stage_flags(vk::ShaderStageFlags::COMPUTE);
+    let set_bindings = [srv_binding, uav_binding];
+    let set_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&set_bindings);
+    // SAFETY: the info borrows `set_bindings`.
+    let set_layout = unsafe { device.create_descriptor_set_layout(&set_info, None) }
+        .expect("vkCreateDescriptorSetLayout");
+    let empty_info = vk::DescriptorSetLayoutCreateInfo::default();
+    // SAFETY: an empty layout is valid.
+    let set0 = unsafe { device.create_descriptor_set_layout(&empty_info, None) }
+        .expect("vkCreateDescriptorSetLayout");
+    let set_layouts = [set0, set_layout];
+    let pl_info = vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts);
+    // SAFETY: the layouts are live.
+    let layout = unsafe { device.create_pipeline_layout(&pl_info, None) }
+        .expect("vkCreatePipelineLayout");
+
+    let entry = std::ffi::CString::new("main").unwrap();
+    let stage = vk::PipelineShaderStageCreateInfo::default()
+        .stage(vk::ShaderStageFlags::COMPUTE)
+        .module(module)
+        .name(&entry);
+    let info = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout);
+    // SAFETY: `info` names a live module and layout.
+    let pipeline = unsafe {
+        device.create_compute_pipelines(vk::PipelineCache::null(), &[info], None)
+    }
+    .expect("the driver compiled the root-SRV shader")
+    .remove(0);
+    println!("root-SRV pipeline: compiled by {}", runtime_name(runtime));
+
+    // Two host-visible storage buffers.
+    let buf_size = 16u64;
+    let make_buf = |name: &str| {
+        let buf_info = vk::BufferCreateInfo::default()
+            .size(buf_size)
+            .usage(vk::BufferUsageFlags::STORAGE_BUFFER)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        // SAFETY: a plain buffer create.
+        let buffer = unsafe { device.create_buffer(&buf_info, None) }.expect("vkCreateBuffer");
+        // SAFETY: just created.
+        let req = unsafe { device.get_buffer_memory_requirements(buffer) };
+        let (memory, _) = super::memory::allocate(runtime, &req, super::memory::Kind::Upload, false, false, name)
+            .expect("upload allocation");
+        // SAFETY: `buffer` needs `memory` at offset 0.
+        unsafe { device.bind_buffer_memory(buffer, memory, 0) }.expect("vkBindBufferMemory");
+        // SAFETY: mapping the whole allocation.
+        let ptr = unsafe { device.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) }
+            .expect("vkMapMemory") as *mut u8;
+        (buffer, memory, ptr)
+    };
+    let (srv_buf, srv_mem, srv_ptr) = make_buf("root-srv");
+    let (uav_buf, uav_mem, uav_ptr) = make_buf("root-uav");
+    // Fill the SRV with a known bit pattern; zero the UAV.
+    // SAFETY: both pointers map at least `buf_size` bytes.
+    unsafe {
+        std::ptr::write_bytes(uav_ptr, 0, buf_size as usize);
+        std::ptr::write_volatile(srv_ptr as *mut u32, 0x0000_c2a0);
+    }
+
+    // The descriptor set with both buffers.
+    let pool_size = [vk::DescriptorPoolSize::default()
+        .ty(vk::DescriptorType::STORAGE_BUFFER)
+        .descriptor_count(2)];
+    let pool_info = vk::DescriptorPoolCreateInfo::default().pool_sizes(&pool_size).max_sets(1);
+    // SAFETY: the pool info borrows `pool_size`.
+    let pool = unsafe { device.create_descriptor_pool(&pool_info, None) }.expect("vkCreateDescriptorPool");
+    let set_layouts = [set_layout];
+    let set_alloc = vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&set_layouts);
+    // SAFETY: the pool and layout are live.
+    let set = unsafe { device.allocate_descriptor_sets(&set_alloc) }.expect("vkAllocateDescriptorSets")[0];
+    let srv_write = vk::DescriptorBufferInfo::default().buffer(srv_buf).offset(0).range(buf_size);
+    let uav_write = vk::DescriptorBufferInfo::default().buffer(uav_buf).offset(0).range(buf_size);
+    let srv_writes = [srv_write];
+    let uav_writes = [uav_write];
+    let writes = [
+        vk::WriteDescriptorSet::default()
+            .dst_set(set)
+            .dst_binding(1024)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .buffer_info(&srv_writes),
+        vk::WriteDescriptorSet::default()
+            .dst_set(set)
+            .dst_binding(2048)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .buffer_info(&uav_writes),
+    ];
+    // SAFETY: the writes borrow the buffer infos, which outlive them.
+    unsafe { device.update_descriptor_sets(&writes, &[]) };
+
+    let pool_create = vk::CommandPoolCreateInfo::default()
+        .queue_family_index(runtime.family_index(super::device::Family::Graphics))
+        .flags(vk::CommandPoolCreateFlags::TRANSIENT);
+    // SAFETY: the family index came from the device.
+    let cmd_pool = unsafe { device.create_command_pool(&pool_create, None) }.expect("vkCreateCommandPool");
+    let cb_alloc = vk::CommandBufferAllocateInfo::default()
+        .command_pool(cmd_pool)
+        .level(vk::CommandBufferLevel::PRIMARY)
+        .command_buffer_count(1);
+    // SAFETY: the pool is alive.
+    let cb = unsafe { device.allocate_command_buffers(&cb_alloc) }.expect("allocate")[0];
+    let begin = vk::CommandBufferBeginInfo::default()
+        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+    // SAFETY: the command buffer was just allocated.
+    unsafe { device.begin_command_buffer(cb, &begin) }.expect("begin");
+    // SAFETY: `cb` is recording; the pipeline, layout and set are live.
+    unsafe {
+        device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);
+        device.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, layout, 1, &[set], &[]);
+        device.cmd_dispatch(cb, 1, 1, 1);
+    }
+    // SAFETY: begun above.
+    unsafe { device.end_command_buffer(cb) }.expect("end");
+
+    let mut sem_type = vk::SemaphoreTypeCreateInfo::default()
+        .semaphore_type(vk::SemaphoreType::TIMELINE)
+        .initial_value(0);
+    let sem_create = vk::SemaphoreCreateInfo::default().push_next(&mut sem_type);
+    // SAFETY: `sem_create` outlives the call.
+    let semaphore = unsafe { device.create_semaphore(&sem_create, None) }.expect("semaphore");
+    let cmd_info = vk::CommandBufferSubmitInfo::default().command_buffer(cb);
+    let signal = vk::SemaphoreSubmitInfo::default()
+        .semaphore(semaphore)
+        .value(1)
+        .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS);
+    let submit = vk::SubmitInfo2::default()
+        .command_buffer_infos(std::slice::from_ref(&cmd_info))
+        .signal_semaphore_infos(std::slice::from_ref(&signal));
+    // SAFETY: everything named is alive and recorded; the guard makes the queue
+    // exclusive.
+    unsafe {
+        let _queue = runtime.submission();
+        device.queue_submit2(
+            runtime.queue(super::device::Family::Graphics),
+            std::slice::from_ref(&submit),
+            vk::Fence::null(),
+        )
+    }
+    .expect("vkQueueSubmit2");
+    let wait = vk::SemaphoreWaitInfo::default()
+        .semaphores(std::slice::from_ref(&semaphore))
+        .values(&[1u64]);
+    // SAFETY: a timeline semaphore.
+    let waited = unsafe { device.wait_semaphores(&wait, 5_000_000_000) };
+    assert_eq!(waited, Ok(()), "the dispatch should finish within 5 s");
+
+    // SAFETY: `uav_ptr` maps the UAV's memory.
+    let got = unsafe { std::ptr::read_volatile(uav_ptr as *const u32) };
+    println!("root-SRV readback: dword 0 = {got:#x} (expected 0xc2a0)");
+    assert_eq!(got, 0x0000_c2a0, "the shader copied the SRV dword to the UAV");
+
+    // SAFETY: nothing is using these any more.
+    unsafe {
+        device.unmap_memory(srv_mem);
+        device.unmap_memory(uav_mem);
+        device.destroy_semaphore(semaphore, None);
+        device.destroy_command_pool(cmd_pool, None);
+        device.destroy_buffer(srv_buf, None);
+        device.destroy_buffer(uav_buf, None);
+        device.free_memory(srv_mem, None);
+        device.free_memory(uav_mem, None);
+        device.destroy_descriptor_pool(pool, None);
+        device.destroy_pipeline(pipeline, None);
+        device.destroy_pipeline_layout(layout, None);
+        device.destroy_descriptor_set_layout(set_layout, None);
+        device.destroy_descriptor_set_layout(set0, None);
+        device.destroy_shader_module(module, None);
+    }
+    println!("root-SRV pipeline: the shader read through the SRV binding and wrote the UAV");
+}
+
+/// The root-CBV path: a shader copies `cb0[0]` to `u0[0]`.
+///
+/// Set 1 binding 0 is the CBV and 2048 the UAV. A `Uniform` block with a runtime
+/// array is decorated `BufferBlock`, which in Vulkan terms is a *storage*
+/// buffer, so both bindings are `STORAGE_BUFFER`. This proves the CBV lowering
+/// and that set 1 binding 0 does not collide with the SRV/UAV bases.
+#[test]
+fn root_cbv_copy_dispatches_and_reads_back() {
+    let Some(runtime) = Runtime::get() else {
+        eprintln!("vulkan: no device on this machine, skipping");
+        return;
+    };
+    let device = runtime.device();
+    let spirv = darner_shader::emit::spirv::root_cbv_to_uav_compute([1, 1, 1]);
+    // SAFETY: `spirv` is whole words; the slice borrows it.
+    let words: &[u32] =
+        unsafe { std::slice::from_raw_parts(spirv.as_ptr() as *const u32, spirv.len() / 4) };
+    let code = vk::ShaderModuleCreateInfo::default().code(words);
+    // SAFETY: `words` outlives the call, `device` is live.
+    let module = unsafe { device.create_shader_module(&code, None) }
+        .expect("vkCreateShaderModule accepted the root-CBV shader");
+
+    // Set 1: binding 0 is the CBV, 2048 the UAV. A `Uniform` block with a
+    // runtime array is decorated `BufferBlock`, which is a *storage* buffer in
+    // Vulkan terms, so it binds as `STORAGE_BUFFER`, not `UNIFORM_BUFFER`.
+    let cbv_binding = vk::DescriptorSetLayoutBinding::default()
+        .binding(0)
+        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+        .descriptor_count(1)
+        .stage_flags(vk::ShaderStageFlags::COMPUTE);
+    let uav_binding = vk::DescriptorSetLayoutBinding::default()
+        .binding(2048)
+        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+        .descriptor_count(1)
+        .stage_flags(vk::ShaderStageFlags::COMPUTE);
+    let set_bindings = [cbv_binding, uav_binding];
+    let set_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&set_bindings);
+    // SAFETY: the info borrows `set_bindings`.
+    let set_layout = unsafe { device.create_descriptor_set_layout(&set_info, None) }
+        .expect("vkCreateDescriptorSetLayout");
+    let empty_info = vk::DescriptorSetLayoutCreateInfo::default();
+    // SAFETY: an empty layout is valid.
+    let set0 = unsafe { device.create_descriptor_set_layout(&empty_info, None) }
+        .expect("vkCreateDescriptorSetLayout");
+    let set_layouts = [set0, set_layout];
+    let pl_info = vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts);
+    // SAFETY: the layouts are live.
+    let layout = unsafe { device.create_pipeline_layout(&pl_info, None) }
+        .expect("vkCreatePipelineLayout");
+
+    let entry = std::ffi::CString::new("main").unwrap();
+    let stage = vk::PipelineShaderStageCreateInfo::default()
+        .stage(vk::ShaderStageFlags::COMPUTE)
+        .module(module)
+        .name(&entry);
+    let info = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout);
+    // SAFETY: `info` names a live module and layout.
+    let pipeline = unsafe {
+        device.create_compute_pipelines(vk::PipelineCache::null(), &[info], None)
+    }
+    .expect("the driver compiled the root-CBV shader")
+    .remove(0);
+    println!("root-CBV pipeline: compiled by {}", runtime_name(runtime));
+
+    let buf_size = 16u64;
+    let make_buf = |name: &str| {
+        let buf_info = vk::BufferCreateInfo::default()
+            .size(buf_size)
+            .usage(vk::BufferUsageFlags::STORAGE_BUFFER)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        // SAFETY: a plain buffer create.
+        let buffer = unsafe { device.create_buffer(&buf_info, None) }.expect("vkCreateBuffer");
+        // SAFETY: just created.
+        let req = unsafe { device.get_buffer_memory_requirements(buffer) };
+        let (memory, _) = super::memory::allocate(runtime, &req, super::memory::Kind::Upload, false, false, name)
+            .expect("upload allocation");
+        // SAFETY: `buffer` needs `memory` at offset 0.
+        unsafe { device.bind_buffer_memory(buffer, memory, 0) }.expect("vkBindBufferMemory");
+        // SAFETY: mapping the whole allocation.
+        let ptr = unsafe { device.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) }
+            .expect("vkMapMemory") as *mut u8;
+        (buffer, memory, ptr)
+    };
+    let (cbv_buf, cbv_mem, cbv_ptr) = make_buf("root-cbv");
+    let (uav_buf, uav_mem, uav_ptr) = make_buf("root-cbv-uav");
+    // SAFETY: both pointers map at least `buf_size` bytes.
+    unsafe {
+        std::ptr::write_bytes(uav_ptr, 0, buf_size as usize);
+        std::ptr::write_volatile(cbv_ptr as *mut u32, 0xdead_beef);
+    }
+
+    let pool_size = [vk::DescriptorPoolSize::default()
+        .ty(vk::DescriptorType::STORAGE_BUFFER)
+        .descriptor_count(2)];
+    let pool_info = vk::DescriptorPoolCreateInfo::default().pool_sizes(&pool_size).max_sets(1);
+    // SAFETY: the pool info borrows `pool_size`.
+    let pool = unsafe { device.create_descriptor_pool(&pool_info, None) }.expect("vkCreateDescriptorPool");
+    let set_layouts = [set_layout];
+    let set_alloc = vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&set_layouts);
+    // SAFETY: the pool and layout are live.
+    let set = unsafe { device.allocate_descriptor_sets(&set_alloc) }.expect("vkAllocateDescriptorSets")[0];
+    let cbv_write = vk::DescriptorBufferInfo::default().buffer(cbv_buf).offset(0).range(buf_size);
+    let uav_write = vk::DescriptorBufferInfo::default().buffer(uav_buf).offset(0).range(buf_size);
+    let cbv_writes = [cbv_write];
+    let uav_writes = [uav_write];
+    let writes = [
+        vk::WriteDescriptorSet::default()
+            .dst_set(set)
+            .dst_binding(0)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .buffer_info(&cbv_writes),
+        vk::WriteDescriptorSet::default()
+            .dst_set(set)
+            .dst_binding(2048)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .buffer_info(&uav_writes),
+    ];
+    // SAFETY: the writes borrow the buffer infos, which outlive them.
+    unsafe { device.update_descriptor_sets(&writes, &[]) };
+
+    let pool_create = vk::CommandPoolCreateInfo::default()
+        .queue_family_index(runtime.family_index(super::device::Family::Graphics))
+        .flags(vk::CommandPoolCreateFlags::TRANSIENT);
+    // SAFETY: the family index came from the device.
+    let cmd_pool = unsafe { device.create_command_pool(&pool_create, None) }.expect("vkCreateCommandPool");
+    let cb_alloc = vk::CommandBufferAllocateInfo::default()
+        .command_pool(cmd_pool)
+        .level(vk::CommandBufferLevel::PRIMARY)
+        .command_buffer_count(1);
+    // SAFETY: the pool is alive.
+    let cb = unsafe { device.allocate_command_buffers(&cb_alloc) }.expect("allocate")[0];
+    let begin = vk::CommandBufferBeginInfo::default()
+        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+    // SAFETY: the command buffer was just allocated.
+    unsafe { device.begin_command_buffer(cb, &begin) }.expect("begin");
+    // SAFETY: `cb` is recording; the pipeline, layout and set are live.
+    unsafe {
+        device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);
+        device.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, layout, 1, &[set], &[]);
+        device.cmd_dispatch(cb, 1, 1, 1);
+    }
+    // SAFETY: begun above.
+    unsafe { device.end_command_buffer(cb) }.expect("end");
+
+    let mut sem_type = vk::SemaphoreTypeCreateInfo::default()
+        .semaphore_type(vk::SemaphoreType::TIMELINE)
+        .initial_value(0);
+    let sem_create = vk::SemaphoreCreateInfo::default().push_next(&mut sem_type);
+    // SAFETY: `sem_create` outlives the call.
+    let semaphore = unsafe { device.create_semaphore(&sem_create, None) }.expect("semaphore");
+    let cmd_info = vk::CommandBufferSubmitInfo::default().command_buffer(cb);
+    let signal = vk::SemaphoreSubmitInfo::default()
+        .semaphore(semaphore)
+        .value(1)
+        .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS);
+    let submit = vk::SubmitInfo2::default()
+        .command_buffer_infos(std::slice::from_ref(&cmd_info))
+        .signal_semaphore_infos(std::slice::from_ref(&signal));
+    // SAFETY: everything named is alive and recorded; the guard makes the queue
+    // exclusive.
+    unsafe {
+        let _queue = runtime.submission();
+        device.queue_submit2(
+            runtime.queue(super::device::Family::Graphics),
+            std::slice::from_ref(&submit),
+            vk::Fence::null(),
+        )
+    }
+    .expect("vkQueueSubmit2");
+    let wait = vk::SemaphoreWaitInfo::default()
+        .semaphores(std::slice::from_ref(&semaphore))
+        .values(&[1u64]);
+    // SAFETY: a timeline semaphore.
+    let waited = unsafe { device.wait_semaphores(&wait, 5_000_000_000) };
+    assert_eq!(waited, Ok(()), "the dispatch should finish within 5 s");
+
+    // SAFETY: `uav_ptr` maps the UAV's memory.
+    let got = unsafe { std::ptr::read_volatile(uav_ptr as *const u32) };
+    println!("root-CBV readback: dword 0 = {got:#x} (expected 0xdeadbeef)");
+    assert_eq!(got, 0xdead_beef, "the shader copied the CBV dword to the UAV");
+
+    // SAFETY: nothing is using these any more.
+    unsafe {
+        device.unmap_memory(cbv_mem);
+        device.unmap_memory(uav_mem);
+        device.destroy_semaphore(semaphore, None);
+        device.destroy_command_pool(cmd_pool, None);
+        device.destroy_buffer(cbv_buf, None);
+        device.destroy_buffer(uav_buf, None);
+        device.free_memory(cbv_mem, None);
+        device.free_memory(uav_mem, None);
+        device.destroy_descriptor_pool(pool, None);
+        device.destroy_pipeline(pipeline, None);
+        device.destroy_pipeline_layout(layout, None);
+        device.destroy_descriptor_set_layout(set_layout, None);
+        device.destroy_descriptor_set_layout(set0, None);
+        device.destroy_shader_module(module, None);
+    }
+    println!("root-CBV pipeline: the shader read the uniform block and wrote the UAV");
+}

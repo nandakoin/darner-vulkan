@@ -619,6 +619,11 @@ pub(crate) fn write(
         .iter()
         .position(|t| matches!(t, TypeDef::Int(1)))
         .map(|i| type_ids[i]);
+    res.f32_ty = module
+        .types
+        .iter()
+        .position(|t| matches!(t, TypeDef::Float))
+        .map(|i| type_ids[i]);
     if !bindings.variables.is_empty() {
         // The `i32` type: `module.types` almost always has one, but a shader
         // that touches no integer could not, so it is made if missing.
@@ -667,7 +672,7 @@ pub(crate) fn write(
         let mut decos = Words::default();
         for var in &bindings.variables {
             match var.handle {
-                super::intrinsics::Handle::RootUav(_) => {
+                super::intrinsics::Handle::RootUav(_) | super::intrinsics::Handle::RootSrv(_) => {
                     // OpTypeRuntimeArray of i32, then a Block struct wrapping
                     // it (a storage buffer's pointee is a struct with a runtime
                     // array as its last member), then a StorageBuffer pointer.
@@ -717,14 +722,16 @@ pub(crate) fn write(
                 }
                 // A root CBV: the same shape as a root UAV, but `Uniform` and
                 // read-only. The title reads it as dwords, so an `i32` runtime
-                // array is the layout.
+                // array is the layout. A `Uniform` block with a runtime array
+                // must use the `BufferBlock` decoration, not `Block` (Vulkan
+                // rule VUID-04680); `StorageBuffer` uses `Block`.
                 super::intrinsics::Handle::RootCbv(_) => {
                     let arr = ids.take();
                     w.inst(op::TYPE_RUNTIME_ARRAY, &[arr, i32_id]);
                     decos.inst(op::DECORATE, &[arr, dec::ARRAY_STRIDE, 4]);
                     let block = ids.take();
                     w.inst(op::TYPE_STRUCT, &[block, arr]);
-                    decos.inst(op::DECORATE, &[block, dec::BLOCK]);
+                    decos.inst(op::DECORATE, &[block, dec::BUFFER_BLOCK]);
                     decos.inst(op::MEMBER_DECORATE, &[block, 0, dec::OFFSET, 0]);
                     let ptr = ids.take();
                     w.inst(op::TYPE_POINTER, &[ptr, SC_UNIFORM, block]);
@@ -743,7 +750,6 @@ pub(crate) fn write(
                     return Err(Unwritable::Unsupported(match other {
                         super::intrinsics::Handle::UserData => "push constants (not yet emitted)",
                         super::intrinsics::Handle::RootCbv(_) => "root CBV (not yet emitted)",
-                        super::intrinsics::Handle::RootSrv(_) => "root SRV (not yet emitted)",
                         _ => "resource (not yet emitted)",
                     }));
                 }
@@ -1003,6 +1009,33 @@ fn emit_intrinsic(
             Ok(())
         }
 
+        // A raw buffer load: `rawBufferLoad.f32(handle, at, undef, mask, align)`
+        // reads the dwords at byte offset `at` and returns them as the 5-field
+        // result struct (f32, f32, f32, f32, i32). Only element 0 is usually
+        // used; the rest are the same value so a component-select never reads
+        // garbage.
+        "rawBufferLoad.f32" | "rawBufferLoad.i32" => {
+            let h = ops.first().copied().ok_or(Unwritable::Intrinsic)?;
+            let at = ops.get(1).copied().ok_or(Unwritable::Intrinsic)?;
+            let ptr = res.storage_i32_ptr.ok_or(Unwritable::Intrinsic)?;
+            let shift = res.shift_two.ok_or(Unwritable::Intrinsic)?;
+            let zero = res.zero.ok_or(Unwritable::Intrinsic)?;
+            let dword = ids.take();
+            w.result(op::SHIFT_RIGHT_ARITHMETIC, res.i32, dword, &[operand(at), shift]);
+            let chain = ids.take();
+            w.result(op::ACCESS_CHAIN, ptr, chain, &[operand(h), zero, dword]);
+            let v = ids.take();
+            w.result(op::LOAD, res.i32, v, &[chain]);
+            // The result struct is (f32, f32, f32, f32, i32): bitcast the dword
+            // for the float fields, and use the same value for all of them so a
+            // component select never reads garbage.
+            let f = res.f32_ty.ok_or(Unwritable::Intrinsic)?;
+            let fv = ids.take();
+            w.result(op::BITCAST, f, fv, &[v]);
+            w.result(op::COMPOSITE_CONSTRUCT, _ty, _id, &[fv, fv, fv, fv, v]);
+            Ok(())
+        }
+
         // A raw buffer store: write the first data word at byte offset `at`.
         // The variable is a Block struct wrapping a runtime array of i32, so the
         // dword index is `at / 4` and the access chain is [var, 0, dword].
@@ -1055,6 +1088,8 @@ struct Res {
     four: Option<Id>,
     /// The `i32` constants `0..=3`, the dword offsets within a row.
     dword_offsets: Vec<Id>,
+    /// The module's `f32` type id, for the float components of a load result.
+    f32_ty: Option<Id>,
 }
 
 impl Res {
@@ -1479,6 +1514,38 @@ mod tests {
         match validator.validate(&words, None) {
             Ok(()) => println!("spirv-val: the UAV module is valid"),
             Err(e) => panic!("spirv-val rejected the UAV module: {e}"),
+        }
+    }
+
+    /// The root-CBV module (CBV → UAV copy) is valid SPIR-V.
+    #[test]
+    fn the_root_cbv_module_is_valid_spirv() {
+        let bytes = super::super::root_cbv_to_uav_compute([1, 1, 1]);
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let validator = spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_3));
+        use spirv_tools::val::Validator;
+        match validator.validate(&words, None) {
+            Ok(()) => println!("spirv-val: the root-CBV module is valid"),
+            Err(e) => panic!("spirv-val rejected the root-CBV module: {e}"),
+        }
+    }
+
+    /// The root-SRV module (SRV → UAV copy) is valid SPIR-V.
+    #[test]
+    fn the_root_srv_module_is_valid_spirv() {
+        let bytes = super::super::root_srv_to_uav_compute([1, 1, 1]);
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let validator = spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_3));
+        use spirv_tools::val::Validator;
+        match validator.validate(&words, None) {
+            Ok(()) => println!("spirv-val: the root-SRV module is valid"),
+            Err(e) => panic!("spirv-val rejected the root-SRV module: {e}"),
         }
     }
 
