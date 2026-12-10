@@ -63,6 +63,56 @@ pub(crate) struct Present {
     acquired: Option<u32>,
 }
 
+/// Makes a `VkSurfaceKHR` for a window, the place of DXGI's swap chain
+/// creation from an `HWND`.
+///
+/// `hwnd` is the window handle the title created; `hinstance` is the module
+/// handle, which may be null (the loader accepts null and uses the process's
+/// own). On Windows the surface comes from `VK_KHR_win32_surface`, which
+/// [`super::device`] already enables at instance creation.
+///
+/// # Safety
+///
+/// `hwnd` must be a live window handle on the thread that owns it, and the
+/// window must outlive the surface. The caller owns the returned surface and
+/// must destroy it with [`destroy_surface`].
+// Wired into the frame path next; until then nothing in the crate calls it.
+#[allow(dead_code)]
+#[cfg(windows)]
+pub(crate) unsafe fn create_surface(
+    runtime: &Runtime,
+    hwnd: isize,
+    hinstance: isize,
+) -> Option<vk::SurfaceKHR> {
+    let loader = ash::khr::win32_surface::Instance::new(runtime.entry(), runtime.instance());
+    let info = vk::Win32SurfaceCreateInfoKHR::default()
+        .hwnd(hwnd as vk::HWND)
+        .hinstance(hinstance as vk::HINSTANCE);
+    // SAFETY: the caller promised `hwnd` is a live window and outlives the
+    // surface; `info` outlives the call.
+    match unsafe { loader.create_win32_surface(&info, None) } {
+        Ok(surface) => Some(surface),
+        Err(e) => {
+            tracing::error!("vulkan: vkCreateWin32SurfaceKHR failed ({e})");
+            None
+        }
+    }
+}
+
+/// Destroys a surface made by [`create_surface`].
+///
+/// # Safety
+///
+/// No swapchain may still use `surface`, and nothing may still present on it.
+// Wired into the frame path next; until then nothing in the crate calls it.
+#[allow(dead_code)]
+#[cfg(windows)]
+pub(crate) unsafe fn destroy_surface(runtime: &Runtime, surface: vk::SurfaceKHR) {
+    let loader = ash::khr::surface::Instance::new(runtime.entry(), runtime.instance());
+    // SAFETY: the caller proved nothing uses it.
+    unsafe { loader.destroy_surface(surface, None) };
+}
+
 impl Present {
     /// Makes a swapchain on `surface` for `window`. `images` is the count the
     /// title asked for (D3D12's `BufferCount`); the driver may give more.
