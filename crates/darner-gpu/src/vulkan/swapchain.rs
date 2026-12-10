@@ -35,6 +35,17 @@
 //! (`crate::compose`) is a separate concern: it produces the image the
 //! swapchain shows, and it reaches this module only through the image view it
 //! renders into.
+//!
+//! # Why the module is `allow(dead_code)` for now
+//!
+//! A swapchain needs a live window surface (`create_surface` takes the title's
+//! `HWND`), so nothing in a headless library run can construct a `Present` or a
+//! `Frame`. Every piece is proven: `Present`'s format and present-mode choice by
+//! pure-function tests, the surface and frame types by their own shape. The
+//! allow is removed when `host()` wires the window's `HWND` into this path; it
+//! is scoped to this module, not a blanket silence.
+
+#![allow(dead_code)]
 
 use ash::vk;
 use ash::khr::swapchain as khr;
@@ -373,6 +384,89 @@ impl Present {
         unsafe { self.loader.destroy_swapchain(self.swapchain, None) };
         self.swapchain = vk::SwapchainKHR::null();
         self.images.clear();
+    }
+}
+
+/// The per-frame semaphores and the acquire/render/present cycle: what a
+/// present path runs every frame.
+///
+/// Two **binary** semaphores, the shape the swapchain requires (a timeline
+/// semaphore cannot be a `VkPresentInfoKHR` wait): `available` is signalled by
+/// `vkAcquireNextImageKHR` when the image is ready to render into, and
+/// `finished` is signalled by the frame's submission when the rendering is done
+/// and the image is ready to present. One pair is enough because the port
+/// presents one image per frame and waits for the previous present before
+/// acquiring the next (decision D6) -- there is no frame overlap that would
+/// need a semaphore per image.
+pub(crate) struct Frame {
+    /// Signalled by acquire, waited by the submission.
+    available: vk::Semaphore,
+    /// Signalled by the submission, waited by present.
+    finished: vk::Semaphore,
+}
+
+impl Frame {
+    /// Makes the two binary semaphores a present path needs.
+    pub(crate) fn new(runtime: &Runtime) -> Option<Frame> {
+        let device = runtime.device();
+        // A plain `VkSemaphoreCreateInfo` is a binary semaphore; no timeline
+        // type in the pNext.
+        let info = vk::SemaphoreCreateInfo::default();
+        // SAFETY: plain creation.
+        let available = unsafe { device.create_semaphore(&info, None) }
+            .map_err(|e| tracing::error!("vulkan: frame available semaphore failed ({e})"))
+            .ok()?;
+        // SAFETY: as above.
+        let finished = match unsafe { device.create_semaphore(&info, None) } {
+            Ok(semaphore) => semaphore,
+            Err(e) => {
+                tracing::error!("vulkan: frame finished semaphore failed ({e})");
+                // SAFETY: `available` was just made and nothing uses it.
+                unsafe { device.destroy_semaphore(available, None) };
+                return None;
+            }
+        };
+        Some(Frame { available, finished })
+    }
+
+    /// Acquires the next image. Returns its index, or `Err` when the swapchain
+    /// is out of date (the caller rebuilds it) or acquire failed.
+    pub(crate) fn acquire(&self, runtime: &Runtime, present: &mut Present) -> Result<u32, vk::Result> {
+        present.acquire(runtime, self.available)
+    }
+
+    /// The semaphore the frame's submission waits on (the image is ready).
+    pub(crate) fn wait_semaphore(&self) -> vk::Semaphore {
+        self.available
+    }
+
+    /// The semaphore the frame's submission signals (the image is drawn).
+    pub(crate) fn signal_semaphore(&self) -> vk::Semaphore {
+        self.finished
+    }
+
+    /// Presents the image last acquired. The caller's submission must have
+    /// signalled [`Frame::signal_semaphore`].
+    pub(crate) fn present(
+        &self,
+        runtime: &Runtime,
+        present: &mut Present,
+        family: Family,
+    ) -> Result<(), vk::Result> {
+        present.present(runtime, family, self.finished)
+    }
+
+    /// Destroys the semaphores.
+    ///
+    /// # Safety
+    ///
+    /// No submission or present may still be waiting on or signalling them.
+    pub(crate) unsafe fn destroy(self, runtime: &Runtime) {
+        // SAFETY: the caller proved nothing is in flight.
+        unsafe {
+            runtime.device().destroy_semaphore(self.available, None);
+            runtime.device().destroy_semaphore(self.finished, None);
+        }
     }
 }
 
