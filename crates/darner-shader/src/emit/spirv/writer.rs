@@ -880,9 +880,14 @@ pub(crate) fn write(
             w.inst(op::TYPE_VECTOR, &[v4, f32_ty, 4]);
             let v2 = ids.take();
             w.inst(op::TYPE_VECTOR, &[v2, f32_ty, 2]);
+            // The 3-component coordinate a 3D or cube sample needs.
+            let v3 = ids.take();
+            w.inst(op::TYPE_VECTOR, &[v3, f32_ty, 3]);
             // The integer coordinate vector a texel fetch needs.
             let i2 = ids.take();
             w.inst(op::TYPE_VECTOR, &[i2, res.i32, 2]);
+            let i3 = ids.take();
+            w.inst(op::TYPE_VECTOR, &[i3, res.i32, 3]);
             // The `f32` constant 0.0 (bits 0), the explicit LOD of a compute
             // sample.
             let fzero = ids.take();
@@ -912,7 +917,9 @@ pub(crate) fn write(
             res.image_dim = Some((dim, arrayed));
             res.f32_vec4 = Some(v4);
             res.f32_vec2 = Some(v2);
+            res.f32_vec3 = Some(v3);
             res.i32_vec2 = Some(i2);
+            res.i32_vec3 = Some(i3);
             res.f32_zero = Some(fzero);
         }
 
@@ -1197,21 +1204,39 @@ fn emit_intrinsic(
         // and a zero status).
         "sample.f32" | "sampleLevel.f32" | "sampleGrad.f32" => {
             let h = ops.first().copied().ok_or(Unwritable::Intrinsic)?;
-            let (dim, _arrayed) = res.image_dim.ok_or(Unwritable::Intrinsic)?;
+            let (dim, arrayed) = res.image_dim.ok_or(Unwritable::Intrinsic)?;
             let sampled_ty = res.sampled_ty.ok_or(Unwritable::Intrinsic)?;
             let v4 = res.f32_vec4.ok_or(Unwritable::Intrinsic)?;
             let v2 = res.f32_vec2.ok_or(Unwritable::Intrinsic)?;
+            let v3 = res.f32_vec3.ok_or(Unwritable::Intrinsic)?;
             let f32_ty = res.f32_ty.ok_or(Unwritable::Intrinsic)?;
             let zero_i32 = res.zero.ok_or(Unwritable::Intrinsic)?;
-            // Only the 2D case is lowered: the coordinate is the two floats
-            // after `h` and `sh`.
-            if dim != 1 {
-                return Err(Unwritable::Unsupported("a sample of a non-2D image"));
+            // The coordinate arity by image dimension: 1D 1, 2D/Cube 2 (a cube
+            // takes a 3-vector, but DXIL passes it as two, so this only fixes
+            // 1D/2D), 3D 3; an arrayed image adds a layer coordinate.
+            let base = match dim {
+                0 => 1, // 1D
+                2 => 3, // 3D
+                _ => 2, // 2D and Cube
+            };
+            let ncoord = base + usize::from(arrayed);
+            let coord_ty = match ncoord {
+                1 => f32_ty,
+                2 => v2,
+                3 => v3,
+                _ => v4,
+            };
+            // The coordinate components are the `ncoord` floats after `h` and
+            // `sh`; everything the intrinsic needs beyond them (level, gradients,
+            // clamp) starts right after.
+            let mut comps = Vec::with_capacity(ncoord);
+            for k in 0..ncoord {
+                let c = ops.get(2 + k).copied().ok_or(Unwritable::Intrinsic)?;
+                comps.push(operand(c));
             }
-            let cx = ops.get(2).copied().ok_or(Unwritable::Intrinsic)?;
-            let cy = ops.get(3).copied().ok_or(Unwritable::Intrinsic)?;
             let coord = ids.take();
-            w.result(op::COMPOSITE_CONSTRUCT, v2, coord, &[operand(cx), operand(cy)]);
+            w.result(op::COMPOSITE_CONSTRUCT, coord_ty, coord, &comps);
+            let extra = 2 + ncoord;
             // Load the combined image-sampler value the chain points at.
             let si = ids.take();
             w.result(op::LOAD, sampled_ty, si, &[operand(h)]);
@@ -1225,21 +1250,34 @@ fn emit_intrinsic(
                     w.result(op::IMAGE_SAMPLE_EXPLICIT_LOD, v4, texel, &[si, coord, 2, lod]);
                 }
                 "sampleLevel.f32" => {
-                    // sampleLevel(h, sh, x, y, level, clamp): the level is ops[4].
-                    let lod = ops.get(4).copied().ok_or(Unwritable::Intrinsic)?;
+                    // sampleLevel(h, sh, coords…, level, clamp): the level is
+                    // the first operand after the coordinate.
+                    let lod = ops.get(extra).copied().ok_or(Unwritable::Intrinsic)?;
                     w.result(op::IMAGE_SAMPLE_EXPLICIT_LOD, v4, texel, &[si, coord, 2, operand(lod)]);
                 }
                 _ => {
-                    // sampleGrad(h, sh, x, y, dx0, dx1, dy0, dy1, clamp): the
-                    // gradient vectors are (dx0, dx1) and (dy0, dy1) at ops[4..8].
-                    let gx = ops.get(4).copied().ok_or(Unwritable::Intrinsic)?;
-                    let gx1 = ops.get(5).copied().ok_or(Unwritable::Intrinsic)?;
-                    let gy = ops.get(6).copied().ok_or(Unwritable::Intrinsic)?;
-                    let gy1 = ops.get(7).copied().ok_or(Unwritable::Intrinsic)?;
+                    // sampleGrad(h, sh, coords…, dx0.., dy0.., clamp): the two
+                    // gradient vectors are the 2*base floats after the coord.
+                    let gbase = base; // a gradient is one float per sampled axis
+                    let mut dxc = Vec::with_capacity(gbase);
+                    let mut dyc = Vec::with_capacity(gbase);
+                    for k in 0..gbase {
+                        let gx = ops.get(extra + k).copied().ok_or(Unwritable::Intrinsic)?;
+                        dxc.push(operand(gx));
+                        let gy = ops.get(extra + gbase + k).copied().ok_or(Unwritable::Intrinsic)?;
+                        dyc.push(operand(gy));
+                    }
+                    // A gradient vector is the same arity as the coordinate's
+                    // sampled part (no layer).
+                    let grad_ty = match gbase {
+                        1 => f32_ty,
+                        2 => v2,
+                        _ => v3,
+                    };
                     let dx = ids.take();
-                    w.result(op::COMPOSITE_CONSTRUCT, v2, dx, &[operand(gx), operand(gx1)]);
+                    w.result(op::COMPOSITE_CONSTRUCT, grad_ty, dx, &dxc);
                     let dy = ids.take();
-                    w.result(op::COMPOSITE_CONSTRUCT, v2, dy, &[operand(gy), operand(gy1)]);
+                    w.result(op::COMPOSITE_CONSTRUCT, grad_ty, dy, &dyc);
                     w.result(op::IMAGE_SAMPLE_EXPLICIT_LOD, v4, texel, &[si, coord, 4, dx, dy]);
                 }
             }
@@ -1353,20 +1391,36 @@ fn emit_intrinsic(
         "textureLoad.f32" => {
             let h = ops.first().copied().ok_or(Unwritable::Intrinsic)?;
             let mip = ops.get(1).copied().ok_or(Unwritable::Intrinsic)?;
-            let (dim, _arrayed) = res.image_dim.ok_or(Unwritable::Intrinsic)?;
+            let (dim, arrayed) = res.image_dim.ok_or(Unwritable::Intrinsic)?;
             let sampled_ty = res.sampled_ty.ok_or(Unwritable::Intrinsic)?;
             let image_ty = res.image_ty.ok_or(Unwritable::Intrinsic)?;
             let v4 = res.f32_vec4.ok_or(Unwritable::Intrinsic)?;
             let i2 = res.i32_vec2.ok_or(Unwritable::Intrinsic)?;
+            let i3 = res.i32_vec3.ok_or(Unwritable::Intrinsic)?;
             let f32_ty = res.f32_ty.ok_or(Unwritable::Intrinsic)?;
+            let i32_ty = res.i32;
             let zero_i32 = res.zero.ok_or(Unwritable::Intrinsic)?;
-            if dim != 1 {
-                return Err(Unwritable::Unsupported("a texel fetch of a non-2D image"));
+            // The integer coordinate arity by dimension, plus a layer when
+            // arrayed. `OpImageFetch` takes a scalar for a 1D image.
+            let base = match dim {
+                0 => 1,
+                2 => 3,
+                _ => 2,
+            };
+            let ncoord = base + usize::from(arrayed);
+            let coord_ty = match ncoord {
+                1 => i32_ty,
+                2 => i2,
+                3 => i3,
+                _ => return Err(Unwritable::Unsupported("a 4-component texel fetch coordinate")),
+            };
+            let mut comps = Vec::with_capacity(ncoord);
+            for k in 0..ncoord {
+                let c = ops.get(2 + k).copied().ok_or(Unwritable::Intrinsic)?;
+                comps.push(operand(c));
             }
-            let cx = ops.get(2).copied().ok_or(Unwritable::Intrinsic)?;
-            let cy = ops.get(3).copied().ok_or(Unwritable::Intrinsic)?;
             let coord = ids.take();
-            w.result(op::COMPOSITE_CONSTRUCT, i2, coord, &[operand(cx), operand(cy)]);
+            w.result(op::COMPOSITE_CONSTRUCT, coord_ty, coord, &comps);
             // Load the combined descriptor, then the image inside it.
             let si = ids.take();
             w.result(op::LOAD, sampled_ty, si, &[operand(h)]);
@@ -1558,8 +1612,12 @@ struct Res {
     f32_vec4: Option<Id>,
     /// `OpTypeVector f32 2`, the coordinate type of a 2D sample.
     f32_vec2: Option<Id>,
+    /// `OpTypeVector f32 3`, the coordinate type of a 3D or cube sample.
+    f32_vec3: Option<Id>,
     /// `OpTypeVector i32 2`, the coordinate type of a 2D texel fetch.
     i32_vec2: Option<Id>,
+    /// `OpTypeVector i32 3`, the coordinate type of a 3D texel fetch.
+    i32_vec3: Option<Id>,
     /// The `f32` constant `0`, the explicit LOD of a compute-stage sample.
     f32_zero: Option<Id>,
     /// The resource kind of each descriptor-heap handle, keyed by its result
@@ -2123,6 +2181,40 @@ mod tests {
         match validator.validate(&words, None) {
             Ok(()) => println!("spirv-val: the sampleCmp module is valid"),
             Err(e) => panic!("spirv-val rejected the sampleCmp module: {e}"),
+        }
+    }
+
+    /// The 3D-sample module is valid SPIR-V: a `Dim 3D` heap image and a
+    /// 3-component coordinate.
+    #[test]
+    fn the_sample3d_module_is_valid_spirv() {
+        let bytes = super::super::sample3d_to_uav_compute([1, 1, 1]);
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let validator = spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_3));
+        use spirv_tools::val::Validator;
+        match validator.validate(&words, None) {
+            Ok(()) => println!("spirv-val: the sample3d module is valid"),
+            Err(e) => panic!("spirv-val rejected the sample3d module: {e}"),
+        }
+    }
+
+    /// The 3D texel-fetch module is valid SPIR-V: `OpImageFetch` with an
+    /// integer vec3 coordinate.
+    #[test]
+    fn the_texture_load3d_module_is_valid_spirv() {
+        let bytes = super::super::texture_load3d_to_uav_compute([1, 1, 1]);
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let validator = spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_3));
+        use spirv_tools::val::Validator;
+        match validator.validate(&words, None) {
+            Ok(()) => println!("spirv-val: the texture_load3d module is valid"),
+            Err(e) => panic!("spirv-val rejected the texture_load3d module: {e}"),
         }
     }
 
