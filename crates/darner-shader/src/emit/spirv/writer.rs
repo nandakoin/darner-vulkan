@@ -111,6 +111,28 @@ mod op {
     pub const GROUP_NON_UNIFORM_BROADCAST: u32 = 337;
     /// `OpGroupNonUniformBroadcastFirst`: the value the first active lane holds.
     pub const GROUP_NON_UNIFORM_BROADCAST_FIRST: u32 = 338;
+    /// `OpGroupNonUniformIAdd`: a wave-wide integer sum (a `Reduce` group op).
+    pub const GROUP_NON_UNIFORM_IADD: u32 = 349;
+    /// `OpGroupNonUniformFAdd`: a wave-wide float sum.
+    pub const GROUP_NON_UNIFORM_FADD: u32 = 350;
+    /// `OpGroupNonUniformSMin`: a wave-wide signed minimum.
+    pub const GROUP_NON_UNIFORM_SMIN: u32 = 353;
+    /// `OpGroupNonUniformUMin`: a wave-wide unsigned minimum.
+    pub const GROUP_NON_UNIFORM_UMIN: u32 = 354;
+    /// `OpGroupNonUniformFMin`: a wave-wide float minimum.
+    pub const GROUP_NON_UNIFORM_FMIN: u32 = 355;
+    /// `OpGroupNonUniformSMax`: a wave-wide signed maximum.
+    pub const GROUP_NON_UNIFORM_SMAX: u32 = 356;
+    /// `OpGroupNonUniformUMax`: a wave-wide unsigned maximum.
+    pub const GROUP_NON_UNIFORM_UMAX: u32 = 357;
+    /// `OpGroupNonUniformFMax`: a wave-wide float maximum.
+    pub const GROUP_NON_UNIFORM_FMAX: u32 = 358;
+    /// `OpGroupNonUniformBitwiseAnd`: a wave-wide bitwise and.
+    pub const GROUP_NON_UNIFORM_BITWISE_AND: u32 = 359;
+    /// `OpGroupNonUniformBitwiseOr`: a wave-wide bitwise or.
+    pub const GROUP_NON_UNIFORM_BITWISE_OR: u32 = 360;
+    /// `OpGroupNonUniformBitwiseXor`: a wave-wide bitwise exclusive or.
+    pub const GROUP_NON_UNIFORM_BITWISE_XOR: u32 = 361;
     pub const DECORATE: u32 = 71;
     pub const MEMBER_DECORATE: u32 = 72;
     pub const VARIABLE: u32 = 59;
@@ -218,6 +240,11 @@ const CAP_GROUP_NON_UNIFORM_VOTE: u32 = 62;
 /// `GroupNonUniformBallot`: `OpGroupNonUniformBroadcast` /
 /// `OpGroupNonUniformBroadcastFirst` (a lane reading another lane's value).
 const CAP_GROUP_NON_UNIFORM_BALLOT: u32 = 64;
+/// `GroupNonUniformArithmetic`: the `OpGroupNonUniform{Add,Min,Max,Bitwise*}`
+/// reductions (`waveActiveOp` / `waveActiveBit`).
+const CAP_GROUP_NON_UNIFORM_ARITHMETIC: u32 = 63;
+/// The `GroupOperation` operand value `Reduce` (0): a wave-wide reduction.
+const GROUP_OPERATION_REDUCE: u32 = 0;
 /// The `Scope` operand value `Subgroup` (3), the scope every wave intrinsic
 /// operates at.
 const SCOPE_SUBGROUP: u32 = 3;
@@ -547,6 +574,7 @@ pub(crate) fn write(
     // neither.
     let mut wave_vote = false;
     let mut wave_ballot = false;
+    let mut wave_arith = false;
     for inst in module.insts {
         if let crate::emit::bitcode::Op::Call(f, _) = &inst.op {
             let name = super::intrinsics::short_name(super::intrinsics::call_name(module, *f));
@@ -559,9 +587,12 @@ pub(crate) fn write(
             {
                 wave_ballot = true;
             }
+            if name.starts_with("waveActiveOp") || name.starts_with("waveActiveBit") {
+                wave_arith = true;
+            }
         }
     }
-    if wave_vote || wave_ballot {
+    if wave_vote || wave_ballot || wave_arith {
         w.inst(op::CAPABILITY, &[CAP_GROUP_NON_UNIFORM]);
     }
     if wave_vote {
@@ -569,6 +600,9 @@ pub(crate) fn write(
     }
     if wave_ballot {
         w.inst(op::CAPABILITY, &[CAP_GROUP_NON_UNIFORM_BALLOT]);
+    }
+    if wave_arith {
+        w.inst(op::CAPABILITY, &[CAP_GROUP_NON_UNIFORM_ARITHMETIC]);
     }
     // The image heap is a runtime array of descriptors, which needs
     // `RuntimeDescriptorArray` (a Vulkan 1.2 / `VK_EXT_descriptor_indexing`
@@ -739,7 +773,7 @@ pub(crate) fn write(
     // votes or broadcasts: a constant inside a function body is invalid, and it
     // reuses the module's `i32` type (a second `OpTypeInt 32` is a duplicate
     // declaration, which SPIR-V forbids).
-    if wave_vote || wave_ballot {
+    if wave_vote || wave_ballot || wave_arith {
         let scope = ids.take();
         w.result(op::CONSTANT, i32_ty, scope, &[SCOPE_SUBGROUP]);
         res.wave_scope = Some(scope);
@@ -1542,6 +1576,67 @@ fn emit_intrinsic(
                 _ty,
                 _id,
                 &[scope, operand(value), operand(lane)],
+            );
+            Ok(())
+        }
+
+        // A wave-wide reduction: `waveActiveOp.{sfx}(v, op, unsigned)` is a
+        // sum / min / max across the active lanes, and
+        // `waveActiveBit.i32(v, op)` is an and / or / xor. The `op` operand is a
+        // small constant code the lowering picks (0 add, 2 min, 3 max for the
+        // arithmetic; 0 and, 1 or, 2 xor for the bitwise); the opcode is chosen
+        // from it, and a float result picks the F-variant. Every one is an
+        // `OpGroupNonUniform*` with the `Reduce` group operation.
+        name if name.starts_with("waveActiveOp") => {
+            let scope = res.wave_scope.ok_or(Unwritable::Intrinsic)?;
+            let value = ops.first().copied().ok_or(Unwritable::Intrinsic)?;
+            let code = ops
+                .get(1)
+                .and_then(|&v| super::intrinsics::const_int(module, v))
+                .ok_or(Unwritable::Intrinsic)?;
+            let unsigned = ops
+                .get(2)
+                .and_then(|&v| super::intrinsics::const_int(module, v))
+                .is_some_and(|u| u != 0);
+            // A float result uses the F-variant of each operation.
+            let is_float = res.f32_ty == Some(_ty);
+            let opcode = match (code, is_float, unsigned) {
+                (0, true, _) => op::GROUP_NON_UNIFORM_FADD,
+                (0, false, _) => op::GROUP_NON_UNIFORM_IADD,
+                (2, true, _) => op::GROUP_NON_UNIFORM_FMIN,
+                (2, false, true) => op::GROUP_NON_UNIFORM_UMIN,
+                (2, false, false) => op::GROUP_NON_UNIFORM_SMIN,
+                (3, true, _) => op::GROUP_NON_UNIFORM_FMAX,
+                (3, false, true) => op::GROUP_NON_UNIFORM_UMAX,
+                (3, false, false) => op::GROUP_NON_UNIFORM_SMAX,
+                _ => return Err(Unwritable::Unsupported("a wave reduction code")),
+            };
+            w.result(
+                opcode,
+                _ty,
+                _id,
+                &[scope, GROUP_OPERATION_REDUCE, operand(value)],
+            );
+            Ok(())
+        }
+        name if name.starts_with("waveActiveBit") => {
+            let scope = res.wave_scope.ok_or(Unwritable::Intrinsic)?;
+            let value = ops.first().copied().ok_or(Unwritable::Intrinsic)?;
+            let code = ops
+                .get(1)
+                .and_then(|&v| super::intrinsics::const_int(module, v))
+                .ok_or(Unwritable::Intrinsic)?;
+            let opcode = match code {
+                0 => op::GROUP_NON_UNIFORM_BITWISE_AND,
+                1 => op::GROUP_NON_UNIFORM_BITWISE_OR,
+                2 => op::GROUP_NON_UNIFORM_BITWISE_XOR,
+                _ => return Err(Unwritable::Unsupported("a wave bitwise code")),
+            };
+            w.result(
+                opcode,
+                _ty,
+                _id,
+                &[scope, GROUP_OPERATION_REDUCE, operand(value)],
             );
             Ok(())
         }
@@ -2354,6 +2449,39 @@ mod tests {
         match validator.validate(&words, None) {
             Ok(()) => println!("spirv-val: the wave-read-first module is valid"),
             Err(e) => panic!("spirv-val rejected the wave-read-first module: {e}"),
+        }
+    }
+
+    /// The wave-sum module is valid SPIR-V: `OpGroupNonUniformIAdd` with the
+    /// `Reduce` group operation and `GroupNonUniformArithmetic`.
+    #[test]
+    fn the_wave_active_add_module_is_valid_spirv() {
+        let bytes = super::super::wave_active_add_to_uav_compute([1, 1, 1]);
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let validator = spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_3));
+        use spirv_tools::val::Validator;
+        match validator.validate(&words, None) {
+            Ok(()) => println!("spirv-val: the wave-active-add module is valid"),
+            Err(e) => panic!("spirv-val rejected the wave-active-add module: {e}"),
+        }
+    }
+
+    /// The wave-bitwise module is valid SPIR-V: `OpGroupNonUniformBitwiseAnd`.
+    #[test]
+    fn the_wave_active_bit_module_is_valid_spirv() {
+        let bytes = super::super::wave_active_bit_to_uav_compute([1, 1, 1]);
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let validator = spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_3));
+        use spirv_tools::val::Validator;
+        match validator.validate(&words, None) {
+            Ok(()) => println!("spirv-val: the wave-active-bit module is valid"),
+            Err(e) => panic!("spirv-val rejected the wave-active-bit module: {e}"),
         }
     }
 

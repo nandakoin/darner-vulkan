@@ -863,6 +863,118 @@ pub fn wave_read_first_to_uav_compute(threads: [u32; 3]) -> Vec<u8> {
         .expect("a broadcasting compute shader always writes")
 }
 
+/// A compute module that sums a value across the wave and writes it to a root
+/// UAV: `u0[0] = waveActiveOp.i32(1, 0, 1)` (an integer sum).
+///
+/// This proves `waveActiveOp` lowers to `OpGroupNonUniformIAdd` with the
+/// `Reduce` group operation and the `GroupNonUniformArithmetic` capability.
+pub fn wave_active_add_to_uav_compute(threads: [u32; 3]) -> Vec<u8> {
+    use crate::emit::bitcode::{Attr, Module, Term};
+    use crate::emit::spirv::writer::{write, Stage};
+    use crate::ir::{Block, Exit, Program};
+
+    let mut s = crate::emit::shader::Shader::new(false);
+    let b = s.entry;
+    let zero = s.m.i32(0);
+    let uav = s.root_uav_handle(0);
+    let one = s.m.i32(1);
+    // The op code 0 (add) and the unsigned flag 0, both i8 as the lowering
+    // passes them.
+    let add = s.m.i8(0);
+    let signed = s.m.i8(0);
+    let sum = s.op(
+        b,
+        "waveActiveOp.i32",
+        Attr::NoUnwind,
+        s.t.i32,
+        119,
+        &[one, add, signed],
+    );
+    let undef2 = s.m.undef(s.t.i32);
+    let all = s.m.i8(3);
+    let align = s.m.i32(4);
+    s.op(
+        b,
+        "rawBufferStore.i32",
+        Attr::NoUnwind,
+        s.t.void,
+        140,
+        &[uav, zero, undef2, sum, sum, sum, sum, all, align],
+    );
+    s.m.terminate(b, Term::Ret);
+
+    let m: Module = s.m;
+    let program = Program {
+        wave64: false,
+        vgprs: 4,
+        blocks: vec![Block {
+            offset: 0,
+            preds: Vec::new(),
+            phis: Vec::new(),
+            insts: Vec::new(),
+            exit: Exit::End,
+        }],
+        inputs: Vec::new(),
+    };
+    let flow = structure::structure(&program);
+    write(&m.view(), &flow, Stage::Compute { threads })
+        .expect("a wave-reducing compute shader always writes")
+}
+
+/// A compute module that ands a value across the wave and writes it to a root
+/// UAV: `u0[0] = waveActiveBit.i32(1, 0)` (a bitwise and).
+///
+/// This proves `waveActiveBit` lowers to `OpGroupNonUniformBitwiseAnd`.
+pub fn wave_active_bit_to_uav_compute(threads: [u32; 3]) -> Vec<u8> {
+    use crate::emit::bitcode::{Attr, Module, Term};
+    use crate::emit::spirv::writer::{write, Stage};
+    use crate::ir::{Block, Exit, Program};
+
+    let mut s = crate::emit::shader::Shader::new(false);
+    let b = s.entry;
+    let zero = s.m.i32(0);
+    let uav = s.root_uav_handle(0);
+    let one = s.m.i32(1);
+    let and_code = s.m.i8(0);
+    let bits = s.op(
+        b,
+        "waveActiveBit.i32",
+        Attr::NoUnwind,
+        s.t.i32,
+        120,
+        &[one, and_code],
+    );
+    let undef2 = s.m.undef(s.t.i32);
+    let all = s.m.i8(3);
+    let align = s.m.i32(4);
+    s.op(
+        b,
+        "rawBufferStore.i32",
+        Attr::NoUnwind,
+        s.t.void,
+        140,
+        &[uav, zero, undef2, bits, bits, bits, bits, all, align],
+    );
+    s.m.terminate(b, Term::Ret);
+
+    let m: Module = s.m;
+    let program = Program {
+        wave64: false,
+        vgprs: 4,
+        blocks: vec![Block {
+            offset: 0,
+            preds: Vec::new(),
+            phis: Vec::new(),
+            insts: Vec::new(),
+            exit: Exit::End,
+        }],
+        inputs: Vec::new(),
+    };
+    let flow = structure::structure(&program);
+    write(&m.view(), &flow, Stage::Compute { threads })
+        .expect("a wave-bitwise compute shader always writes")
+}
+
 /// The shared body of the three sample builders: sample heap slot 0 at (0, 0)
 /// with the given intrinsic (its own extra operands are the zero constants the
 /// gradient/level forms need), and store the red channel to `u0[0]`.
