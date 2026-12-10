@@ -83,6 +83,7 @@ mod op {
     pub const TYPE_FUNCTION: u32 = 33;
     pub const TYPE_STRUCT: u32 = 30;
     pub const TYPE_ARRAY: u32 = 28;
+    pub const COMPOSITE_CONSTRUCT: u32 = 80;
     pub const TYPE_RUNTIME_ARRAY: u32 = 29;
     pub const TYPE_IMAGE: u32 = 25;
     pub const TYPE_SAMPLER: u32 = 26;
@@ -195,6 +196,11 @@ mod dec {
 const SC_UNIFORM: u32 = 2;
 const SC_STORAGE_BUFFER: u32 = 12;
 const SC_PUSH_CONSTANT: u32 = 9;
+
+/// The guaranteed push-constant budget in bytes (`maxPushConstantsSize` is at
+/// least 128, and 256 on the RTX 5070 Ti). The user-data block is sized to it;
+/// anything larger goes through a device-address buffer instead.
+const MAX_PUSH: u32 = 256;
 
 // Addressing and memory model.
 const ADDRESSING_LOGICAL: u32 = 0;
@@ -481,6 +487,22 @@ pub(crate) fn write(
 
     // Types.
     let types_at = w.out.len();
+    // The module's `i32` id, needed to give an array-length constant a type.
+    // Known here from `type_ids` even though the type itself is emitted in this
+    // loop, because ids are allocated before emission. A module with no `i32`
+    // gets one emitted first, so the length constants always have a type.
+    let i32_ty = match module
+        .types
+        .iter()
+        .position(|t| matches!(t, TypeDef::Int(32)))
+    {
+        Some(i) => type_ids[i],
+        None => {
+            let id = ids.take();
+            w.inst(op::TYPE_INT, &[id, 32, 1]);
+            id
+        }
+    };
     for (i, def) in module.types.iter().enumerate() {
         let id = type_ids[i];
         match def {
@@ -514,7 +536,7 @@ pub(crate) fn write(
             TypeDef::Array(n, elem) => {
                 // An array needs a constant length. `n` is a literal count, so
                 // it is written as a constant id; allocate one lazily.
-                let len = const_u32(&mut w, &mut ids, *n);
+                let len = const_u32(&mut w, &mut ids, i32_ty, *n);
                 w.inst(op::TYPE_ARRAY, &[id, type_ids[elem.0 as usize], len]);
             }
             TypeDef::Struct(name, fields) => {
@@ -627,6 +649,16 @@ pub(crate) fn write(
             id
         };
         res.zero = Some(zero);
+        // The row constants: `4` and `0..=3`. Made here, in the type/constant
+        // section, because a `cbufferLoadLegacy` runs in the body and must not
+        // emit a type there (`OpTypeInt` in a function is invalid).
+        let mut small = |v: u32| {
+            let id = ids.take();
+            w.result(op::CONSTANT, i32_id, id, &[v]);
+            id
+        };
+        res.four = Some(small(4));
+        res.dword_offsets = (0..4).map(|k| small(k)).collect();
 
         // Decorations go in the annotation section, which precedes every type
         // and global. They are collected here and spliced in before the type
@@ -661,6 +693,52 @@ pub(crate) fn write(
                         res.storage_i32_ptr = Some(p);
                     }
                 }
+                // Push constants: a `PushConstant` block of `i32` covering the
+                // guaranteed 256 bytes (64 dwords). The title reads it as raw
+                // dwords, so an array of `i32` is the whole layout. It has no
+                // set or binding; the pipeline layout declares the range.
+                super::intrinsics::Handle::UserData => {
+                    let len = const_u32(&mut w, &mut ids, i32_id, MAX_PUSH / 4);
+                    let arr = ids.take();
+                    w.inst(op::TYPE_ARRAY, &[arr, i32_id, len]);
+                    decos.inst(op::DECORATE, &[arr, dec::ARRAY_STRIDE, 4]);
+                    let block = ids.take();
+                    w.inst(op::TYPE_STRUCT, &[block, arr]);
+                    decos.inst(op::DECORATE, &[block, dec::BLOCK]);
+                    decos.inst(op::MEMBER_DECORATE, &[block, 0, dec::OFFSET, 0]);
+                    let ptr = ids.take();
+                    w.inst(op::TYPE_POINTER, &[ptr, SC_PUSH_CONSTANT, block]);
+                    w.inst(op::VARIABLE, &[ptr, var.id, SC_PUSH_CONSTANT]);
+                    if res.push_i32_ptr.is_none() {
+                        let p = ids.take();
+                        w.inst(op::TYPE_POINTER, &[p, SC_PUSH_CONSTANT, i32_id]);
+                        res.push_i32_ptr = Some(p);
+                    }
+                }
+                // A root CBV: the same shape as a root UAV, but `Uniform` and
+                // read-only. The title reads it as dwords, so an `i32` runtime
+                // array is the layout.
+                super::intrinsics::Handle::RootCbv(_) => {
+                    let arr = ids.take();
+                    w.inst(op::TYPE_RUNTIME_ARRAY, &[arr, i32_id]);
+                    decos.inst(op::DECORATE, &[arr, dec::ARRAY_STRIDE, 4]);
+                    let block = ids.take();
+                    w.inst(op::TYPE_STRUCT, &[block, arr]);
+                    decos.inst(op::DECORATE, &[block, dec::BLOCK]);
+                    decos.inst(op::MEMBER_DECORATE, &[block, 0, dec::OFFSET, 0]);
+                    let ptr = ids.take();
+                    w.inst(op::TYPE_POINTER, &[ptr, SC_UNIFORM, block]);
+                    w.inst(op::VARIABLE, &[ptr, var.id, SC_UNIFORM]);
+                    if let Some((set, binding)) = super::bindings::set_binding(var.handle) {
+                        decos.inst(op::DECORATE, &[var.id, dec::DESCRIPTOR_SET, set]);
+                        decos.inst(op::DECORATE, &[var.id, dec::BINDING, binding]);
+                    }
+                    if res.cbv_i32_ptr.is_none() {
+                        let p = ids.take();
+                        w.inst(op::TYPE_POINTER, &[p, SC_UNIFORM, i32_id]);
+                        res.cbv_i32_ptr = Some(p);
+                    }
+                }
                 other => {
                     return Err(Unwritable::Unsupported(match other {
                         super::intrinsics::Handle::UserData => "push constants (not yet emitted)",
@@ -669,6 +747,16 @@ pub(crate) fn write(
                         _ => "resource (not yet emitted)",
                     }));
                 }
+            }
+        }
+        // The constant-buffer handles, so a `cbufferLoadLegacy` can pick the
+        // push-constant or uniform storage class for the handle it is given.
+        for var in &bindings.variables {
+            if matches!(
+                var.handle,
+                super::intrinsics::Handle::UserData | super::intrinsics::Handle::RootCbv(_)
+            ) {
+                res.const_vars.push((var.id, var.handle));
             }
         }
         // Splice the decorations in just before the types: find where the type
@@ -885,6 +973,36 @@ fn emit_intrinsic(
             Ok(())
         }
 
+        // A constant-buffer row load: `cbufferLoadLegacy.i32(handle, row)` reads
+        // the 16-byte row `row` (4 dwords) from the user-data push-constant
+        // block or a root CBV, and returns it as a 4-element struct.
+        "cbufferLoadLegacy.i32" => {
+            let h = ops.first().copied().ok_or(Unwritable::Intrinsic)?;
+            let row = ops.get(1).copied().ok_or(Unwritable::Intrinsic)?;
+            let (ptr_ty, class) = res
+                .const_ptr_for(operand(h))
+                .ok_or(Unwritable::Intrinsic)?;
+            let four = res.four.ok_or(Unwritable::Intrinsic)?;
+            let zero = res.zero.ok_or(Unwritable::Intrinsic)?;
+            // The row index is a dword index: `row * 4`.
+            let base = ids.take();
+            w.result(op::I_MUL, res.i32, base, &[operand(row), four]);
+            // Load the four dwords `base .. base+3` and build the struct.
+            let mut fields = Vec::with_capacity(4);
+            for &kc in &res.dword_offsets {
+                let idx = ids.take();
+                w.result(op::I_ADD, res.i32, idx, &[base, kc]);
+                let chain = ids.take();
+                w.result(op::ACCESS_CHAIN, ptr_ty, chain, &[operand(h), zero, idx]);
+                let d = ids.take();
+                w.result(op::LOAD, res.i32, d, &[chain]);
+                fields.push(d);
+            }
+            w.result(op::COMPOSITE_CONSTRUCT, _ty, _id, &fields);
+            let _ = class;
+            Ok(())
+        }
+
         // A raw buffer store: write the first data word at byte offset `at`.
         // The variable is a Block struct wrapping a runtime array of i32, so the
         // dword index is `at / 4` and the access chain is [var, 0, dword].
@@ -910,7 +1028,7 @@ fn emit_intrinsic(
 
 /// The type ids and helper constants an intrinsic needs, gathered once by the
 /// resource pass and threaded to every `emit_intrinsic` call.
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone)]
 struct Res {
     /// The `i32` type.
     i32: Id,
@@ -924,6 +1042,32 @@ struct Res {
     zero: Option<Id>,
     /// The module's `OpTypeBool` id, the result type of a compare.
     bool_ty: Option<Id>,
+    /// `OpTypePointer PushConstant i32`, the pointer a `cbufferLoadLegacy`
+    /// access chain into the user-data block yields.
+    push_i32_ptr: Option<Id>,
+    /// `OpTypePointer Uniform i32`, the pointer a root-CBV load yields.
+    cbv_i32_ptr: Option<Id>,
+    /// Which constant-buffer variable each handle id names, so a
+    /// `cbufferLoadLegacy` picks the right storage class (push constant vs.
+    /// uniform).
+    const_vars: Vec<(Id, super::intrinsics::Handle)>,
+    /// The `i32` constant `4`, the dwords in a constant-buffer row.
+    four: Option<Id>,
+    /// The `i32` constants `0..=3`, the dword offsets within a row.
+    dword_offsets: Vec<Id>,
+}
+
+impl Res {
+    /// The pointer type and storage class a constant-buffer load through the
+    /// variable `id` yields, or `None` if `id` is not a constant-buffer variable.
+    fn const_ptr_for(&self, id: Id) -> Option<(Id, u32)> {
+        let (_, handle) = self.const_vars.iter().find(|(v, _)| *v == id)?;
+        match handle {
+            super::intrinsics::Handle::UserData => Some((self.push_i32_ptr?, SC_PUSH_CONSTANT)),
+            super::intrinsics::Handle::RootCbv(_) => Some((self.cbv_i32_ptr?, SC_UNIFORM)),
+            _ => None,
+        }
+    }
 }
 
 /// The SPIR-V opcode for a DXIL `binary` intrinsic, chosen by its DXIL opcode
@@ -1087,16 +1231,12 @@ fn int_literal(v: i64, bits: u32) -> Vec<u32> {
 }
 
 /// Writes an integer constant inline (for an array length) and returns its id.
-fn const_u32(w: &mut Words, ids: &mut Ids, v: u32) -> Id {
+/// A `u32` constant of the module's `i32` type, for an array length. The type is
+/// passed in (never emitted here: a duplicate `OpTypeInt` is invalid, and a type
+/// emitted in the body is invalid too).
+fn const_u32(w: &mut Words, ids: &mut Ids, i32_ty: Id, v: u32) -> Id {
     let id = ids.take();
-    // The type: a fresh `OpTypeInt 32 0` would need a slot, but a length is
-    // read as an unsigned 32-bit value, and SPIR-V accepts any integer type
-    // constant here. Emit a local `OpTypeInt`/`OpConstant` pair. This is the
-    // only place a type is created late; arrays with a literal length are rare
-    // and it keeps the type section simple.
-    let ty = ids.take();
-    w.inst(op::TYPE_INT, &[ty, 32, 0]);
-    w.result(op::CONSTANT, ty, id, &[v]);
+    w.result(op::CONSTANT, i32_ty, id, &[v]);
     id
 }
 
@@ -1339,6 +1479,22 @@ mod tests {
         match validator.validate(&words, None) {
             Ok(()) => println!("spirv-val: the UAV module is valid"),
             Err(e) => panic!("spirv-val rejected the UAV module: {e}"),
+        }
+    }
+
+    /// The user-data module (push constant → UAV) is valid SPIR-V.
+    #[test]
+    fn the_user_data_module_is_valid_spirv() {
+        let bytes = super::super::user_data_to_uav_compute([1, 1, 1]);
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let validator = spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_3));
+        use spirv_tools::val::Validator;
+        match validator.validate(&words, None) {
+            Ok(()) => println!("spirv-val: the user-data module is valid"),
+            Err(e) => panic!("spirv-val rejected the user-data module: {e}"),
         }
     }
 

@@ -340,3 +340,193 @@ fn uav_write_dispatches_and_reads_back() {
     }
     println!("uav pipeline: the shader wrote through the binding, and it read back");
 }
+
+/// The push-constant path: a shader reads a dword from the user-data block and
+/// writes it to a root UAV. The host pushes `0x12345678` and reads it back.
+///
+/// This proves the second resource kind. The user-data handle decodes to a
+/// `PushConstant` block of `i32`, the `cbufferLoadLegacy.i32` reads row 0 as four
+/// `OpLoad`s and a `OpCompositeConstruct`, the value is extracted, and the UAV
+/// store writes it. If the push-constant range or the block's `Offset` were
+/// wrong, the readback would be 0 or garbage.
+#[test]
+fn user_data_dispatches_and_reads_back() {
+    let Some(runtime) = Runtime::get() else {
+        eprintln!("vulkan: no device on this machine, skipping");
+        return;
+    };
+    let device = runtime.device();
+    let spirv = darner_shader::emit::spirv::user_data_to_uav_compute([1, 1, 1]);
+    // SAFETY: `spirv` is whole words; the slice borrows it.
+    let words: &[u32] =
+        unsafe { std::slice::from_raw_parts(spirv.as_ptr() as *const u32, spirv.len() / 4) };
+    let code = vk::ShaderModuleCreateInfo::default().code(words);
+    // SAFETY: `words` outlives the call, `device` is live.
+    let module = unsafe { device.create_shader_module(&code, None) }
+        .expect("vkCreateShaderModule accepted the user-data shader");
+
+    // Set 1 binding 2048: the root UAV. The push-constant range is the block.
+    let binding = vk::DescriptorSetLayoutBinding::default()
+        .binding(2048)
+        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+        .descriptor_count(1)
+        .stage_flags(vk::ShaderStageFlags::COMPUTE);
+    let set_binding = [binding];
+    let set_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&set_binding);
+    // SAFETY: the info borrows `set_binding`.
+    let set_layout = unsafe { device.create_descriptor_set_layout(&set_info, None) }
+        .expect("vkCreateDescriptorSetLayout");
+    let empty_info = vk::DescriptorSetLayoutCreateInfo::default();
+    // SAFETY: an empty layout is valid.
+    let set0 = unsafe { device.create_descriptor_set_layout(&empty_info, None) }
+        .expect("vkCreateDescriptorSetLayout");
+    let set_layouts = [set0, set_layout];
+    // 256 bytes of push constants, which is what the shader's block declares.
+    let pc_range = [vk::PushConstantRange::default()
+        .stage_flags(vk::ShaderStageFlags::COMPUTE)
+        .offset(0)
+        .size(256)];
+    let pl_info = vk::PipelineLayoutCreateInfo::default()
+        .set_layouts(&set_layouts)
+        .push_constant_ranges(&pc_range);
+    // SAFETY: the layouts and range are live.
+    let layout = unsafe { device.create_pipeline_layout(&pl_info, None) }
+        .expect("vkCreatePipelineLayout");
+
+    let entry = std::ffi::CString::new("main").unwrap();
+    let stage = vk::PipelineShaderStageCreateInfo::default()
+        .stage(vk::ShaderStageFlags::COMPUTE)
+        .module(module)
+        .name(&entry);
+    let info = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout);
+    // SAFETY: `info` names a live module and layout.
+    let pipeline = unsafe {
+        device.create_compute_pipelines(vk::PipelineCache::null(), &[info], None)
+    }
+    .expect("the driver compiled the user-data shader")
+    .remove(0);
+    println!("user-data pipeline: compiled by {}", runtime_name(runtime));
+
+    // A host-visible storage buffer for the UAV.
+    let buf_size = 16u64;
+    let buf_info = vk::BufferCreateInfo::default()
+        .size(buf_size)
+        .usage(vk::BufferUsageFlags::STORAGE_BUFFER)
+        .sharing_mode(vk::SharingMode::EXCLUSIVE);
+    // SAFETY: a plain buffer create.
+    let buffer = unsafe { device.create_buffer(&buf_info, None) }.expect("vkCreateBuffer");
+    // SAFETY: just created.
+    let req = unsafe { device.get_buffer_memory_requirements(buffer) };
+    let (memory, _) = super::memory::allocate(runtime, &req, super::memory::Kind::Upload, false, false, "ud-uav")
+        .expect("upload allocation");
+    // SAFETY: `buffer` needs `memory` at offset 0.
+    unsafe { device.bind_buffer_memory(buffer, memory, 0) }.expect("vkBindBufferMemory");
+    // SAFETY: mapping the whole allocation.
+    let ptr = unsafe { device.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) }
+        .expect("vkMapMemory") as *mut u8;
+    // SAFETY: `ptr` maps at least `buf_size` bytes.
+    unsafe { std::ptr::write_bytes(ptr, 0, buf_size as usize) };
+
+    let pool_size = [vk::DescriptorPoolSize::default()
+        .ty(vk::DescriptorType::STORAGE_BUFFER)
+        .descriptor_count(1)];
+    let pool_info = vk::DescriptorPoolCreateInfo::default().pool_sizes(&pool_size).max_sets(1);
+    // SAFETY: the pool info borrows `pool_size`.
+    let pool = unsafe { device.create_descriptor_pool(&pool_info, None) }.expect("vkCreateDescriptorPool");
+    let set_layouts = [set_layout];
+    let set_alloc = vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&set_layouts);
+    // SAFETY: the pool and layout are live.
+    let set = unsafe { device.allocate_descriptor_sets(&set_alloc) }.expect("vkAllocateDescriptorSets")[0];
+    let buf_write = vk::DescriptorBufferInfo::default().buffer(buffer).offset(0).range(buf_size);
+    let buf_writes = [buf_write];
+    let write = vk::WriteDescriptorSet::default()
+        .dst_set(set)
+        .dst_binding(2048)
+        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+        .buffer_info(&buf_writes);
+    // SAFETY: the write borrows `buf_writes`.
+    unsafe { device.update_descriptor_sets(&[write], &[]) };
+
+    // The push constants: 0x12345678 in the first dword.
+    let mut push = [0u8; 256];
+    push[0..4].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+
+    let pool_create = vk::CommandPoolCreateInfo::default()
+        .queue_family_index(runtime.family_index(super::device::Family::Graphics))
+        .flags(vk::CommandPoolCreateFlags::TRANSIENT);
+    // SAFETY: the family index came from the device.
+    let cmd_pool = unsafe { device.create_command_pool(&pool_create, None) }.expect("vkCreateCommandPool");
+    let cb_alloc = vk::CommandBufferAllocateInfo::default()
+        .command_pool(cmd_pool)
+        .level(vk::CommandBufferLevel::PRIMARY)
+        .command_buffer_count(1);
+    // SAFETY: the pool is alive.
+    let cb = unsafe { device.allocate_command_buffers(&cb_alloc) }.expect("allocate")[0];
+    let begin = vk::CommandBufferBeginInfo::default()
+        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+    // SAFETY: the command buffer was just allocated.
+    unsafe { device.begin_command_buffer(cb, &begin) }.expect("begin");
+    // SAFETY: `cb` is recording; the pipeline, layout and set are live.
+    unsafe {
+        device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);
+        device.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, layout, 1, &[set], &[]);
+        let bytes: &[u8] = &push;
+        device.cmd_push_constants(cb, layout, vk::ShaderStageFlags::COMPUTE, 0, bytes);
+        device.cmd_dispatch(cb, 1, 1, 1);
+    }
+    // SAFETY: begun above.
+    unsafe { device.end_command_buffer(cb) }.expect("end");
+
+    let mut sem_type = vk::SemaphoreTypeCreateInfo::default()
+        .semaphore_type(vk::SemaphoreType::TIMELINE)
+        .initial_value(0);
+    let sem_create = vk::SemaphoreCreateInfo::default().push_next(&mut sem_type);
+    // SAFETY: `sem_create` outlives the call.
+    let semaphore = unsafe { device.create_semaphore(&sem_create, None) }.expect("semaphore");
+    let cmd_info = vk::CommandBufferSubmitInfo::default().command_buffer(cb);
+    let signal = vk::SemaphoreSubmitInfo::default()
+        .semaphore(semaphore)
+        .value(1)
+        .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS);
+    let submit = vk::SubmitInfo2::default()
+        .command_buffer_infos(std::slice::from_ref(&cmd_info))
+        .signal_semaphore_infos(std::slice::from_ref(&signal));
+    // SAFETY: everything named is alive and recorded; the guard makes the queue
+    // exclusive.
+    unsafe {
+        let _queue = runtime.submission();
+        device.queue_submit2(
+            runtime.queue(super::device::Family::Graphics),
+            std::slice::from_ref(&submit),
+            vk::Fence::null(),
+        )
+    }
+    .expect("vkQueueSubmit2");
+    let wait = vk::SemaphoreWaitInfo::default()
+        .semaphores(std::slice::from_ref(&semaphore))
+        .values(&[1u64]);
+    // SAFETY: a timeline semaphore.
+    let waited = unsafe { device.wait_semaphores(&wait, 5_000_000_000) };
+    assert_eq!(waited, Ok(()), "the dispatch should finish within 5 s");
+
+    // SAFETY: `ptr` maps the buffer's memory.
+    let got = unsafe { std::ptr::read_volatile(ptr as *const u32) };
+    println!("user-data readback: dword 0 = {got:#x} (expected 0x12345678)");
+    assert_eq!(got, 0x1234_5678, "the shader copied the push constant to the UAV");
+
+    // SAFETY: nothing is using these any more.
+    unsafe {
+        device.unmap_memory(memory);
+        device.destroy_semaphore(semaphore, None);
+        device.destroy_command_pool(cmd_pool, None);
+        device.destroy_buffer(buffer, None);
+        device.free_memory(memory, None);
+        device.destroy_descriptor_pool(pool, None);
+        device.destroy_pipeline(pipeline, None);
+        device.destroy_pipeline_layout(layout, None);
+        device.destroy_descriptor_set_layout(set_layout, None);
+        device.destroy_descriptor_set_layout(set0, None);
+        device.destroy_shader_module(module, None);
+    }
+    println!("user-data pipeline: the push constant reached the shader and the UAV");
+}

@@ -158,3 +158,64 @@ pub fn uav_write_compute(threads: [u32; 3]) -> Vec<u8> {
     write(&m.view(), &flow, Stage::Compute { threads })
         .expect("a UAV-writing compute shader always writes")
 }
+
+/// A compute module that reads a dword from the user-data push-constant block
+/// and writes it to a root UAV: `u0[0] = userData[0]`.
+///
+/// This proves the push-constant path the same way [`uav_write_compute`] proves
+/// the storage path: the user-data handle decodes to a `PushConstant` block, the
+/// `cbufferLoadLegacy.i32` reads row 0 (four dwords) as an `OpLoad` through an
+/// access chain, and the value is stored through the UAV. The host supplies the
+/// push-constant bytes; the shader copies them into memory that can be read
+/// back.
+pub fn user_data_to_uav_compute(threads: [u32; 3]) -> Vec<u8> {
+    use crate::emit::bitcode::{Attr, Module, Term};
+    use crate::emit::spirv::writer::{write, Stage};
+    use crate::ir::{Block, Exit, Program};
+
+    let mut s = crate::emit::shader::Shader::new(false);
+    let b = s.entry;
+    let ud = s.user_data_handle();
+    let uav = s.root_uav_handle(0);
+    let row = s.m.i32(0);
+    // The 16-byte row as a 4-element struct; element 0 is the first dword.
+    let r = s.op(
+        b,
+        "cbufferLoadLegacy.i32",
+        Attr::ReadOnly,
+        s.t.cbuf_ret,
+        59,
+        &[ud, row],
+    );
+    let d0 = s.m.extract(b, r, 0);
+    let zero = s.m.i32(0);
+    let undef = s.m.undef(s.t.i32);
+    let all = s.m.i8(3);
+    let align = s.m.i32(4);
+    s.op(
+        b,
+        "rawBufferStore.i32",
+        Attr::NoUnwind,
+        s.t.void,
+        140,
+        &[uav, zero, undef, d0, d0, d0, d0, all, align],
+    );
+    s.m.terminate(b, Term::Ret);
+
+    let m: Module = s.m;
+    let program = Program {
+        wave64: false,
+        vgprs: 4,
+        blocks: vec![Block {
+            offset: 0,
+            preds: Vec::new(),
+            phis: Vec::new(),
+            insts: Vec::new(),
+            exit: Exit::End,
+        }],
+        inputs: Vec::new(),
+    };
+    let flow = structure::structure(&program);
+    write(&m.view(), &flow, Stage::Compute { threads })
+        .expect("a user-data-reading compute shader always writes")
+}
