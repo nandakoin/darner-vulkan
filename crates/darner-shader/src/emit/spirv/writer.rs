@@ -210,14 +210,17 @@ mod op {
     pub const F_ORD_GREATER_THAN_EQUAL: u32 = 190;
     pub const F_UNORD_GREATER_THAN_EQUAL: u32 = 191;
     pub const SELECT: u32 = 169;
+    // The cast opcodes, all re-derived from the assembler (they had been off by
+    // one or more: `ConvertFToU` is 109, not 110, and the whole float<->int
+    // family shifted). Getting one wrong miscompiles every cast that uses it.
     pub const S_CONVERT: u32 = 114;
     pub const U_CONVERT: u32 = 113;
-    pub const F_CONVERT: u32 = 112;
+    pub const F_CONVERT: u32 = 115;
     pub const BITCAST: u32 = 124;
-    pub const CONVERT_F_TO_S: u32 = 111;
-    pub const CONVERT_F_TO_U: u32 = 110;
-    pub const CONVERT_S_TO_F: u32 = 109;
-    pub const CONVERT_U_TO_F: u32 = 108;
+    pub const CONVERT_F_TO_S: u32 = 110;
+    pub const CONVERT_F_TO_U: u32 = 109;
+    pub const CONVERT_S_TO_F: u32 = 111;
+    pub const CONVERT_U_TO_F: u32 = 112;
     pub const ACCESS_CHAIN: u32 = 65;
     pub const LOAD: u32 = 61;
     pub const STORE: u32 = 62;
@@ -589,6 +592,11 @@ pub(crate) fn write(
     let mut f64_result = false;
     // A 64-bit atomic needs `Int64Atomics` and an i64 storage-buffer pointer.
     let mut i64_atomic = false;
+    // `legacyF16ToF32` widens the low half of an i32 (an f16) to f32. Done by
+    // bit manipulation, not `OpFConvert`, so no `Float16` capability and no
+    // `shaderFloat16` device feature are needed; the constant pool it needs is
+    // declared in the type section, so it is set up only when the op appears.
+    let mut want_f16_widen = false;
     for inst in module.insts {
         if let crate::emit::bitcode::Op::Call(f, _) = &inst.op {
             let name = super::intrinsics::short_name(super::intrinsics::call_name(module, *f));
@@ -613,6 +621,9 @@ pub(crate) fn write(
             if name.starts_with("atomicBinOp.i64") || name.starts_with("atomicCompareExchange.i64")
             {
                 i64_atomic = true;
+            }
+            if name.starts_with("legacyF16ToF32") {
+                want_f16_widen = true;
             }
         }
     }
@@ -1023,6 +1034,37 @@ pub(crate) fn write(
         let p = ids.take();
         w.inst(op::TYPE_POINTER, &[p, SC_STORAGE_BUFFER, i64_id]);
         res.storage_i64_ptr = Some(p);
+        res.i32 = i32_ty;
+    }
+    // `legacyF16ToF32`: the bit-manipulation constants. All are i32 (the module's
+    // 32-bit integer), declared here so the widening can run in the body; a
+    // constant may not appear in a function. The f32 `2^-24` is the weight of a
+    // half's mantissa in a subnormal.
+    if want_f16_widen {
+        let f32_id = res
+            .f32_ty
+            .ok_or(Unwritable::Unsupported("no f32 for a legacyF16ToF32"))?;
+        // The f32 `2^-24` first, so it is not interleaved with the closure below.
+        let two_pow_neg24 = ids.take();
+        w.result(op::CONSTANT, f32_id, two_pow_neg24, &[0x3380_0000]);
+        let mut small = |v: u32| {
+            let id = ids.take();
+            w.result(op::CONSTANT, i32_ty, id, &[v]);
+            id
+        };
+        res.f16_widen = Some(F16Widen {
+            mask16: small(0xFFFF),
+            sign16: small(0x8000),
+            exp_mask: small(0x1F),
+            mant_mask: small(0x3FF),
+            shift_exp: small(10),
+            shift_mant: small(13),
+            shift_sign: small(16),
+            exp_bias: small(112),
+            shift_f32_exp: small(23),
+            inf_bits: small(0x7F80_0000),
+            two_pow_neg24,
+        });
         res.i32 = i32_ty;
     }
     // Decorations go in the annotation section, which precedes every type
@@ -1617,6 +1659,73 @@ fn emit_intrinsic(
             let mul = ids.take();
             w.result(op::F_MUL, _ty, mul, &[operand(a), operand(b)]);
             w.result(op::F_ADD, _ty, _id, &[mul, operand(c)]);
+            Ok(())
+        }
+
+        // `legacyF16ToF32(h)`: the low half of `h` is an f16, widened to f32.
+        //
+        // Done by bit manipulation, not `OpFConvert`, so it needs neither the
+        // `Float16` capability nor the `shaderFloat16` device feature (which
+        // this port does not request). Exact for every input:
+        //
+        //   h    = x & 0xFFFF
+        //   sign = h & 0x8000
+        //   exp  = (h >> 10) & 0x1F
+        //   mant = h & 0x3FF
+        //
+        //   normal    (1<=exp<=30): bits = (sign<<16) | ((exp+112)<<23) | (mant<<13)
+        //   zero/sub  (exp==0)    : bits = (sign<<16) | bitcast(ConvertSToF(mant) * 2^-24)
+        //   inf/NaN   (exp==31)   : bits = (sign<<16) | 0x7F800000 | (mant<<13)
+        "legacyF16ToF32" => {
+            let x = ops.first().copied().ok_or(Unwritable::Intrinsic)?;
+            let c = res.f16_widen.as_ref().ok_or(Unwritable::Intrinsic)?;
+            let i32_ty = res.i32;
+            let f32_ty = res.f32_ty.ok_or(Unwritable::Intrinsic)?;
+            let bool_ty = res.bool_ty.ok_or(Unwritable::Intrinsic)?;
+            let zero = res.zero.ok_or(Unwritable::Intrinsic)?;
+            // A binary i32 op on two already-materialised ids. `$a`/`$b` must be
+            // plain ids, not expressions that touch `ids`/`w`.
+            macro_rules! op2 {
+                ($opcode:expr, $a:expr, $b:expr) => {{
+                    let (a, b) = ($a, $b);
+                    let r = ids.take();
+                    w.result($opcode, i32_ty, r, &[a, b]);
+                    r
+                }};
+            }
+            let h = op2!(op::BITWISE_AND, operand(x), c.mask16);
+            let sign = op2!(op::BITWISE_AND, h, c.sign16);
+            let exp_shift = op2!(op::SHIFT_RIGHT_LOGICAL, h, c.shift_exp);
+            let exp = op2!(op::BITWISE_AND, exp_shift, c.exp_mask);
+            let mant = op2!(op::BITWISE_AND, h, c.mant_mask);
+            let sign_hi = op2!(op::SHIFT_LEFT, sign, c.shift_sign);
+            // normal: (sign<<16) | ((exp+112)<<23) | (mant<<13)
+            let exp_biased = op2!(op::I_ADD, exp, c.exp_bias);
+            let exp_bits = op2!(op::SHIFT_LEFT, exp_biased, c.shift_f32_exp);
+            let mant_bits = op2!(op::SHIFT_LEFT, mant, c.shift_mant);
+            let sign_or_exp = op2!(op::BITWISE_OR, sign_hi, exp_bits);
+            let normal = op2!(op::BITWISE_OR, sign_or_exp, mant_bits);
+            // inf/NaN: (sign<<16) | 0x7F800000 | (mant<<13)
+            let sign_or_inf = op2!(op::BITWISE_OR, sign_hi, c.inf_bits);
+            let inf = op2!(op::BITWISE_OR, sign_or_inf, mant_bits);
+            // zero/subnormal: value = (f32)mant * 2^-24, then the sign applied.
+            let mant_f = ids.take();
+            w.result(op::CONVERT_S_TO_F, f32_ty, mant_f, &[mant]);
+            let sub_val = ids.take();
+            w.result(op::F_MUL, f32_ty, sub_val, &[mant_f, c.two_pow_neg24]);
+            let sub_bits = ids.take();
+            w.result(op::BITCAST, i32_ty, sub_bits, &[sub_val]);
+            let sub = op2!(op::BITWISE_OR, sign_hi, sub_bits);
+            // exp == 0 ? sub : (exp == 31 ? inf : normal)
+            let is_zero_exp = ids.take();
+            w.result(op::I_EQUAL, bool_ty, is_zero_exp, &[exp, zero]);
+            let is_inf_exp = ids.take();
+            w.result(op::I_EQUAL, bool_ty, is_inf_exp, &[exp, c.exp_mask]);
+            let hi = ids.take();
+            w.result(op::SELECT, i32_ty, hi, &[is_inf_exp, inf, normal]);
+            let bits = ids.take();
+            w.result(op::SELECT, i32_ty, bits, &[is_zero_exp, sub, hi]);
+            w.result(op::BITCAST, f32_ty, _id, &[bits]);
             Ok(())
         }
 
@@ -2668,6 +2777,42 @@ struct Res {
     /// id (see `intrinsics::heap_kinds`). `createHandleFromHeap` reads the image
     /// heap when the kind is a texture, the buffer heap otherwise.
     heap_kind_of: Vec<(Id, u32)>,
+    /// The constants a `legacyF16ToF32` widening needs, declared in the type
+    /// section (a constant cannot appear in a function body).
+    f16_widen: Option<F16Widen>,
+}
+
+/// The i32 constants and the two f32 constants a `legacyF16ToF32` needs.
+///
+/// The widening is done by bit manipulation so it needs neither the `Float16`
+/// capability nor the `shaderFloat16` device feature. The layout of an f16
+/// (sign 1, exponent 5 bias 15, mantissa 10) and an f32 (sign 1, exponent 8
+/// bias 127, mantissa 23) are both fixed by IEEE-754.
+#[derive(Default, Clone)]
+struct F16Widen {
+    /// `0xFFFF`: the mask that isolates the low half.
+    mask16: Id,
+    /// `0x8000`: the sign bit of the half.
+    sign16: Id,
+    /// `0x1F`: the five exponent bits of the half.
+    exp_mask: Id,
+    /// `0x3FF`: the ten mantissa bits of the half.
+    mant_mask: Id,
+    /// The shift `10`, half exponent → integer.
+    shift_exp: Id,
+    /// The shift `13`, half mantissa → f32 mantissa.
+    shift_mant: Id,
+    /// The shift `16`, half sign bit → f32 sign bit.
+    shift_sign: Id,
+    /// The bias adjustment `112` (`127 - 15`) added to a normal half's exponent.
+    exp_bias: Id,
+    /// The shift `23`, an f32 exponent → its bit position.
+    shift_f32_exp: Id,
+    /// `0x7F800000`: the f32 exponent field, all ones (inf/NaN).
+    inf_bits: Id,
+    /// The f32 constant `2^-24`, the weight of the half's mantissa in a
+    /// subnormal (`mant * 2^-24`).
+    two_pow_neg24: Id,
 }
 
 impl Res {
@@ -3608,6 +3753,90 @@ mod tests {
         match validator.validate(&words, None) {
             Ok(()) => println!("spirv-val: the diamond control-flow module is valid"),
             Err(e) => panic!("spirv-val rejected the diamond control-flow module: {e}"),
+        }
+    }
+
+    /// `legacyF16ToF32` is widened by bit manipulation (no `Float16`
+    /// capability, no `shaderFloat16` feature) and the result is valid SPIR-V.
+    ///
+    /// The widening is exact; the host proves the *value* (`0x3C00` f16 `1.0`
+    /// → `0x3F800000` f32 `1.0`) by reading `u0[0]` back. Here it is proved
+    /// *valid*: a format the NVIDIA driver must not crash on.
+    #[test]
+    fn the_f16_widening_module_is_valid_spirv() {
+        let bytes = super::super::f16_to_f32_to_uav_compute([1, 1, 1]);
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let validator = spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_3));
+        use spirv_tools::val::Validator;
+        match validator.validate(&words, None) {
+            Ok(()) => println!("spirv-val: the f16-widening module is valid"),
+            Err(e) => panic!("spirv-val rejected the f16-widening module: {e}"),
+        }
+    }
+
+    /// The f16 widening's *arithmetic* is exact, checked against known values by
+    /// replaying the same bit sequence in Rust. Validity alone would not catch a
+    /// wrong bit layout; this does.
+    #[test]
+    fn the_f16_widening_arithmetic_matches_ieee() {
+        // The exact sequence the `legacyF16ToF32` arm emits, in u32/i32 terms.
+        fn widen(h: u32) -> u32 {
+            let h = h & 0xFFFF;
+            let sign = h & 0x8000;
+            let exp = (h >> 10) & 0x1F;
+            let mant = h & 0x3FF;
+            let sign_hi = sign << 16;
+            if exp == 0 {
+                // zero/subnormal: (f32)mant * 2^-24, sign applied to the bits.
+                let v = (mant as f32) * (2.0f32).powi(-24);
+                sign_hi | v.to_bits()
+            } else if exp == 0x1F {
+                sign_hi | 0x7F80_0000 | (mant << 13)
+            } else {
+                sign_hi | ((exp + 112) << 23) | (mant << 13)
+            }
+        }
+        // 1.0, 2.0, -1.0, 0.5, +0, -0, inf, and a normal with a mantissa.
+        let cases = [
+            (0x3C00u32, 1.0f32),
+            (0x4000, 2.0),
+            (0xBC00, -1.0),
+            (0x3800, 0.5),
+            (0x0000, 0.0),
+            (0x8000, -0.0),
+            (0x3555, 0.333_251_95), // a value with a nonzero mantissa
+        ];
+        for (h, want) in cases {
+            let got = f32::from_bits(widen(h));
+            assert_eq!(got, want, "f16 {h:#06x} widened to {got}, wanted {want}");
+        }
+        assert_eq!(widen(0x7C00), 0x7F80_0000, "f16 +inf -> f32 +inf");
+        assert_eq!(widen(0xFC00), 0xFF80_0000, "f16 -inf -> f32 -inf");
+    }
+
+    /// The float<->int cast opcodes are the assembler's, not recalled: a module
+    /// that actually casts (`UiToFp`, `FpToUi`, `Bitcast`, `UConvert`) is valid
+    /// SPIR-V.
+    ///
+    /// This test exists because the cast table had been wrong: `ConvertFToU` is
+    /// 109 (the writer had 110), and the whole float<->int family was shifted.
+    /// `spirv-val` on a casting module is what catches it; the comparison tests
+    /// could not.
+    #[test]
+    fn the_cast_module_is_valid_spirv() {
+        let bytes = super::super::casts_to_uav_compute([1, 1, 1]);
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let validator = spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_3));
+        use spirv_tools::val::Validator;
+        match validator.validate(&words, None) {
+            Ok(()) => println!("spirv-val: the cast module is valid"),
+            Err(e) => panic!("spirv-val rejected the cast module: {e}"),
         }
     }
 

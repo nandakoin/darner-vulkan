@@ -335,6 +335,124 @@ pub fn user_data_to_uav_compute(threads: [u32; 3]) -> Vec<u8> {
         .expect("a user-data-reading compute shader always writes")
 }
 
+/// A compute module that widens a known half to f32 with `legacyF16ToF32` and
+/// writes the resulting **bits** to `u0[0]`.
+///
+/// The half is the constant `0x3C00` (f16 `1.0`). Widened exactly it is the f32
+/// `1.0`, bits `0x3F800000`. A host that reads `u0[0]` back and sees
+/// `0x3F800000` has proof the bit-manipulation widening is right for a normal
+/// value, with no `Float16` capability and no `shaderFloat16` device feature.
+/// The f32 is bitcast to i32 only because `rawBufferStore.i32` stores dwords.
+pub fn f16_to_f32_to_uav_compute(threads: [u32; 3]) -> Vec<u8> {
+    use crate::emit::bitcode::{Attr, Module, Term};
+    use crate::emit::spirv::writer::{write, Stage};
+    use crate::ir::{Block, Exit, Program};
+
+    let mut s = crate::emit::shader::Shader::new(false);
+    let b = s.entry;
+    let uav = s.root_uav_handle(0);
+    let half = s.m.i32(0x3C00);
+    let f = s.op(
+        b,
+        "legacyF16ToF32",
+        Attr::ReadNone,
+        s.t.f32,
+        131,
+        &[half],
+    );
+    let bits = s.m.cast(b, crate::emit::bitcode::Cast::Bitcast, f, s.t.i32);
+    let zero = s.m.i32(0);
+    let undef = s.m.undef(s.t.i32);
+    let all = s.m.i8(3);
+    let align = s.m.i32(4);
+    s.op(
+        b,
+        "rawBufferStore.i32",
+        Attr::NoUnwind,
+        s.t.void,
+        140,
+        &[uav, zero, undef, bits, bits, bits, bits, all, align],
+    );
+    s.m.terminate(b, Term::Ret);
+
+    let m: Module = s.m;
+    let program = Program {
+        wave64: false,
+        vgprs: 4,
+        blocks: vec![Block {
+            offset: 0,
+            preds: Vec::new(),
+            phis: Vec::new(),
+            insts: Vec::new(),
+            exit: Exit::End,
+        }],
+        inputs: Vec::new(),
+    };
+    let flow = structure::structure(&program);
+    write(&m.view(), &flow, Stage::Compute { threads })
+        .expect("an f16-widening compute shader always writes")
+}
+
+/// A compute module that exercises the **cast** opcodes the module's types can
+/// express — `UiToFp`, `FpToUi`, `Bitcast`, and a zero-extending `UConvert`
+/// (i8 -> i32) — and writes their results to `u0`.
+///
+/// This is the guard for a real miscompile: `CONVERT_F_TO_U`, `CONVERT_S_TO_F`
+/// and friends had been recalled wrong (off by one or more), so every
+/// float<->int cast emitted the wrong SPIR-V opcode. A `spirv-val` pass on a
+/// module that actually casts is the only thing that would have caught it; the
+/// existing tests only compared integers, where the opcodes happened to be
+/// right. The host proves the **values**; here it proves the **opcodes**.
+pub fn casts_to_uav_compute(threads: [u32; 3]) -> Vec<u8> {
+    use crate::emit::bitcode::{Attr, Cast, Module, Term};
+    use crate::emit::spirv::writer::{write, Stage};
+    use crate::ir::{Block, Exit, Program};
+
+    let mut s = crate::emit::shader::Shader::new(false);
+    let b = s.entry;
+    let uav = s.root_uav_handle(0);
+    let i8t = s.m.int(8);
+    let one8 = s.m.i8(1);
+    // i8 -> i32 (zero extend, `UConvert`)
+    let wide = s.m.cast(b, Cast::ZExt, one8, s.t.i32);
+    // i32 -> f32 (`UiToFp` = `OpConvertUToF`)
+    let as_f = s.m.cast(b, Cast::UiToFp, wide, s.t.f32);
+    // f32 -> i32 (`FpToUi` = `OpConvertFToU`)
+    let back = s.m.cast(b, Cast::FpToUi, as_f, s.t.i32);
+    // f32 -> i32 bits (`Bitcast`)
+    let bits = s.m.cast(b, Cast::Bitcast, as_f, s.t.i32);
+    let zero = s.m.i32(0);
+    let undef = s.m.undef(s.t.i32);
+    let all = s.m.i8(3);
+    let align = s.m.i32(4);
+    s.op(
+        b,
+        "rawBufferStore.i32",
+        Attr::NoUnwind,
+        s.t.void,
+        140,
+        &[uav, zero, undef, back, bits, back, bits, all, align],
+    );
+    s.m.terminate(b, Term::Ret);
+
+    let m: Module = s.m;
+    let program = Program {
+        wave64: false,
+        vgprs: 4,
+        blocks: vec![Block {
+            offset: 0,
+            preds: Vec::new(),
+            phis: Vec::new(),
+            insts: Vec::new(),
+            exit: Exit::End,
+        }],
+        inputs: Vec::new(),
+    };
+    let flow = structure::structure(&program);
+    write(&m.view(), &flow, Stage::Compute { threads })
+        .expect("a casting compute shader always writes")
+}
+
 /// A compute module that reads a dword from a root SRV (`t0 space1`) and writes
 /// it to a root UAV: `u0[0] = s0[0]`.
 ///
