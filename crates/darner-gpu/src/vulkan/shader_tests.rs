@@ -1802,3 +1802,102 @@ fn thread_ids_dispatch_and_reach_the_device() {
     );
     println!("thread ids: the built-ins reached the device and produced a thread coordinate");
 }
+
+/// The `textureStore` shader — a typed texture UAV with format `Unknown` and
+/// the `StorageImageWriteWithoutFormat` capability — is accepted by the
+/// driver.
+///
+/// This closes a claim that had no evidence behind it. `869ab9f` enabled
+/// `shaderStorageImageWriteWithoutFormat` on the device **specifically so this
+/// shader would not fail at pipeline creation**, but the shader had only ever
+/// been checked structurally, in `darner-shader`, where nothing compiles
+/// SPIR-V. The device feature was asserted present; the shader that needs it
+/// was never handed to the driver. This is that hand-off.
+///
+/// **What it proves and does not.** It proves the driver accepts the module and
+/// builds a compute pipeline from it -- the capability, the `Unknown` image
+/// format, and the `OpTypeImage sampled=2` all pass pipeline creation, which is
+/// exactly the failure the feature was enabled to prevent. It does **not** run
+/// the dispatch or read a texel back: that needs a `GENERAL`-layout storage
+/// image and a staging copy, and this machine is starved. The dispatch half is
+/// left to a free-VRAM window rather than pretended here.
+///
+/// The descriptor layout declares a `STORAGE_IMAGE` at `ROOT_UAV_IMAGE_BASE`
+/// (`3072`), which is the binding `869ab9f` made the host actually build.
+#[test]
+fn the_texture_store_shader_compiles_into_a_pipeline() {
+    let Some(runtime) = Runtime::get() else {
+        eprintln!("vulkan: no device on this machine, skipping");
+        return;
+    };
+    // The shader writes a format-`Unknown` storage image; without the device
+    // feature this pipeline would not be creatable, so assert the feature first
+    // -- a failure here says which of the two is wrong.
+    assert!(
+        runtime.features.storage_image_write_without_format,
+        "this test exists to exercise shaderStorageImageWriteWithoutFormat, which \
+         device_comes_up says this card has"
+    );
+    let device = runtime.device();
+    let spirv = darner_shader::emit::spirv::texture_store_to_uav_compute([1, 1, 1]);
+    // SAFETY: `spirv` is whole words; the slice borrows it.
+    let words: &[u32] =
+        unsafe { std::slice::from_raw_parts(spirv.as_ptr() as *const u32, spirv.len() / 4) };
+    let code = vk::ShaderModuleCreateInfo::default().code(words);
+    // SAFETY: `words` outlives the call, `device` is live.
+    let module = match unsafe { device.create_shader_module(&code, None) } {
+        Ok(module) => module,
+        Err(e) => panic!(
+            "vkCreateShaderModule refused the textureStore shader ({e}); the emitter's \
+             SPIR-V for a format-Unknown storage image is not acceptable to this driver"
+        ),
+    };
+
+    // Set 1, binding 3072: the typed texture UAV. It is a STORAGE_IMAGE, not a
+    // STORAGE_BUFFER -- `869ab9f` is what made the host build this binding.
+    let binding = vk::DescriptorSetLayoutBinding::default()
+        .binding(super::descriptor::ROOT_UAV_IMAGE_BASE)
+        .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+        .descriptor_count(1)
+        .stage_flags(vk::ShaderStageFlags::COMPUTE);
+    let set_binding = [binding];
+    let set_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&set_binding);
+    // SAFETY: the info borrows `set_binding`, which outlives it.
+    let set_layout = unsafe { device.create_descriptor_set_layout(&set_info, None) }
+        .expect("vkCreateDescriptorSetLayout for a STORAGE_IMAGE binding");
+    let empty_info = vk::DescriptorSetLayoutCreateInfo::default();
+    // SAFETY: an empty layout is valid.
+    let set0 = unsafe { device.create_descriptor_set_layout(&empty_info, None) }
+        .expect("vkCreateDescriptorSetLayout");
+    let set_layouts = [set0, set_layout];
+    let pl_info = vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts);
+    // SAFETY: the layouts are live.
+    let layout = unsafe { device.create_pipeline_layout(&pl_info, None) }
+        .expect("vkCreatePipelineLayout");
+
+    let entry = std::ffi::CString::new("main").unwrap();
+    let stage = vk::PipelineShaderStageCreateInfo::default()
+        .stage(vk::ShaderStageFlags::COMPUTE)
+        .module(module)
+        .name(&entry);
+    let info = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout);
+    // SAFETY: `info` names a live module and layout.
+    let pipeline = unsafe {
+        device.create_compute_pipelines(vk::PipelineCache::null(), &[info], None)
+    }
+    .expect("the driver compiled the textureStore shader")
+    .remove(0);
+    println!("textureStore: compiled by {}", runtime_name(runtime));
+
+    // SAFETY: nothing is using these any more; no dispatch was recorded.
+    unsafe {
+        device.destroy_pipeline(pipeline, None);
+        device.destroy_pipeline_layout(layout, None);
+        device.destroy_descriptor_set_layout(set_layout, None);
+        device.destroy_descriptor_set_layout(set0, None);
+        device.destroy_shader_module(module, None);
+    }
+    println!(
+        "textureStore: the format-Unknown storage image is accepted at pipeline creation"
+    );
+}
