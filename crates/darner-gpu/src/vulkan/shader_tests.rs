@@ -1298,3 +1298,273 @@ fn atomic_compare_exchange_dispatches_and_reads_back() {
     }
     println!("compare-exchange pipeline: the conditional swap behaved both ways");
 }
+
+/// The texture path: a shader samples a 2D texture through the descriptor
+/// heap (`createHandleFromHeap` → an access chain into the sampled-image heap)
+/// and writes the red channel to a root UAV.
+///
+/// The host uploads a 1×1 texture of a known colour, binds it as a
+/// `COMBINED_IMAGE_SAMPLER` at set 2 binding 2 (the image heap), dispatches one
+/// thread, and reads the UAV back. The readback proves `sample.f32` lowered to
+/// `OpImageSampleExplicitLod` and that the texel reached the UAV.
+#[test]
+fn sample_texture_dispatches_and_reads_back() {
+    let Some(runtime) = Runtime::get() else {
+        eprintln!("vulkan: no device on this machine, skipping");
+        return;
+    };
+    if super::device::too_starved_to_submit() {
+        eprintln!("vulkan: too little free VRAM to submit, skipping");
+        return;
+    }
+    let device = runtime.device();
+    let spirv = darner_shader::emit::spirv::sample_to_uav_compute([1, 1, 1]);
+    // SAFETY: `spirv` is whole words; the slice borrows it.
+    let words: &[u32] =
+        unsafe { std::slice::from_raw_parts(spirv.as_ptr() as *const u32, spirv.len() / 4) };
+    let code = vk::ShaderModuleCreateInfo::default().code(words);
+    // SAFETY: `words` outlives the call, `device` is live.
+    let module = unsafe { device.create_shader_module(&code, None) }
+        .expect("vkCreateShaderModule accepted the sample shader");
+
+    // set 1: the UAV at binding 2048.
+    let uav_binding = vk::DescriptorSetLayoutBinding::default()
+        .binding(2048)
+        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+        .descriptor_count(1)
+        .stage_flags(vk::ShaderStageFlags::COMPUTE);
+    let set1_bindings = [uav_binding];
+    let set1_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&set1_bindings);
+    // SAFETY: the info borrows `set1_bindings`.
+    let set1_layout = unsafe { device.create_descriptor_set_layout(&set1_info, None) }
+        .expect("vkCreateDescriptorSetLayout set1");
+    // set 0: empty (the sampler is combined into the heap descriptor).
+    let empty_info = vk::DescriptorSetLayoutCreateInfo::default();
+    // SAFETY: an empty layout is valid.
+    let set0 = unsafe { device.create_descriptor_set_layout(&empty_info, None) }
+        .expect("vkCreateDescriptorSetLayout set0");
+    // set 2: the image heap, one combined image sampler at binding 2.
+    let heap_binding = vk::DescriptorSetLayoutBinding::default()
+        .binding(2)
+        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+        .descriptor_count(1)
+        .stage_flags(vk::ShaderStageFlags::COMPUTE);
+    let set2_bindings = [heap_binding];
+    let set2_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&set2_bindings);
+    // SAFETY: the info borrows `set2_bindings`.
+    let set2_layout = unsafe { device.create_descriptor_set_layout(&set2_info, None) }
+        .expect("vkCreateDescriptorSetLayout set2");
+
+    let set_layouts = [set0, set1_layout, set2_layout];
+    let pl_info = vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts);
+    // SAFETY: the layouts are live.
+    let layout = unsafe { device.create_pipeline_layout(&pl_info, None) }
+        .expect("vkCreatePipelineLayout");
+
+    let entry = std::ffi::CString::new("main").unwrap();
+    let stage = vk::PipelineShaderStageCreateInfo::default()
+        .stage(vk::ShaderStageFlags::COMPUTE)
+        .module(module)
+        .name(&entry);
+    let info = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout);
+    // SAFETY: `info` names a live module and layout.
+    let pipeline = unsafe {
+        device.create_compute_pipelines(vk::PipelineCache::null(), &[info], None)
+    }
+    .expect("the driver compiled the sample shader")
+    .remove(0);
+    println!("sample pipeline: compiled by {}", runtime_name(runtime));
+
+    // The output UAV.
+    let buf_size = 16u64;
+    let buf_info = vk::BufferCreateInfo::default()
+        .size(buf_size)
+        .usage(vk::BufferUsageFlags::STORAGE_BUFFER)
+        .sharing_mode(vk::SharingMode::EXCLUSIVE);
+    // SAFETY: a plain buffer create.
+    let buffer = unsafe { device.create_buffer(&buf_info, None) }.expect("vkCreateBuffer");
+    // SAFETY: just created.
+    let req = unsafe { device.get_buffer_memory_requirements(buffer) };
+    let (buf_mem, _) = super::memory::allocate(runtime, &req, super::memory::Kind::Upload, false, false, "sample-uav")
+        .expect("upload allocation");
+    // SAFETY: `buffer` needs `buf_mem` at offset 0.
+    unsafe { device.bind_buffer_memory(buffer, buf_mem, 0) }.expect("vkBindBufferMemory");
+    // SAFETY: mapping the whole allocation.
+    let out_ptr = unsafe { device.map_memory(buf_mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) }
+        .expect("vkMapMemory") as *mut u8;
+    // SAFETY: `out_ptr` maps at least `buf_size` bytes.
+    unsafe { std::ptr::write_bytes(out_ptr, 0, buf_size as usize) };
+
+    // A 1x1 texture with a known colour, in a host-visible linear image so the
+    // test can write it directly (no staging copy). The shader samples the red
+    // channel; 0x7F must come back.
+    let texel: [u8; 4] = [0x7F, 0x00, 0x00, 0xFF];
+    let image_info = vk::ImageCreateInfo::default()
+        .image_type(vk::ImageType::TYPE_2D)
+        .format(vk::Format::R8G8B8A8_UNORM)
+        .extent(vk::Extent3D { width: 1, height: 1, depth: 1 })
+        .mip_levels(1)
+        .array_layers(1)
+        .samples(vk::SampleCountFlags::TYPE_1)
+        .tiling(vk::ImageTiling::LINEAR)
+        .usage(vk::ImageUsageFlags::SAMPLED)
+        .initial_layout(vk::ImageLayout::PREINITIALIZED);
+    // SAFETY: plain creation.
+    let image = unsafe { device.create_image(&image_info, None) }.expect("vkCreateImage");
+    // SAFETY: not bound yet.
+    let img_req = unsafe { device.get_image_memory_requirements(image) };
+    let (img_mem, _) = super::memory::allocate(runtime, &img_req, super::memory::Kind::Upload, false, false, "sample-tex")
+        .expect("image memory");
+    // SAFETY: the memory fits the image.
+    unsafe { device.bind_image_memory(image, img_mem, 0) }.expect("vkBindImageMemory");
+    // SAFETY: mapping the whole allocation.
+    let tex_ptr = unsafe { device.map_memory(img_mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) }
+        .expect("vkMapMemory tex") as *mut u8;
+    // SAFETY: `tex_ptr` maps the image; one texel.
+    unsafe { std::ptr::copy_nonoverlapping(texel.as_ptr(), tex_ptr, 4) };
+
+    let view_info = vk::ImageViewCreateInfo::default()
+        .image(image)
+        .view_type(vk::ImageViewType::TYPE_2D)
+        .format(vk::Format::R8G8B8A8_UNORM)
+        .subresource_range(vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1,
+        });
+    // SAFETY: `image` is live.
+    let view = unsafe { device.create_image_view(&view_info, None) }.expect("vkCreateImageView");
+    let sampler_info = vk::SamplerCreateInfo::default()
+        .mag_filter(vk::Filter::NEAREST)
+        .min_filter(vk::Filter::NEAREST);
+    // SAFETY: plain creation.
+    let sampler = unsafe { device.create_sampler(&sampler_info, None) }.expect("vkCreateSampler");
+
+    // The descriptor pool: one storage buffer (set 1) and one combined image
+    // sampler (set 2).
+    let pool_sizes = [
+        vk::DescriptorPoolSize::default()
+            .ty(vk::DescriptorType::STORAGE_BUFFER)
+            .descriptor_count(1),
+        vk::DescriptorPoolSize::default()
+            .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .descriptor_count(1),
+    ];
+    let pool_info = vk::DescriptorPoolCreateInfo::default().pool_sizes(&pool_sizes).max_sets(3);
+    // SAFETY: the pool info borrows `pool_sizes`.
+    let pool = unsafe { device.create_descriptor_pool(&pool_info, None) }.expect("vkCreateDescriptorPool");
+    // SAFETY: the layouts and pool are live.
+    let set1_alloc = vk::DescriptorSetAllocateInfo::default()
+        .descriptor_pool(pool)
+        .set_layouts(std::slice::from_ref(&set1_layout));
+    let set1 = unsafe { device.allocate_descriptor_sets(&set1_alloc) }.expect("alloc set1")[0];
+    let set2_alloc = vk::DescriptorSetAllocateInfo::default()
+        .descriptor_pool(pool)
+        .set_layouts(std::slice::from_ref(&set2_layout));
+    let set2 = unsafe { device.allocate_descriptor_sets(&set2_alloc) }.expect("alloc set2")[0];
+
+    let buf_write = vk::DescriptorBufferInfo::default().buffer(buffer).offset(0).range(buf_size);
+    let buf_writes = [buf_write];
+    let uav_write = vk::WriteDescriptorSet::default()
+        .dst_set(set1)
+        .dst_binding(2048)
+        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+        .buffer_info(&buf_writes);
+    let img_write = vk::DescriptorImageInfo::default()
+        .image_view(view)
+        .sampler(sampler)
+        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+    let img_writes = [img_write];
+    let heap_write = vk::WriteDescriptorSet::default()
+        .dst_set(set2)
+        .dst_binding(2)
+        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+        .image_info(&img_writes);
+    // SAFETY: the writes borrow live infos.
+    unsafe { device.update_descriptor_sets(&[uav_write, heap_write], &[]) };
+
+    let pool_create = vk::CommandPoolCreateInfo::default()
+        .queue_family_index(runtime.family_index(super::device::Family::Graphics))
+        .flags(vk::CommandPoolCreateFlags::TRANSIENT);
+    // SAFETY: the family index came from the device.
+    let cmd_pool = unsafe { device.create_command_pool(&pool_create, None) }.expect("vkCreateCommandPool");
+    let cb_alloc = vk::CommandBufferAllocateInfo::default()
+        .command_pool(cmd_pool)
+        .level(vk::CommandBufferLevel::PRIMARY)
+        .command_buffer_count(1);
+    // SAFETY: the pool is alive.
+    let cb = unsafe { device.allocate_command_buffers(&cb_alloc) }.expect("allocate")[0];
+    let begin = vk::CommandBufferBeginInfo::default()
+        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+    // SAFETY: the command buffer was just allocated.
+    unsafe { device.begin_command_buffer(cb, &begin) }.expect("begin");
+    // SAFETY: `cb` is recording; the pipeline, layout and sets are live.
+    unsafe {
+        device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);
+        device.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, layout, 1, &[set1], &[]);
+        device.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, layout, 2, &[set2], &[]);
+        device.cmd_dispatch(cb, 1, 1, 1);
+    }
+    // SAFETY: begun above.
+    unsafe { device.end_command_buffer(cb) }.expect("end");
+
+    let mut sem_type = vk::SemaphoreTypeCreateInfo::default()
+        .semaphore_type(vk::SemaphoreType::TIMELINE)
+        .initial_value(0);
+    let sem_create = vk::SemaphoreCreateInfo::default().push_next(&mut sem_type);
+    // SAFETY: `sem_create` outlives the call.
+    let semaphore = unsafe { device.create_semaphore(&sem_create, None) }.expect("semaphore");
+    let cmd_info = vk::CommandBufferSubmitInfo::default().command_buffer(cb);
+    let signal = vk::SemaphoreSubmitInfo::default()
+        .semaphore(semaphore)
+        .value(1)
+        .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS);
+    let submit = vk::SubmitInfo2::default()
+        .command_buffer_infos(std::slice::from_ref(&cmd_info))
+        .signal_semaphore_infos(std::slice::from_ref(&signal));
+    // SAFETY: everything named is alive and recorded; the guard makes the queue
+    // exclusive.
+    unsafe {
+        let _queue = runtime.submission();
+        device.queue_submit2(
+            runtime.queue(super::device::Family::Graphics),
+            std::slice::from_ref(&submit),
+            vk::Fence::null(),
+        )
+    }
+    .expect("vkQueueSubmit2");
+    let wait = vk::SemaphoreWaitInfo::default()
+        .semaphores(std::slice::from_ref(&semaphore))
+        .values(&[1u64]);
+    // SAFETY: a timeline semaphore.
+    let waited = unsafe { device.wait_semaphores(&wait, 5_000_000_000) };
+    assert_eq!(waited, Ok(()), "the dispatch should finish within 5 s");
+
+    // The UAV dword 0 is the red channel bitcast to i32. 0x7F/255 in UNORM
+    // round-trips to 0x7F.
+    // SAFETY: `out_ptr` maps the buffer's memory.
+    let got = unsafe { std::ptr::read_volatile(out_ptr as *const u32) };
+    println!("sample readback: red channel = {got:#x} (expected 0x7f)");
+    assert_eq!(got, 0x7f, "the sampled texel's red channel reached the UAV");
+
+    // SAFETY: nothing is using these any more.
+    unsafe {
+        device.unmap_memory(img_mem);
+        device.unmap_memory(buf_mem);
+        device.destroy_semaphore(semaphore, None);
+        device.destroy_command_pool(cmd_pool, None);
+        device.destroy_sampler(sampler, None);
+        device.destroy_image_view(view, None);
+        device.destroy_image(image, None);
+        device.free_memory(img_mem, None);
+        device.destroy_buffer(buffer, None);
+        device.free_memory(buf_mem, None);
+        device.destroy_descriptor_pool(pool, None);
+        device.destroy_pipeline(pipeline, None);
+        device.destroy_pipeline_layout(layout, None);
+        device.destroy_descriptor_set_layout(set2_layout, None);
+        device.destroy_descriptor_set_layout(set1_layout, None);
+        device.destroy_descriptor_set_layout(set0, None);
+        device.destroy_shader_module(module, None);
+    }
+    println!("sample pipeline: the texture reached the UAV");
+}

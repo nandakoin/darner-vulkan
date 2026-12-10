@@ -132,6 +132,76 @@ pub(crate) fn is_intrinsic(view: &crate::emit::bitcode::View<'_>, op: &Op) -> bo
     matches!(op, Op::Call(f, _) if call_name(view, *f).starts_with("dx.op."))
 }
 
+/// The SPIR-V image dimension (`Dim`) a DXIL resource kind names, or `None`
+/// when the kind is not a sampled image (a buffer, a structured buffer, a
+/// sampler). DXIL's `ResourceKind` low five bits (`props0 & 0x1F`) are:
+///
+/// | kind | resource | `Dim` |
+/// |---|---|---|
+/// | 1 | `Texture1D` | `1D` (0) |
+/// | 2 | `Texture2D` | `2D` (1) |
+/// | 3 | `Texture2DMS` | `2D` (1) |
+/// | 4 | `Texture3D` | `3D` (2) |
+/// | 5 | `TextureCube` | `Cube` (3) |
+/// | 6 | `Texture1DArray` | `1D` arrayed |
+/// | 7 | `Texture2DArray` | `2D` arrayed |
+/// | 8 | `Texture2DMSArray` | `2D` arrayed |
+/// | 9 | `TextureCubeArray` | `Cube` arrayed |
+/// | 10 | `TypedBuffer` | a buffer |
+/// | 11 | `RawBuffer` | a buffer |
+/// | 14 | `Sampler` | a sampler |
+///
+/// The arrayed kinds map to the same `Dim` as their non-arrayed form but set
+/// the `arrayed` operand; the caller needs both, so this returns the `Dim`
+/// number and whether the image is arrayed.
+pub(crate) fn image_dim(kind: u32) -> Option<(u32, bool)> {
+    // `Dim`: 1D 0, 2D 1, 3D 2, Cube 3, Buffer 5, SubpassData 6.
+    Some(match kind {
+        1 => (0, false),  // 1D
+        2 => (1, false),  // 2D
+        3 => (1, false),  // 2D multisampled (not arrayed)
+        4 => (2, false),  // 3D
+        5 => (3, false),  // Cube
+        6 => (0, true),   // 1D array
+        7 => (1, true),   // 2D array
+        8 => (1, true),   // 2D MS array
+        9 => (3, true),   // Cube array
+        _ => return None,
+    })
+}
+
+/// The DXIL resource kind each descriptor-heap handle was annotated with,
+/// keyed by the instruction index of its `createHandleFromHeap`.
+///
+/// The emitter builds a heap handle as `createHandleFromHeap(index, sampler,
+/// nonuniform)` and then wraps it in `annotateHandle(handle, props)` where
+/// `props = [props0, props1]`; `props0 & 0x1F` is the resource kind (see
+/// [`image_dim`]). The writer needs that kind to know whether a heap access
+/// reads the buffer heap or the image heap, so this pass follows every
+/// `annotateHandle` back to the `createHandleFromHeap` it wraps.
+pub(crate) fn heap_kinds(
+    view: &crate::emit::bitcode::View<'_>,
+) -> std::collections::BTreeMap<u32, u32> {
+    let mut kinds = std::collections::BTreeMap::new();
+    for inst in view.insts.iter() {
+        let Op::Call(f, args) = &inst.op else { continue };
+        if short_name(call_name(view, *f)) != "annotateHandle" {
+            continue;
+        }
+        // args[0] is the opcode, args[1] the wrapped handle, args[2] the props
+        // aggregate `[props0, props1]`.
+        let Some(V::Inst(h)) = args.get(1) else { continue };
+        let Some(props) = args.get(2).and_then(|&p| const_aggregate(view, p)) else {
+            continue;
+        };
+        let Some(props0) = props.first().and_then(|&p| const_int(view, p)) else {
+            continue;
+        };
+        kinds.insert(*h, (props0 as u32) & 0x1F);
+    }
+    kinds
+}
+
 /// The intrinsic's short name (`createHandleFromBinding`) from the declared
 /// `dx.op.createHandleFromBinding`.
 pub(crate) fn short_name(full: &str) -> &str {

@@ -69,6 +69,8 @@ const GENERATOR: u32 = 0;
 mod op {
     pub const NOP: u32 = 0;
     pub const EXT_INST_IMPORT: u32 = 11;
+    /// `OpExtension`: an extension the module uses.
+    pub const EXTENSION: u32 = 10;
     pub const MEMORY_MODEL: u32 = 14;
     pub const ENTRY_POINT: u32 = 15;
     pub const EXECUTION_MODE: u32 = 16;
@@ -86,6 +88,15 @@ mod op {
     pub const TYPE_IMAGE: u32 = 25;
     pub const TYPE_SAMPLER: u32 = 26;
     pub const TYPE_SAMPLED_IMAGE: u32 = 27;
+    /// `OpTypeVector`.
+    pub const TYPE_VECTOR: u32 = 23;
+    /// `OpCompositeExtract`.
+    pub const COMPOSITE_EXTRACT: u32 = 81;
+    /// `OpImage`: the image inside a sampled image.
+    pub const IMAGE: u32 = 100;
+    /// `OpImageSampleExplicitLod`: a sample at an explicit level. A compute
+    /// stage has no derivatives, so it must use this with `Lod 0`.
+    pub const IMAGE_SAMPLE_EXPLICIT_LOD: u32 = 88;
     pub const DECORATE: u32 = 71;
     pub const MEMBER_DECORATE: u32 = 72;
     pub const VARIABLE: u32 = 59;
@@ -152,7 +163,6 @@ mod op {
     pub const CONVERT_F_TO_U: u32 = 110;
     pub const CONVERT_S_TO_F: u32 = 109;
     pub const CONVERT_U_TO_F: u32 = 108;
-    pub const COMPOSITE_EXTRACT: u32 = 81;
     pub const ACCESS_CHAIN: u32 = 65;
     pub const LOAD: u32 = 61;
     pub const STORE: u32 = 62;
@@ -185,7 +195,6 @@ const CAP_FLOAT16: u32 = 9;
 /// bindless heaps later. Declared only when a runtime array of resources is
 /// actually emitted, since declaring a capability the module does not use is a
 /// validation warning.
-#[allow(dead_code)]
 const CAP_RUNTIME_DESCRIPTOR_ARRAY: u32 = 5302;
 
 // Decorations, from the SPIR-V specification's decoration table.
@@ -201,9 +210,17 @@ mod dec {
 }
 
 // Storage classes.
+const SC_UNIFORM_CONSTANT: u32 = 0;
 const SC_UNIFORM: u32 = 2;
 const SC_STORAGE_BUFFER: u32 = 12;
 const SC_PUSH_CONSTANT: u32 = 9;
+
+/// The descriptor set that holds the bindless heaps (`descriptor.rs`'s
+/// `SET_HEAPS`), and the binding inside it that holds the sampled-image heap
+/// (`HEAP_IMAGES`). The buffer heap is binding 0 and the sampler heap binding
+/// 1; this writer only reads the image heap.
+const SET_HEAPS: u32 = 2;
+const HEAP_IMAGES: u32 = 2;
 
 /// The guaranteed push-constant budget in bytes (`maxPushConstantsSize` is at
 /// least 128, and 256 on the RTX 5070 Ti). The user-data block is sized to it;
@@ -356,6 +373,31 @@ pub(crate) fn write(
         }
     }
 
+    // The resource kind of each descriptor-heap handle, keyed by its result id,
+    // so `emit_intrinsic` knows whether a `createHandleFromHeap` reads the image
+    // heap or the buffer heap. The kind comes from the `annotateHandle` that
+    // wraps the handle (`intrinsics::heap_kinds`).
+    let heap_kinds = super::intrinsics::heap_kinds(module);
+    let mut heap_kind_of: Vec<(Id, u32)> = Vec::new();
+    for (&inst, &kind) in &heap_kinds {
+        let id = inst_ids[inst as usize];
+        if id != 0 {
+            heap_kind_of.push((id, kind));
+        }
+    }
+    // The image dims the shader samples through the descriptor heap: the
+    // distinct `(Dim, arrayed)` pairs of its `createHandleFromHeap` handles whose
+    // annotated kind is a texture (`intrinsics::image_dim`). Computed here, before
+    // the capability section, because the heap needs `RuntimeDescriptorArray`.
+    let mut image_dims: Vec<(u32, bool)> = Vec::new();
+    for &kind in heap_kinds.values() {
+        if let Some(dim) = super::intrinsics::image_dim(kind) {
+            if !image_dims.contains(&dim) {
+                image_dims.push(dim);
+            }
+        }
+    }
+
     // ---- pass 2b: the resource variables the handles name -----------------
     //
     // A `createHandleFromBinding` result is not a value: it is the memory the
@@ -470,6 +512,21 @@ pub(crate) fn write(
     }
     if cap_float16 {
         w.inst(op::CAPABILITY, &[CAP_FLOAT16]);
+    }
+    // The image heap is a runtime array of descriptors, which needs
+    // `RuntimeDescriptorArray` (a Vulkan 1.2 / `VK_EXT_descriptor_indexing`
+    // capability). Declared only when the shader samples through the heap. The
+    // capability requires the extension to be named (SPV_EXT_descriptor_indexing).
+    if !image_dims.is_empty() {
+        w.inst(op::CAPABILITY, &[CAP_RUNTIME_DESCRIPTOR_ARRAY]);
+    }
+    if !image_dims.is_empty() {
+        let ext = string_words("SPV_EXT_descriptor_indexing");
+        let count = (1 + ext.len()) as u32;
+        w.word((count << 16) | op::EXTENSION);
+        for word in ext {
+            w.word(word);
+        }
     }
     w.inst(op::MEMORY_MODEL, &[ADDRESSING_LOGICAL, MEMORY_GLSL]);
 
@@ -619,6 +676,7 @@ pub(crate) fn write(
     // paths follow the same shape and are added once this one is proven on the
     // device.
     let mut res = Res::default();
+    res.heap_kind_of = heap_kind_of;
     // The module's boolean type, needed by any compare the body lowers (min/max
     // become a compare and a select). Set whether or not the shader has a
     // resource variable.
@@ -632,7 +690,9 @@ pub(crate) fn write(
         .iter()
         .position(|t| matches!(t, TypeDef::Float))
         .map(|i| type_ids[i]);
-    if !bindings.variables.is_empty() {
+    // A shader that samples through the heap needs the same i32 scaffolding a
+    // resource shader does, so the block below runs for either.
+    if !bindings.variables.is_empty() || !image_dims.is_empty() {
         // The `i32` type: `module.types` almost always has one, but a shader
         // that touches no integer could not, so it is made if missing.
         let i32_id = match module
@@ -777,6 +837,70 @@ pub(crate) fn write(
                 res.const_vars.push((var.id, var.handle));
             }
         }
+
+        // The image heap: `ResourceDescriptorHeap[]` as sampled images. The
+        // title reads textures through `createHandleFromHeap(index, false, …)`,
+        // which in SPIR-V is an access chain into this array. It is a
+        // `COMBINED_IMAGE_SAMPLER` array at set 2 binding `HEAP_IMAGES` (2): one
+        // descriptor carries the image and its sampler, so a heap index yields a
+        // ready `OpTypeSampledImage`. Declared only when the shader samples.
+        if !image_dims.is_empty() {
+            // The heap array element is one sampled image. A shader samples one
+            // dimension in practice (2D); several dimensions would need several
+            // arrays, but the host declares one binding, so a second dimension
+            // is refused rather than mis-bound.
+            if image_dims.len() > 1 {
+                return Err(Unwritable::Unsupported(
+                    "a shader sampling more than one image dimension through the heap",
+                ));
+            }
+            let (dim, arrayed) = image_dims[0];
+            let f32_ty = res.f32_ty.ok_or(Unwritable::Unsupported("no f32 for the image heap"))?;
+            // `OpTypeImage sampled_type Dim depth arrayed ms sampled format`.
+            let img = ids.take();
+            w.inst(
+                op::TYPE_IMAGE,
+                &[img, f32_ty, dim, 0 /* not depth */, arrayed as u32, 0 /* not ms */, 1 /* sampled */, 0 /* Unknown format */],
+            );
+            let si = ids.take();
+            w.inst(op::TYPE_SAMPLED_IMAGE, &[si, img]);
+            // The texel and coordinate vector types the sample needs.
+            let v4 = ids.take();
+            w.inst(op::TYPE_VECTOR, &[v4, f32_ty, 4]);
+            let v2 = ids.take();
+            w.inst(op::TYPE_VECTOR, &[v2, f32_ty, 2]);
+            // The `f32` constant 0.0 (bits 0), the explicit LOD of a compute
+            // sample.
+            let fzero = ids.take();
+            w.result(op::CONSTANT, f32_ty, fzero, &[0]);
+            // A Vulkan bindless image array is a **bare** runtime array of
+            // sampled images in `UniformConstant` (a Block struct is illegal:
+            // VUID-04667 forbids an opaque type in a struct, and a bare array
+            // is only legal with the `RuntimeDescriptorArray` capability, which
+            // is declared above). It carries no `ArrayStride`: an opaque
+            // descriptor array has no explicit layout (VUID-10684).
+            let arr = ids.take();
+            w.inst(op::TYPE_RUNTIME_ARRAY, &[arr, si]);
+            let ptr = ids.take();
+            w.inst(op::TYPE_POINTER, &[ptr, SC_UNIFORM_CONSTANT, arr]);
+            let var = ids.take();
+            w.inst(op::VARIABLE, &[ptr, var, SC_UNIFORM_CONSTANT]);
+            decos.inst(op::DECORATE, &[var, dec::DESCRIPTOR_SET, SET_HEAPS]);
+            decos.inst(op::DECORATE, &[var, dec::BINDING, HEAP_IMAGES]);
+            // The pointer type an access chain into the array yields (to the
+            // sampled image element), for the chain's result type.
+            let ep = ids.take();
+            w.inst(op::TYPE_POINTER, &[ep, SC_UNIFORM_CONSTANT, si]);
+            res.image_heap_var = Some(var);
+            res.sampled_elem_ptr = Some(ep);
+            res.sampled_ty = Some(si);
+            res.image_ty = Some(img);
+            res.image_dim = Some((dim, arrayed));
+            res.f32_vec4 = Some(v4);
+            res.f32_vec2 = Some(v2);
+            res.f32_zero = Some(fzero);
+        }
+
         // Splice the decorations in just before the types: find where the type
         // section begins and insert. `types_at` was recorded before the loop.
         let deco_words = decos.out;
@@ -962,9 +1086,34 @@ fn emit_intrinsic(
     let name = super::intrinsics::short_name(full);
     let ops = &args[1..]; // args[0] is the opcode
     match name {
-        // A handle is the variable itself: pass 2b already made the handle
-        // instruction's id the variable's id, so there is nothing to emit.
-        "createHandleFromBinding" | "createHandleFromHeap" | "annotateHandle" => Ok(()),
+        // A handle from the descriptor heap. For a **buffer** kind it is the
+        // variable pass 2b already resolved (a no-op here). For a **texture**
+        // kind it is an access chain into the sampled-image heap: the descriptor
+        // at `index` is a `COMBINED_IMAGE_SAMPLER`, so the chain yields a ready
+        // `OpTypeSampledImage`. The chain is decorated `NonUniform` because the
+        // index may differ between lanes.
+        "createHandleFromHeap" => {
+            let kind = res
+                .heap_kind_of
+                .iter()
+                .find(|(id, _)| *id == _id)
+                .map(|&(_, k)| k);
+            match kind.and_then(super::intrinsics::image_dim) {
+                Some(_) => {
+                    let index = ops.first().copied().ok_or(Unwritable::Intrinsic)?;
+                    let var = res.image_heap_var.ok_or(Unwritable::Intrinsic)?;
+                    let ptr = res.sampled_elem_ptr.ok_or(Unwritable::Intrinsic)?;
+                    // The heap is a bare runtime array: [var, index].
+                    w.result(op::ACCESS_CHAIN, ptr, _id, &[var, operand(index)]);
+                    Ok(())
+                }
+                // A buffer heap handle keeps its existing treatment (pass 2b
+                // resolves it to the buffer variable; nothing to emit here).
+                None => Ok(()),
+            }
+        }
+
+        "createHandleFromBinding" | "annotateHandle" => Ok(()),
 
         // The instruction intrinsics: `binary.<ty>(opcode, a, b)`. The DXIL
         // opcode picks the SPIR-V opcode, and the instruction's result type
@@ -1018,6 +1167,51 @@ fn emit_intrinsic(
             }
             w.result(op::COMPOSITE_CONSTRUCT, _ty, _id, &fields);
             let _ = class;
+            Ok(())
+        }
+
+        // A texture sample: `sample.f32(handle, sampler, coords…, clamp)`. The
+        // handle is a heap index resolved to an access chain into the sampled-
+        // image heap, so `operand(h)` is a pointer to a `COMBINED_IMAGE_SAMPLER`
+        // value; `OpLoad` reads it, and `OpImageSampleImplicitLod` samples it.
+        // The separate sampler operand `sh` is ignored: a combined descriptor
+        // carries its sampler. The result is a `ResRet` struct (four floats and
+        // an i32 status), built from the texel and a zero status.
+        "sample.f32" => {
+            let h = ops.first().copied().ok_or(Unwritable::Intrinsic)?;
+            let (dim, _arrayed) = res.image_dim.ok_or(Unwritable::Intrinsic)?;
+            let sampled_ty = res.sampled_ty.ok_or(Unwritable::Intrinsic)?;
+            let v4 = res.f32_vec4.ok_or(Unwritable::Intrinsic)?;
+            let v2 = res.f32_vec2.ok_or(Unwritable::Intrinsic)?;
+            let f32_ty = res.f32_ty.ok_or(Unwritable::Intrinsic)?;
+            let zero_i32 = res.zero.ok_or(Unwritable::Intrinsic)?;
+            // Only the 2D case is lowered: the coordinate is the two floats
+            // after `h` and `sh`.
+            if dim != 1 {
+                return Err(Unwritable::Unsupported("a sample of a non-2D image"));
+            }
+            let cx = ops.get(2).copied().ok_or(Unwritable::Intrinsic)?;
+            let cy = ops.get(3).copied().ok_or(Unwritable::Intrinsic)?;
+            let coord = ids.take();
+            w.result(op::COMPOSITE_CONSTRUCT, v2, coord, &[operand(cx), operand(cy)]);
+            // Load the combined image-sampler value the chain points at.
+            let si = ids.take();
+            w.result(op::LOAD, sampled_ty, si, &[operand(h)]);
+            // A compute stage has no screen derivatives, so the sample is made
+            // at an explicit level 0 (`Lod`, the `ImageOperands` bit 0x2). The
+            // texel result is a `vec4`.
+            let lod = res.f32_zero.ok_or(Unwritable::Intrinsic)?;
+            let texel = ids.take();
+            w.result(op::IMAGE_SAMPLE_EXPLICIT_LOD, v4, texel, &[si, coord, 2, lod]);
+            // Unpack the texel into the four float fields of the result struct.
+            let mut fields = Vec::with_capacity(5);
+            for comp in 0..4u32 {
+                let f = ids.take();
+                w.result(op::COMPOSITE_EXTRACT, f32_ty, f, &[texel, comp]);
+                fields.push(f);
+            }
+            fields.push(zero_i32);
+            w.result(op::COMPOSITE_CONSTRUCT, _ty, _id, &fields);
             Ok(())
         }
 
@@ -1171,6 +1365,30 @@ struct Res {
     atomic_scope: Option<Id>,
     /// The `i32` constant `0`, the `Relaxed` memory semantics of an atomic.
     atomic_relaxed: Option<Id>,
+    /// The image-heap variable (`OpVariable` of the `OpTypeSampledImage`
+    /// runtime array), when the shader samples through the heap.
+    image_heap_var: Option<Id>,
+    /// The `OpTypePointer UniformConstant OpTypeSampledImage` type an access
+    /// chain into the image heap yields.
+    sampled_elem_ptr: Option<Id>,
+    /// The `OpTypeSampledImage` id, the result type of an access chain into the
+    /// heap.
+    sampled_ty: Option<Id>,
+    /// The `OpTypeImage` id the sampled image wraps, for `OpImage`.
+    image_ty: Option<Id>,
+    /// The `Dim` and `arrayed` flag the heap image was declared with, so a
+    /// `sample` can build the right coordinate vector.
+    image_dim: Option<(u32, bool)>,
+    /// `OpTypeVector f32 4`, the result type of an image sample (the texel).
+    f32_vec4: Option<Id>,
+    /// `OpTypeVector f32 2`, the coordinate type of a 2D sample.
+    f32_vec2: Option<Id>,
+    /// The `f32` constant `0`, the explicit LOD of a compute-stage sample.
+    f32_zero: Option<Id>,
+    /// The resource kind of each descriptor-heap handle, keyed by its result
+    /// id (see `intrinsics::heap_kinds`). `createHandleFromHeap` reads the image
+    /// heap when the kind is a texture, the buffer heap otherwise.
+    heap_kind_of: Vec<(Id, u32)>,
 }
 
 impl Res {
@@ -1627,6 +1845,24 @@ mod tests {
         match validator.validate(&words, None) {
             Ok(()) => println!("spirv-val: the atomic module is valid"),
             Err(e) => panic!("spirv-val rejected the atomic module: {e}"),
+        }
+    }
+
+    /// The sample module (2D texture → UAV) is valid SPIR-V: the image heap is
+    /// a `COMBINED_IMAGE_SAMPLER` array and the sample is an
+    /// `OpImageSampleImplicitLod`.
+    #[test]
+    fn the_sample_module_is_valid_spirv() {
+        let bytes = super::super::sample_to_uav_compute([1, 1, 1]);
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let validator = spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_3));
+        use spirv_tools::val::Validator;
+        match validator.validate(&words, None) {
+            Ok(()) => println!("spirv-val: the sample module is valid"),
+            Err(e) => panic!("spirv-val rejected the sample module: {e}"),
         }
     }
 
