@@ -95,6 +95,18 @@ pub(crate) struct Features {
     /// `VK_EXT_descriptor_buffer`: descriptors are written straight to GPU
     /// memory, no `vkUpdateDescriptorSets` in the draw path.
     pub(crate) descriptor_buffer: bool,
+    /// `VkPhysicalDeviceFeatures::shaderStorageImageWriteWithoutFormat`: a
+    /// shader may write a storage image whose format it does not know.
+    ///
+    /// The title's typed texture UAVs (`textureStore`) target a resource whose
+    /// format the *host* knows and the *shader* does not: the emitter declares
+    /// `OpTypeImage` with `Sampled = 2` and format `Unknown`, because the same
+    /// shader may be used against an `RGBA8` or an `RGBA16F` target. Pinning a
+    /// format in the shader would be wrong for the other one. The SPIR-V
+    /// capability this needs is `StorageImageWriteWithoutFormat`, and the
+    /// device must declare the feature or `vkCreateShaderModule`/pipeline
+    /// creation fails — so it is requested and checked like the rest.
+    pub(crate) storage_image_write_without_format: bool,
     /// `VK_KHR_acceleration_structure` + `VK_KHR_ray_query`: the title's ray
     /// tracing (`crate::rt`).
     pub(crate) ray_query: bool,
@@ -306,6 +318,17 @@ impl Runtime {
             .descriptor_binding_storage_image_update_after_bind(features.descriptor_indexing)
             .descriptor_binding_uniform_buffer_update_after_bind(features.descriptor_indexing)
             .descriptor_binding_storage_buffer_update_after_bind(features.descriptor_indexing);
+        // Core 1.0 features live in `VkPhysicalDeviceFeatures2::features`, not
+        // in a pNext struct. `shaderStorageImageWriteWithoutFormat` is what a
+        // `textureStore` to a format-`Unknown` storage image needs -- the
+        // title's typed texture UAVs, whose format the host knows and the
+        // shader does not (DeepSeek 2's `MSG-…-0945` §3). Without it the
+        // shader's `StorageImageWriteWithoutFormat` capability is undeclared at
+        // the device and pipeline creation fails.
+        features2.features = vk::PhysicalDeviceFeatures::default()
+            .shader_storage_image_write_without_format(
+                features.storage_image_write_without_format,
+            );
         // Each `p_next` chain is built here and lives until the create call
         // returns; every struct is `Default`-initialised with the feature its
         // name says set to what was asked for. (`push_next` is safe: it only
@@ -572,9 +595,20 @@ unsafe fn read_features(
         instance.get_physical_device_features2(physical, &mut features2);
         instance.get_physical_device_properties2(physical, &mut properties2);
 
+        // Read the core-feature bits before the pNext borrows are consulted
+        // below: `features` (the 1.0 struct) is filled by the same query, and
+        // copying the bits out here keeps the borrow checker and the reader
+        // both happy.
+        let core_features = features2.features;
+
         let limits = properties.limits;
         let features = Features {
             sync2: sync2.synchronization2 == vk::TRUE,
+            // The core 1.0 feature a `textureStore` to a format-`Unknown`
+            // storage image needs.
+            storage_image_write_without_format: core_features
+                .shader_storage_image_write_without_format
+                == vk::TRUE,
             dynamic_rendering: dynamic.dynamic_rendering == vk::TRUE,
             timeline: timeline.timeline_semaphore == vk::TRUE,
             device_address: address.buffer_device_address == vk::TRUE,

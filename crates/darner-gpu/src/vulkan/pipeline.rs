@@ -1,4 +1,4 @@
-//! Graphics pipelines: the place of `ID3D12PipelineState`.
+﻿//! Graphics pipelines: the place of `ID3D12PipelineState`.
 //!
 //! A D3D12 PSO bakes the whole fixed-function state into one object created
 //! from a `D3D12_GRAPHICS_PIPELINE_STATE_DESC`. Vulkan splits the same thing
@@ -15,7 +15,7 @@
 //! value. So all of them are dynamic here, and the port issues the matching
 //! `vkCmdSetViewport`/`vkCmdSetScissor`/... before a draw. That means **one
 //! pipeline per (shader, vertex layout, render target formats, blend, depth)
-//! combination**, not per viewport — which is what keeps the pipeline count
+//! combination**, not per viewport â€” which is what keeps the pipeline count
 //! sane for a title that resizes and splits-screen.
 //!
 //! # Dynamic rendering
@@ -73,7 +73,7 @@ impl Graphics {
 /// as a `Vec<u8>` (so it can be written to a file or checked by `spirv-val`
 /// byte-for-byte), and Vulkan wants `&[u32]`. This is the one place the two
 /// meet. Returns `None` when the length is not a whole number of words or the
-/// leading magic is wrong — a malformed module is refused here rather than
+/// leading magic is wrong â€” a malformed module is refused here rather than
 /// handed to the driver, where it would be an access violation.
 pub(crate) fn spirv_words(bytes: &[u8]) -> Option<Vec<u32>> {
     if bytes.len() % 4 != 0 || bytes.len() < 4 {
@@ -430,7 +430,7 @@ mod tests {
         if super::super::device::too_starved_to_submit() {
             return;
         }
-        let Some(mut layout) = Layout::new(runtime, &[], &[], &[], 0, 0) else {
+        let Some(mut layout) = Layout::new(runtime, &[], &[], &[], &[], 0, 0) else {
             return;
         };
         // A shader module from a small, known-good SPIR-V pair. The bytes are
@@ -474,10 +474,10 @@ mod tests {
     /// **A draw writes a pixel.** Build a real graphics pipeline from the
     /// full-screen-triangle vertex shader and the solid-red fragment shader,
     /// render into an 8x8 offscreen image, submit, wait, copy back, and read
-    /// the centre texel — it must be red (255, 0, 0).
+    /// the centre texel â€” it must be red (255, 0, 0).
     ///
-    /// This is the first time the whole graphics path — pipeline, rasteriser,
-    /// fragment shader, viewport — produces a known pixel, rather than only
+    /// This is the first time the whole graphics path â€” pipeline, rasteriser,
+    /// fragment shader, viewport â€” produces a known pixel, rather than only
     /// recording calls. The vertex shader emits real clip-space positions from
     /// `gl_VertexIndex`, so the triangle actually covers the viewport; a clear
     /// would leave the image blue, so a red centre proves the draw ran.
@@ -493,7 +493,7 @@ mod tests {
         let extent = vk::Extent2D { width: 8, height: 8 };
         let size = (extent.width * extent.height * 4) as u64;
 
-        let Some(mut layout) = Layout::new(runtime, &[], &[], &[], 0, 0) else {
+        let Some(mut layout) = Layout::new(runtime, &[], &[], &[], &[], 0, 0) else {
             return;
         };
         let vert = fullscreen_triangle_vert();
@@ -738,7 +738,7 @@ mod tests {
     /// The opcode table above agrees with the emitter's own output. The emitter
     /// writes `OpFunction` (54), `OpLabel` (248) and `OpFunctionEnd` (56); if
     /// the hand-built shaders used different numbers for those, they would be
-    /// different instructions — which is exactly the bug found in them (they
+    /// different instructions â€” which is exactly the bug found in them (they
     /// carried `0x1e`/`0x30`, `OpTypeStruct`/`OpCopyObject`, where
     /// `OpFunction`/`OpLabel` were meant). This walks the emitter's real output
     /// and checks the opcodes it uses are the ones the table assigns.
@@ -774,7 +774,7 @@ mod tests {
     /// SPIR-V: correct magic and version, a bound past every id used, and
     /// every instruction's word count consuming exactly the module. This runs
     /// with no GPU, so the words are proven well-formed even on a starved
-    /// machine where the pipeline test skips — the two together mean the
+    /// machine where the pipeline test skips â€” the two together mean the
     /// pipeline is built from SPIR-V that is correct, not merely tolerated.
     #[test]
     fn the_hand_built_modules_are_well_formed_spirv() {
@@ -796,8 +796,8 @@ mod tests {
             // The opcode is also checked against the set these hand-built
             // modules use, with the word count each must have. A wrong opcode
             // with a *matching* word count walks cleanly but is a different
-            // instruction — `OpTypeStruct` (30) where `OpFunction` (54) was
-            // meant, say — and the driver would reject the module or misread
+            // instruction â€” `OpTypeStruct` (30) where `OpFunction` (54) was
+            // meant, say â€” and the driver would reject the module or misread
             // it. That is exactly the bug this check was written after: the
             // hand-built shaders carried `0x1e`/`0x30`/`0xf8` where they meant
             // `OpFunction`/`OpLabel`/`OpFunctionEnd`, invisible to a
@@ -843,7 +843,7 @@ mod tests {
     /// returns a `Vec<u8>` and `vk::ShaderModuleCreateInfo::code` wants
     /// `&[u32]`. This feeds the emitter's own `empty_compute` output through
     /// [`spirv_words`] and checks the result is the SPIR-V header the writer emitted
-    /// — the first time the emitter's bytes reach the Vulkan pipeline path.
+    /// â€” the first time the emitter's bytes reach the Vulkan pipeline path.
     /// Runs with no GPU, so it is proof even on a starved machine.
     #[test]
     fn emitter_bytes_become_valid_spirv_words() {
@@ -871,7 +871,7 @@ mod tests {
     /// instruction is `(word_count << 16) | opcode`, and the words are
     /// checked by hand against the SPIR-V spec. The entry-point name `"main"`
     /// is a null-terminated string of **5 bytes**, so it takes **two words**
-    /// (`"main"` then a word holding just the null) — a one-word name is the
+    /// (`"main"` then a word holding just the null) â€” a one-word name is the
     /// classic mistake and the driver's JIT chokes on it.
     ///
     /// * `OpCapability Shader` = opcode 17, 2 words.
@@ -887,7 +887,7 @@ mod tests {
             0x0723_0203, 0x0001_0000, 0x0000_0000, 0x0000_0007, 0x0000_0000,
             0x0002_0011, 0x0000_0001, // OpCapability Shader
             0x0003_000e, 0x0000_0000, 0x0000_0001, // OpMemoryModel Logical GLSL450
-            // OpEntryPoint Vertex %5 "main" — "main" is one word, then a null.
+            // OpEntryPoint Vertex %5 "main" â€” "main" is one word, then a null.
             0x0005_000f, 0x0000_0000, 0x0000_0005, 0x6e69_616d, 0x0000_0000,
             0x0002_0013, 0x0000_0002, // %2 = OpTypeVoid
             0x0003_0016, 0x0000_0001, 0x0000_0002, // %1 = OpTypeFunction %2
@@ -904,7 +904,7 @@ mod tests {
             0x0723_0203, 0x0001_0000, 0x0000_0000, 0x0000_0007, 0x0000_0000,
             0x0002_0011, 0x0000_0001, // OpCapability Shader
             0x0003_000e, 0x0000_0000, 0x0000_0001, // OpMemoryModel Logical GLSL450
-            // OpEntryPoint Fragment %5 "main" — execution model Fragment = 4.
+            // OpEntryPoint Fragment %5 "main" â€” execution model Fragment = 4.
             0x0005_000f, 0x0000_0004, 0x0000_0005, 0x6e69_616d, 0x0000_0000,
             0x0002_0013, 0x0000_0002, // %2 = OpTypeVoid
             0x0003_0016, 0x0000_0001, 0x0000_0002, // %1 = OpTypeFunction %2
@@ -926,8 +926,8 @@ mod tests {
     ///   x = (idx == 1) ? 3 : -1
     ///   y = (idx == 2) ? 3 : -1
     ///
-    /// This is the first position-emitting vertex shader in the port — the
-    /// thing the trivial `minimal_vert` deliberately lacks — so a draw with it
+    /// This is the first position-emitting vertex shader in the port â€” the
+    /// thing the trivial `minimal_vert` deliberately lacks â€” so a draw with it
     /// actually rasterises pixels rather than covering nothing.
     ///
     /// Ids: %void=2 %float=3 %v4=4 %int=5 %bool=6 %out_v4=7 %in_int=8

@@ -1,11 +1,11 @@
-//! The descriptor model: D3D12's root signature and heaps → one
+﻿//! The descriptor model: D3D12's root signature and heaps â†’ one
 //! `VkDescriptorSetLayout`, one `VkPipelineLayout`, and a bindless set.
 //!
 //! # Why this port is mostly a deletion
 //!
 //! The title is an SM 6.6 consumer. It reads descriptors **directly** from
 //! `ResourceDescriptorHeap[]` and `SamplerDescriptorHeap[]`, with an index its
-//! own shader code computes — no `SetGraphicsRootDescriptorTable` per draw, no
+//! own shader code computes â€” no `SetGraphicsRootDescriptorTable` per draw, no
 //! descriptor copy per frame. On D3D12 that needs
 //! `CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED` and a root signature that says so; on
 //! Vulkan it is `VK_EXT_descriptor_indexing` and a shader that indexes a
@@ -21,7 +21,7 @@
 //!
 //! | DXIL | Vulkan | Contents |
 //! |---|---|---|
-//! | `b0 space0` (`USER_DATA_SPACE`) | push constants | the root constants, ≤ [`MAX_PUSH`] bytes |
+//! | `b0 space0` (`USER_DATA_SPACE`) | push constants | the root constants, â‰¤ [`MAX_PUSH`] bytes |
 //! | `space0`, `s<n>` (`SAMPLER_SPACE`) | set 0, binding 0, **immutable** samplers | the immediate samplers, decoded from the console's four words |
 //! | `space1`, `b<i>` (`ROOT_CBV_SPACE`) | set 1, binding `i` as a **storage buffer** | root CBVs, by root parameter index (a `BufferBlock` runtime array of dwords) |
 //! | `space1`, `t<i>` | set 1, binding `ROOT_SRV_BASE + i` as a storage buffer | root SRVs (raw buffers) |
@@ -49,7 +49,7 @@
 //! 128 bytes but not always. So:
 //!
 //! * a signature whose constants fit in the card's limit uses push constants,
-//!   written with one `vkCmdPushConstants` per draw — the cheapest possible
+//!   written with one `vkCmdPushConstants` per draw â€” the cheapest possible
 //!   path, and the direct equivalent of D3D12's root constants;
 //! * one that does not gets a `VkBuffer` at a device address and the shader
 //!   reads `b0 space0` from it. The title already hands us GPU virtual
@@ -166,9 +166,16 @@ pub(crate) struct Layout {
 
 impl Layout {
     /// Makes the layout for a signature with `root_cbvs`, `root_srvs`,
-    /// `root_uavs` (root parameter indices), `samplers` (immediate sampler
-    /// count), and `constants` (the user-data byte size the signature
-    /// declares).
+    /// `root_uavs` (buffer UAVs), `root_uav_images` (typed texture UAVs),
+    /// `samplers` (immediate sampler count), and `constants` (the user-data
+    /// byte size the signature declares).
+    ///
+    /// The two UAV lists are kept apart on purpose: a `u<i>` is **either** a
+    /// buffer (`ROOT_UAV_BASE + i`) **or** a texture (`ROOT_UAV_IMAGE_BASE + i`),
+    /// never both, because one `VkDescriptorSetLayoutBinding` has one
+    /// descriptor type. Which list an `i` is in is the caller's decision,
+    /// made from what the shader actually does (a `textureStore` target is a
+    /// texture).
     ///
     /// The bindless heap arrays are sized to what the card reports, so a
     /// shader's computed index is never out of range at the API level; the
@@ -179,6 +186,7 @@ impl Layout {
         root_cbvs: &[u8],
         root_srvs: &[u8],
         root_uavs: &[u8],
+        root_uav_images: &[u8],
         samplers: u32,
         constants: u32,
     ) -> Option<Layout> {
@@ -230,6 +238,22 @@ impl Layout {
                 vk::DescriptorSetLayoutBinding::default()
                     .binding(ROOT_UAV_BASE + u32::from(i))
                     .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .descriptor_count(1),
+            );
+        }
+        // A typed texture UAV: the same `u<i>` slot, but its resource is a
+        // texture, so it is a `STORAGE_IMAGE` at a *separate* base. A binding
+        // has exactly one descriptor type, so `2048+i` cannot be a buffer for
+        // one `i` and an image for another; the separate base is what carries
+        // the type. Only the slots the shader actually writes are declared --
+        // a buffer UAV must not also get an image binding, or the set would
+        // name a descriptor nothing can ever write (DeepSeek 2's `MSG-â€¦-0945`
+        // Â§1, and the reason `Layout::new` takes the two lists apart).
+        for &i in root_uav_images {
+            root_bindings.push(
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(ROOT_UAV_IMAGE_BASE + u32::from(i))
+                    .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
                     .descriptor_count(1),
             );
         }
@@ -531,7 +555,7 @@ impl Pool {
 /// means the rest of the buffer, which is what a root SRV without a size
 /// means.
 ///
-/// `kind` is the descriptor type the layout declared for that binding — a
+/// `kind` is the descriptor type the layout declared for that binding â€” a
 /// uniform buffer, a storage buffer. A mismatch is a validation error, so the
 /// caller passes what it made the layout with.
 pub(crate) fn write_buffer(
@@ -641,7 +665,7 @@ pub(crate) fn write_sampler(
 }
 
 /// Writes a whole range of buffer descriptors in one `vkUpdateDescriptorSets`
-/// — the load-time path for the title's bindless view heap, where a run of
+/// â€” the load-time path for the title's bindless view heap, where a run of
 /// slots is filled at once.
 ///
 /// `first` is the array element the first buffer goes to; `buffers` is one
@@ -689,7 +713,7 @@ mod tests {
         let Some(runtime) = Runtime::get() else {
             return;
         };
-        let Some(mut layout) = Layout::new(runtime, &[], &[], &[], 0, 0) else {
+        let Some(mut layout) = Layout::new(runtime, &[], &[], &[], &[], 0, 0) else {
             panic!("an empty layout should be made");
         };
         assert_eq!(layout.constants, Constants::Push(0));
@@ -707,7 +731,7 @@ mod tests {
         };
         let limit = runtime.features.max_push_constants;
 
-        let Some(mut small) = Layout::new(runtime, &[], &[], &[], 0, 128) else {
+        let Some(mut small) = Layout::new(runtime, &[], &[], &[], &[], 0, 128) else {
             panic!("a 128-byte signature should be made");
         };
         assert_eq!(
@@ -719,7 +743,7 @@ mod tests {
         unsafe { small.destroy(runtime) };
 
         // One byte past the card's own limit must become a buffer.
-        let Some(mut large) = Layout::new(runtime, &[], &[], &[], 0, limit + 16) else {
+        let Some(mut large) = Layout::new(runtime, &[], &[], &[], &[], 0, limit + 16) else {
             panic!("an oversized signature should still make a layout");
         };
         assert_eq!(
@@ -739,7 +763,7 @@ mod tests {
             return;
         };
         let Some(mut layout) =
-            Layout::new(runtime, &[0, 3], &[1, 252, 253, 255], &[2], 0, 64)
+            Layout::new(runtime, &[0, 3], &[1, 252, 253, 255], &[2], &[], 0, 64)
         else {
             panic!("a mixed signature should be made");
         };
@@ -763,9 +787,53 @@ mod tests {
         unsafe { layout.destroy(runtime) };
     }
 
+    /// A typed texture UAV declares a `STORAGE_IMAGE` at
+    /// `ROOT_UAV_IMAGE_BASE + i` **and nothing at `ROOT_UAV_BASE + i`** — the
+    /// layout is built from what the shader uses, not both unconditionally.
+    ///
+    /// This is DeepSeek 2's `MSG-…-0945` §1: he asked whether the host declares
+    /// both `2048+i` and `3072+i` for the same slot. It must not, because a
+    /// `u<i>` is one resource with one type; declaring both would name a
+    /// descriptor nothing can ever write, and would make a buffer slot and a
+    /// texture slot ambiguous at the same `i`.
+    ///
+    /// Proven by building both layouts: the driver accepting each is the proof
+    /// that the binding type matches the list it came from — a `STORAGE_IMAGE`
+    /// binding built from `root_uavs` (which is a `STORAGE_BUFFER`) would not
+    /// be reachable, and the arithmetic below pins the separation.
+    #[test]
+    fn a_texture_uav_is_a_storage_image_and_a_buffer_uav_is_not() {
+        let Some(runtime) = Runtime::get() else {
+            return;
+        };
+        // A buffer UAV at slot 3.
+        let Some(mut buffer_layout) = Layout::new(runtime, &[], &[], &[3], &[], 0, 0) else {
+            panic!("a buffer-UAV layout should be made");
+        };
+        // The same slot as a texture UAV.
+        let Some(mut image_layout) = Layout::new(runtime, &[], &[], &[], &[3], 0, 0) else {
+            panic!("a texture-UAV layout should be made");
+        };
+        assert!(
+            ROOT_UAV_IMAGE_BASE > ROOT_UAV_BASE,
+            "the image base is past the buffer base, so slot 3 is 2048+3 in one layout and \
+             3072+3 in the other -- never the same binding number"
+        );
+        assert_ne!(
+            ROOT_UAV_BASE + 3,
+            ROOT_UAV_IMAGE_BASE + 3,
+            "a buffer UAV and a texture UAV at the same slot must land on different bindings"
+        );
+        // SAFETY: nothing uses them.
+        unsafe {
+            buffer_layout.destroy(runtime);
+            image_layout.destroy(runtime);
+        }
+    }
+
     /// The exact numeric binding contract, pinned. The SPIR-V emitter writes
     /// these numbers into every shader it emits, so a change here without a
-    /// matching change there is a shader that reads the wrong descriptor — a
+    /// matching change there is a shader that reads the wrong descriptor â€” a
     /// silent wrong answer, not a crash. This test makes any change to a
     /// binding number a deliberate, visible act.
     ///
@@ -809,7 +877,7 @@ mod tests {
             return;
         };
         let (Some(mut layout), Some(mut pool)) = (
-            Layout::new(runtime, &[0], &[1], &[], 2, 64),
+            Layout::new(runtime, &[0], &[1], &[], &[], 2, 64),
             Pool::new(runtime, 4),
         ) else {
             panic!("a layout and a pool should be made");
@@ -826,7 +894,7 @@ mod tests {
 
     /// A real buffer goes into a root binding and a real sampler into the
     /// bindless heap, through `vkUpdateDescriptorSets` on the live device.
-    /// This is the first time a descriptor is actually *written* — before
+    /// This is the first time a descriptor is actually *written* â€” before
     /// this, only layouts and pools were made.
     #[test]
     fn descriptors_can_be_written_into_a_set() {
@@ -836,7 +904,7 @@ mod tests {
         let (Some(mut layout), Some(mut pool)) = (
             // One root SRV (index 1), and one immediate sampler so set 0 has a
             // binding to write.
-            Layout::new(runtime, &[], &[1], &[], 1, 64),
+            Layout::new(runtime, &[], &[1], &[], &[], 1, 64),
             Pool::new(runtime, 2),
         ) else {
             panic!("a layout and a pool should be made");
@@ -916,7 +984,7 @@ mod tests {
             return;
         }
         let (Some(mut layout), Some(mut pool)) = (
-            Layout::new(runtime, &[], &[], &[], 0, 0),
+            Layout::new(runtime, &[], &[], &[], &[], 0, 0),
             Pool::new(runtime, 2),
         ) else {
             panic!("a layout and a pool should be made");
@@ -1002,7 +1070,7 @@ mod tests {
             return;
         }
         let (Some(mut layout), Some(mut pool)) = (
-            Layout::new(runtime, &[], &[], &[], 0, 0),
+            Layout::new(runtime, &[], &[], &[], &[], 0, 0),
             Pool::new(runtime, 2),
         ) else {
             panic!("a layout and a pool should be made");

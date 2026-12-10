@@ -1,4 +1,4 @@
-//! Recording the calls a draw or dispatch makes before it draws.
+﻿//! Recording the calls a draw or dispatch makes before it draws.
 //!
 //! `cmd.rs` makes a command buffer and begins/ends it. This module is the
 //! handful of calls that go *inside* the recording, the ones the title issues
@@ -31,7 +31,7 @@
 //!
 //! Every function here is a wrapper the frame driver will call once it exists,
 //! and each is proven by a test that records into a real command buffer on the
-//! 5070 Ti. Until the frame path (surface → acquire → record → present) is
+//! 5070 Ti. Until the frame path (surface â†’ acquire â†’ record â†’ present) is
 //! wired, nothing in the *library* calls them, so the compiler sees them as
 //! unused. The allow is scoped to this module and removed when the frame driver
 //! lands; it is not a blanket silence.
@@ -100,7 +100,7 @@ pub(crate) fn bind_roots(
 ///
 /// `bytes` is the user data, little-endian as the title wrote it. The layout
 /// declared a push-constant range of exactly this size (or larger), so this
-/// must not exceed it — the caller checks the layout's [`super::descriptor::
+/// must not exceed it â€” the caller checks the layout's [`super::descriptor::
 /// Constants`] and only calls this on the `Push` variant.
 pub(crate) fn push_constants(
     runtime: &Runtime,
@@ -173,7 +173,7 @@ fn stage_flags() -> vk::ShaderStageFlags {
 ///
 /// `view` is the RTV (`OMSetRenderTargets`); `resolve` is the resolve target
 /// or [`vk::ImageView::null`]; `load`/`store` say what happens at the pass
-/// edges. `layout` is the layout the image is in when the pass begins — the
+/// edges. `layout` is the layout the image is in when the pass begins â€” the
 /// port keeps colour targets in `COLOR_ATTACHMENT_OPTIMAL` during a pass.
 #[derive(Clone, Copy)]
 pub(crate) struct Colour {
@@ -210,7 +210,7 @@ pub(crate) struct DepthAttachment {
 ///
 /// A D3D12 title names its RTVs and DSV directly and the driver infers the
 /// pass; this is that, with no `VkRenderPass` object. `area` is the render
-/// area — the title's `D3D12_VIEWPORT`/scissor cover it. The colour and depth
+/// area â€” the title's `D3D12_VIEWPORT`/scissor cover it. The colour and depth
 /// attachments are borrowed for the duration of the call; the driver copies
 /// what it needs, so they need not outlive it.
 pub(crate) fn begin_rendering(
@@ -337,7 +337,7 @@ pub(crate) fn bind_pipeline(runtime: &Runtime, cmd: vk::CommandBuffer, pipeline:
     };
 }
 
-/// `DrawInstanced` → `vkCmdDraw`.
+/// `DrawInstanced` â†’ `vkCmdDraw`.
 pub(crate) fn draw(
     runtime: &Runtime,
     cmd: vk::CommandBuffer,
@@ -359,7 +359,7 @@ pub(crate) fn draw(
     };
 }
 
-/// `DrawIndexedInstanced` → `vkCmdDrawIndexed`.
+/// `DrawIndexedInstanced` â†’ `vkCmdDrawIndexed`.
 pub(crate) fn draw_indexed(
     runtime: &Runtime,
     cmd: vk::CommandBuffer,
@@ -382,7 +382,7 @@ pub(crate) fn draw_indexed(
     };
 }
 
-/// `Dispatch` → `vkCmdDispatch`.
+/// `Dispatch` â†’ `vkCmdDispatch`.
 pub(crate) fn dispatch(
     runtime: &Runtime,
     cmd: vk::CommandBuffer,
@@ -394,12 +394,12 @@ pub(crate) fn dispatch(
     unsafe { runtime.device().cmd_dispatch(cmd, x, y, z) };
 }
 
-/// `ExecuteIndirect` with a draw signature → `vkCmdDrawIndirect`.
+/// `ExecuteIndirect` with a draw signature â†’ `vkCmdDrawIndirect`.
 ///
 /// The title's signatures hold **one argument each** (`list.rs`'s
 /// `execute_indirect`), and the draw record is
-/// `{vertexCount, instanceCount, firstVertex, firstInstance}` — four dwords,
-/// stride 16 — which is exactly `VkDrawIndirectCommand`'s layout. So no
+/// `{vertexCount, instanceCount, firstVertex, firstInstance}` â€” four dwords,
+/// stride 16 â€” which is exactly `VkDrawIndirectCommand`'s layout. So no
 /// translation is needed: the title's argument buffer *is* a Vulkan indirect
 /// buffer, and the address it names is the offset.
 ///
@@ -438,11 +438,11 @@ pub(crate) fn draw_indirect(
     };
 }
 
-/// `ExecuteIndirect` with an indexed-draw signature →
+/// `ExecuteIndirect` with an indexed-draw signature â†’
 /// `vkCmdDrawIndexedIndirect`.
 ///
 /// The record is `{indexCount, instanceCount, firstIndex, vertexOffset,
-/// firstInstance}` — five dwords, stride 20 — which is exactly
+/// firstInstance}` â€” five dwords, stride 20 â€” which is exactly
 /// `VkDrawIndexedIndirectCommand`. `vertexOffset` is signed in both, so the
 /// console's negative offsets carry over unchanged.
 pub(crate) fn draw_indexed_indirect(
@@ -469,9 +469,9 @@ pub(crate) fn draw_indexed_indirect(
     };
 }
 
-/// `ExecuteIndirect` with a dispatch signature → `vkCmdDispatchIndirect`.
+/// `ExecuteIndirect` with a dispatch signature â†’ `vkCmdDispatchIndirect`.
 ///
-/// The record is `{x, y, z}` — three dwords, stride 12 — exactly
+/// The record is `{x, y, z}` â€” three dwords, stride 12 â€” exactly
 /// `VkDispatchIndirectCommand`. The console's single-pass dispatch (kind 105)
 /// shares the layout, so it comes here too.
 pub(crate) fn dispatch_indirect(
@@ -649,7 +649,7 @@ pub(crate) fn draw_clear_frame(
 /// title's render target is whatever it chose.
 ///
 /// `source` is the rendered image, in `source_from` (the layout the previous
-/// step left it in — `TRANSFER_SRC_OPTIMAL` from [`draw_clear_frame`]).
+/// step left it in â€” `TRANSFER_SRC_OPTIMAL` from [`draw_clear_frame`]).
 /// `target` is the acquired swapchain image, which arrives in `UNDEFINED` (a
 /// fresh acquire) or `PRESENT_SRC_KHR` (an image presented before), so the
 /// caller passes which. It is left in `PRESENT_SRC_KHR`, ready for
@@ -784,11 +784,11 @@ pub(crate) fn blit_frame(
 /// textures are Vulkan images.
 ///
 /// Returns:
-/// * `Some(true)` — a frame was presented,
-/// * `Some(false)` — the swapchain is out of date (the caller recreates it and
+/// * `Some(true)` â€” a frame was presented,
+/// * `Some(false)` â€” the swapchain is out of date (the caller recreates it and
 ///   tries again; the acquire's signal was never consumed, so nothing is left
 ///   half-done),
-/// * `None` — the submit or the present failed, and the caller should not treat
+/// * `None` â€” the submit or the present failed, and the caller should not treat
 ///   the frame as shown.
 pub(crate) fn present_clear_frame(
     runtime: &Runtime,
@@ -875,7 +875,7 @@ mod tests {
             return;
         }
         let (Some(mut layout), Some(mut sets)) = (
-            Layout::new(runtime, &[], &[1], &[], 0, 64),
+            Layout::new(runtime, &[], &[1], &[], &[], 0, 64),
             DescriptorPool::new(runtime, 2),
         ) else {
             panic!("a layout and a pool should be made");
@@ -903,7 +903,7 @@ mod tests {
 
         bind_sets(runtime, cmd, layout.pipeline_layout(), &allocated);
         bind_roots(runtime, cmd, vk::PipelineBindPoint::GRAPHICS, layout.pipeline_layout(), allocated[1]);
-        // The layout chose push constants (64 bytes ≤ the card's limit).
+        // The layout chose push constants (64 bytes â‰¤ the card's limit).
         assert!(matches!(layout.constants, Constants::Push(64)));
         push_constants(runtime, cmd, layout.pipeline_layout(), &[0u8; 64]);
         bind_vertex_buffer(runtime, cmd, 0, vertex, 0);
@@ -927,7 +927,7 @@ mod tests {
     /// image and its view, a pipeline from a minimal SPIR-V pair, begin
     /// dynamic rendering into the image, set viewport and scissor, bind the
     /// pipeline and draw three vertices, end rendering. This is the first
-    /// time `vkCmdBeginRendering` / `vkCmdDraw` are recorded — the shape of a
+    /// time `vkCmdBeginRendering` / `vkCmdDraw` are recorded â€” the shape of a
     /// frame's draw, proven to be accepted by the driver.
     #[test]
     fn a_colour_pass_records_a_draw() {
@@ -982,7 +982,7 @@ mod tests {
         let view = unsafe { device.create_image_view(&view_info, None) }.expect("view");
 
         // ---- a pipeline --------------------------------------------------
-        let Some(mut layout) = Layout::new(runtime, &[], &[], &[], 0, 0) else {
+        let Some(mut layout) = Layout::new(runtime, &[], &[], &[], &[], 0, 0) else {
             return;
         };
         let vert = minimal_vert();
@@ -1084,7 +1084,7 @@ mod tests {
 
     /// A frame's colour pass is **executed and read back**: clear a 4x4 image
     /// to blue in a dynamic-rendering pass, submit it, wait, copy the image to
-    /// a host-visible buffer, and read a texel back — it must be blue.
+    /// a host-visible buffer, and read a texel back â€” it must be blue.
     ///
     /// This is the whole frame machinery proven end to end on the 5070 Ti: the
     /// image and its view, the `UNDEFINED -> COLOR_ATTACHMENT_OPTIMAL` barrier,
@@ -1143,7 +1143,7 @@ mod tests {
         let view = unsafe { device.create_image_view(&view_info, None) }.expect("view");
 
         // ---- a pipeline (needed so the pass has one bound) ---------------
-        let Some(mut layout) = Layout::new(runtime, &[], &[], &[], 0, 0) else {
+        let Some(mut layout) = Layout::new(runtime, &[], &[], &[], &[], 0, 0) else {
             return;
         };
         let vert = minimal_vert();
@@ -1508,11 +1508,11 @@ mod tests {
     /// the swapchain image, **scaled**, and leaves the target in
     /// `PRESENT_SRC_KHR`.
     ///
-    /// A 4×4 image is cleared green, blitted into an **8×8** target standing in
-    /// for a swapchain image of a different size, and the 8×8 result is read
+    /// A 4Ã—4 image is cleared green, blitted into an **8Ã—8** target standing in
+    /// for a swapchain image of a different size, and the 8Ã—8 result is read
     /// back: every sampled texel must be green. That proves the blit moved the
-    /// pixels *and* that the scale worked — a 1:1-only path would leave most of
-    /// the 8×8 target untouched, and a broken barrier would leave it black.
+    /// pixels *and* that the scale worked â€” a 1:1-only path would leave most of
+    /// the 8Ã—8 target untouched, and a broken barrier would leave it black.
     #[test]
     fn a_blit_puts_the_frame_on_the_target_at_a_different_size() {
         let Some(runtime) = Runtime::get() else {
@@ -1730,7 +1730,7 @@ mod tests {
     /// (four dwords), the indexed one adds `vertexOffset` (five), the dispatch
     /// one is `{x, y, z}` (three). If a stride here disagreed with
     /// `size_of` of the matching Vulkan command struct, the driver would read
-    /// vertex counts out of instance counts — a wrong picture, not a crash — so
+    /// vertex counts out of instance counts â€” a wrong picture, not a crash â€” so
     /// the numbers are checked against the types themselves rather than
     /// restated. No GPU needed.
     #[test]
@@ -1766,7 +1766,7 @@ mod tests {
     /// A trivial vertex shader: `void main() {}`.
     ///
     /// The opcodes are the SPIR-V spec's: `OpFunction` 54, `OpLabel` 248,
-    /// `OpFunctionEnd` 56. (Earlier these were `0x1e`/`0x30`/`0xf8` — 30 is
+    /// `OpFunctionEnd` 56. (Earlier these were `0x1e`/`0x30`/`0xf8` â€” 30 is
     /// `OpTypeStruct` and 0xf8 is `OpLabel`, so the modules were not the
     /// instructions they claimed. `pipeline.rs` found and fixed the same bug;
     /// these are kept in step.)

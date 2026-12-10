@@ -29,6 +29,7 @@ fn device_comes_up() {
         f.sync2, f.dynamic_rendering, f.timeline, f.device_address);
     println!("  descriptor_indexing={} descriptor_buffer={} ray_query={} mesh_shader={}",
         f.descriptor_indexing, f.descriptor_buffer, f.ray_query, f.mesh_shader);
+    println!("  storage_image_write_without_format={}", f.storage_image_write_without_format);
     println!("  limits: samplers={} sampled_images={} storage_images={} push_constants={}",
         f.max_sampler_descriptors, f.max_sampled_images, f.max_storage_images,
         f.max_push_constants);
@@ -44,6 +45,14 @@ fn device_comes_up() {
     assert!(f.descriptor_indexing, "descriptor indexing is required by the bindless model");
     assert!(f.ray_query, "this card should have ray query");
     assert!(f.mesh_shader, "this card should have mesh shaders");
+    // `textureStore` to a format-`Unknown` storage image -- the title's typed
+    // texture UAVs. Every Vulkan 1.0 device worth the name has it, but the
+    // port's answer to DeepSeek 2's `MSG-…-0945` §3 depends on it being
+    // requested AND present, so it is asserted rather than assumed.
+    assert!(
+        f.storage_image_write_without_format,
+        "shaderStorageImageWriteWithoutFormat is required by textureStore on a typed UAV"
+    );
 }
 
 /// A buffer, its memory, a command buffer that fills it, a submit and a wait.
