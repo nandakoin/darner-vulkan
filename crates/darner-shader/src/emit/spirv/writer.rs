@@ -175,6 +175,8 @@ mod op {
     pub const S_MOD: u32 = 139;
     /// `OpSNegate`: the integer negation of `unary.i32` (DXIL 30).
     pub const S_NEGATE: u32 = 126;
+    /// `OpBitCount`: the population count of `unaryBits.i32` (DXIL 31).
+    pub const BIT_COUNT: u32 = 205;
     pub const SHIFT_LEFT: u32 = 196;
     pub const SHIFT_RIGHT_LOGICAL: u32 = 194;
     pub const SHIFT_RIGHT_ARITHMETIC: u32 = 195;
@@ -597,7 +599,7 @@ pub(crate) fn write(
     let want_glsl = module.insts.iter().any(|inst| {
         if let crate::emit::bitcode::Op::Call(f, _) = &inst.op {
             let name = super::intrinsics::short_name(super::intrinsics::call_name(module, *f));
-            name.starts_with("unary.f32")
+            name.starts_with("unary.f32") || name.starts_with("unaryBits.i32")
         } else {
             false
         }
@@ -1955,8 +1957,14 @@ fn emit_intrinsic(
                 .get(2)
                 .and_then(|&v| super::intrinsics::const_int(module, v))
                 .is_some_and(|u| u != 0);
-            // A float result uses the F-variant of each operation.
+            // A float result uses the F-variant of each operation. The only
+            // result types this writer has are the module's `i32` and `f32`; an
+            // `f64` wave sum (`waveActiveOp.f64`) is refused cleanly rather than
+            // mis-handled as an integer (the f64 feature is not yet ported).
             let is_float = res.f32_ty == Some(_ty);
+            if !is_float && _ty != res.i32 {
+                return Err(Unwritable::Unsupported("a wave reduction over a non-32-bit type"));
+            }
             let opcode = match (code, is_float, unsigned) {
                 (0, true, _) => op::GROUP_NON_UNIFORM_FADD,
                 (0, false, _) => op::GROUP_NON_UNIFORM_IADD,
@@ -2099,6 +2107,35 @@ fn emit_intrinsic(
             }
             let a = ops.first().copied().ok_or(Unwritable::Intrinsic)?;
             w.result(op::S_NEGATE, _ty, _id, &[operand(a)]);
+            Ok(())
+        }
+
+        // `unaryBits.i32(op, a)`: a bit-count or a find-bit. DXIL 31 is the
+        // population count (core `OpBitCount`); 32/33/34 are first-bit-low and
+        // first-bit-high signed/unsigned, which are GLSL.std.450 `FindILsb`/
+        // `FindSMsb`/`FindUMsb`. Numbers taken from the assembler.
+        "unaryBits.i32" => {
+            let dxil = super::intrinsics::const_int(module, args[0])
+                .ok_or(Unwritable::Intrinsic)?;
+            let a = ops.first().copied().ok_or(Unwritable::Intrinsic)?;
+            const GLSL_FIND_ILSB: u32 = 73;
+            const GLSL_FIND_SMSB: u32 = 74;
+            const GLSL_FIND_UMSB: u32 = 75;
+            match dxil {
+                31 => {
+                    w.result(op::BIT_COUNT, _ty, _id, &[operand(a)]);
+                }
+                32 | 33 | 34 => {
+                    let inst = match dxil {
+                        32 => GLSL_FIND_ILSB,
+                        33 => GLSL_FIND_UMSB,
+                        _ => GLSL_FIND_SMSB,
+                    };
+                    let glsl = res.glsl.ok_or(Unwritable::Intrinsic)?;
+                    w.result(op::EXT_INST, _ty, _id, &[glsl, inst, operand(a)]);
+                }
+                _ => return Err(Unwritable::Intrinsic),
+            }
             Ok(())
         }
 
@@ -3151,6 +3188,23 @@ mod tests {
         match validator.validate(&words, None) {
             Ok(()) => println!("spirv-val: the unary-glsl module is valid"),
             Err(e) => panic!("spirv-val rejected the unary-glsl module: {e}"),
+        }
+    }
+
+    /// The bit module is valid SPIR-V: `unaryBits.i32` population count ->
+    /// `OpBitCount`, first-bit-low -> `GLSL.std.450` `FindILsb`.
+    #[test]
+    fn the_unary_bits_module_is_valid_spirv() {
+        let bytes = super::super::unary_bits_to_uav_compute([1, 1, 1]);
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let validator = spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_3));
+        use spirv_tools::val::Validator;
+        match validator.validate(&words, None) {
+            Ok(()) => println!("spirv-val: the unary-bits module is valid"),
+            Err(e) => panic!("spirv-val rejected the unary-bits module: {e}"),
         }
     }
 
