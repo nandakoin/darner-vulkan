@@ -763,6 +763,45 @@ mod tests {
         unsafe { layout.destroy(runtime) };
     }
 
+    /// The exact numeric binding contract, pinned. The SPIR-V emitter writes
+    /// these numbers into every shader it emits, so a change here without a
+    /// matching change there is a shader that reads the wrong descriptor — a
+    /// silent wrong answer, not a crash. This test makes any change to a
+    /// binding number a deliberate, visible act.
+    ///
+    /// It needs no GPU, so it holds even on a starved machine.
+    #[test]
+    fn the_binding_numbers_are_the_contract_the_emitter_writes() {
+        assert_eq!(SET_SAMPLERS, 0, "set 0 is the immediate samplers");
+        assert_eq!(SET_ROOTS, 1, "set 1 is the root descriptors");
+        assert_eq!(SET_HEAPS, 2, "set 2 is the bindless heaps");
+        assert_eq!(SET_COUNT, 3, "the pipeline layout declares three sets");
+
+        assert_eq!(ROOT_SRV_BASE, 1024, "root SRVs start at 1024");
+        assert_eq!(ROOT_UAV_BASE, 2048, "root buffer UAVs start at 2048");
+        assert_eq!(
+            ROOT_UAV_IMAGE_BASE, 3072,
+            "root typed texture UAVs start at 3072 -- a u<i> whose resource is a texture, written \
+             by textureStore; a buffer u<i> stays at ROOT_UAV_BASE + i"
+        );
+
+        assert_eq!(HEAP_VIEWS, 0, "the buffer heap is set 2 binding 0");
+        assert_eq!(HEAP_SAMPLERS, 1, "the sampler heap is set 2 binding 1");
+        assert_eq!(HEAP_IMAGES, 2, "the sampled-image heap is set 2 binding 2");
+        assert_eq!(
+            HEAP_UAV_IMAGES, 3,
+            "the storage-image heap is set 2 binding 3 -- textureStore's bindless typed UAVs"
+        );
+
+        // Every heap binding is distinct and inside set 2's range.
+        let heaps = [HEAP_VIEWS, HEAP_SAMPLERS, HEAP_IMAGES, HEAP_UAV_IMAGES];
+        for (i, a) in heaps.iter().enumerate() {
+            for b in &heaps[i + 1..] {
+                assert_ne!(a, b, "two heaps share binding {a}");
+            }
+        }
+    }
+
     /// A pool hands out the three sets and takes them back.
     #[test]
     fn a_pool_allocates_and_frees_sets() {
