@@ -1274,6 +1274,58 @@ pub fn tertiary_fma_to_uav_compute(threads: [u32; 3]) -> Vec<u8> {
         .expect("a tertiary-fma compute shader always writes")
 }
 
+/// A compute module that reads the three thread-id built-ins and writes them to
+/// a root UAV: `u0[0] = groupId.x + threadIdInGroup.y + flattenedThreadIdInGroup`.
+///
+/// This proves `groupId.i32`/`threadIdInGroup.i32`/`flattenedThreadIdInGroup.i32`
+/// lower to `BuiltIn WorkgroupId`/`LocalInvocationId` (`uvec3`) input variables.
+pub fn thread_ids_to_uav_compute(threads: [u32; 3]) -> Vec<u8> {
+    use crate::emit::bitcode::{Attr, Module, Term};
+    use crate::emit::spirv::writer::{write, Stage};
+    use crate::ir::{Block, Exit, Program};
+
+    let mut s = crate::emit::shader::Shader::new(false);
+    let b = s.entry;
+    let zero = s.m.i32(0);
+    let uav = s.root_uav_handle(0);
+    let c0 = s.m.i32(0);
+    let c1 = s.m.i32(1);
+    let g = s.op(b, "groupId.i32", Attr::ReadNone, s.t.i32, 94, &[c0]);
+    let t = s.op(b, "threadIdInGroup.i32", Attr::ReadNone, s.t.i32, 95, &[c1]);
+    let f = s.op(b, "flattenedThreadIdInGroup.i32", Attr::ReadNone, s.t.i32, 96, &[]);
+    let gt = s.m.bin(b, crate::emit::bitcode::Bin::Add, g, t);
+    let total = s.m.bin(b, crate::emit::bitcode::Bin::Add, gt, f);
+    let undef2 = s.m.undef(s.t.i32);
+    let all = s.m.i8(3);
+    let align = s.m.i32(4);
+    s.op(
+        b,
+        "rawBufferStore.i32",
+        Attr::NoUnwind,
+        s.t.void,
+        140,
+        &[uav, zero, undef2, total, total, total, total, all, align],
+    );
+    s.m.terminate(b, Term::Ret);
+
+    let m: Module = s.m;
+    let program = Program {
+        wave64: false,
+        vgprs: 4,
+        blocks: vec![Block {
+            offset: 0,
+            preds: Vec::new(),
+            phis: Vec::new(),
+            insts: Vec::new(),
+            exit: Exit::End,
+        }],
+        inputs: Vec::new(),
+    };
+    let flow = structure::structure(&program);
+    write(&m.view(), &flow, Stage::Compute { threads })
+        .expect("a thread-id compute shader always writes")
+}
+
 /// The shared body of the three sample builders: sample heap slot 0 at (0, 0)
 /// with the given intrinsic (its own extra operands are the zero constants the
 /// gradient/level forms need), and store the red channel to `u0[0]`.

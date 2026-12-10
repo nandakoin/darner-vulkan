@@ -293,6 +293,11 @@ const SC_INPUT: u32 = 1;
 /// names: the lane's index within its subgroup (`waveGetLaneIndex`).
 const DEC_BUILTIN: u32 = 11;
 const BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID: u32 = 41;
+/// The compute thread-id built-ins, both `uvec3`: the workgroup's id
+/// (`groupId.i32`) and the invocation's id within it (`threadIdInGroup.i32`).
+/// Both numbers taken from the assembler.
+const BUILTIN_WORKGROUP_ID: u32 = 26;
+const BUILTIN_LOCAL_INVOCATION_ID: u32 = 27;
 
 /// The descriptor set that holds the bindless heaps (`descriptor.rs`'s
 /// `SET_HEAPS`), and the binding inside it that holds the sampled-image heap
@@ -552,22 +557,36 @@ pub(crate) fn write(
     }
     // The function's own id, allocated here so the bound below counts it.
     let main_id = ids.take();
-    // `waveGetLaneIndex` reads the lane's id within its subgroup, which SPIR-V
-    // exposes as a `BuiltIn SubgroupLocalInvocationId` input variable, not an
-    // opcode. Its id is allocated here, before the entry point, because SPIR-V
-    // 1.3 *does* list such an Input variable in `OpEntryPoint`'s interface --
-    // unlike the descriptor variables, which are reached through their binding.
+    // Several DXIL intrinsics are SPIR-V *built-in input variables*, not
+    // opcodes: `waveGetLaneIndex` (`SubgroupLocalInvocationId`) and the compute
+    // thread ids (`WorkgroupId`, `LocalInvocationId`). Their ids are allocated
+    // here, before the entry point, because SPIR-V 1.3 *does* list such an Input
+    // variable in `OpEntryPoint`'s interface -- unlike the descriptor variables,
+    // which are reached through their binding. One flag per built-in, scanned
+    // from the calls the lowering emitted.
     let mut wave_lane_id = false;
+    let mut want_group_id = false;
+    let mut want_local_id = false;
     for inst in module.insts {
         if let crate::emit::bitcode::Op::Call(f, _) = &inst.op {
             let name = super::intrinsics::short_name(super::intrinsics::call_name(module, *f));
             if name.starts_with("waveGetLaneIndex") {
                 wave_lane_id = true;
-                break;
+            }
+            if name.starts_with("groupId") {
+                want_group_id = true;
+            }
+            // `flattenedThreadIdInGroup` is built from the local id, so it needs
+            // the same `LocalInvocationId` variable.
+            if name.starts_with("threadIdInGroup") || name.starts_with("flattenedThreadIdInGroup")
+            {
+                want_local_id = true;
             }
         }
     }
     let lane_var_id = if wave_lane_id { ids.take() } else { 0 };
+    let group_var_id = if want_group_id { ids.take() } else { 0 };
+    let local_var_id = if want_local_id { ids.take() } else { 0 };
 
     // ---- the module -------------------------------------------------------
     let mut w = Words::default();
@@ -699,9 +718,12 @@ pub(crate) fn write(
     // not the interface list.
     let name_words = string_words("main");
     // Word count includes the opcode word itself: opcode, model, function id,
-    // then the name words, then any interface variables (only the built-in lane
-    // id, when the shader reads it).
-    let interface = if wave_lane_id { 1 } else { 0 };
+    // then the name words, then any interface variables (only the built-in
+    // inputs the shader reads: the lane id, and the compute group/local ids).
+    let interface = [wave_lane_id, want_group_id, want_local_id]
+        .iter()
+        .filter(|&&b| b)
+        .count();
     let count = (3 + name_words.len() + interface) as u32;
     w.word((count << 16) | op::ENTRY_POINT);
     w.word(entry_model(stage));
@@ -709,6 +731,12 @@ pub(crate) fn write(
     w.out.extend_from_slice(&name_words);
     if wave_lane_id {
         w.word(lane_var_id);
+    }
+    if want_group_id {
+        w.word(group_var_id);
+    }
+    if want_local_id {
+        w.word(local_var_id);
     }
     if let Stage::Compute { threads } = stage {
         w.inst(
@@ -844,6 +872,9 @@ pub(crate) fn write(
     // device.
     let mut res = Res::default();
     res.heap_kind_of = heap_kind_of;
+    if let Stage::Compute { threads } = stage {
+        res.local_size = threads;
+    }
     // A wave intrinsic's `Scope` operand is the constant `Subgroup` (3). It is
     // declared here, after every type and before the body, only when the shader
     // votes or broadcasts: a constant inside a function body is invalid, and it
@@ -1168,6 +1199,44 @@ pub(crate) fn write(
         decos.inst(op::DECORATE, &[lane_var_id, DEC_BUILTIN, BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID]);
         res.lane_var = Some(lane_var_id);
         res.lane_ty = Some(lane_ty);
+    }
+
+    // The compute thread-id built-ins, when the shader reads them. Both are a
+    // `uvec3` in the `Input` storage class: `WorkgroupId` (26) and
+    // `LocalInvocationId` (27). Their ids were allocated before the entry point;
+    // the type, pointer and variable are declared here, and the `BuiltIn`
+    // decoration joins the annotation splice below.
+    if want_group_id || want_local_id {
+        // One `uvec3` type, shared by both variables (a duplicate vector type is
+        // forbidden).
+        let uvec3 = ids.take();
+        w.inst(op::TYPE_VECTOR, &[uvec3, i32_ty, 3]);
+        res.compute_id_ty = Some(uvec3);
+        if want_group_id {
+            let ptr = ids.take();
+            w.inst(op::TYPE_POINTER, &[ptr, SC_INPUT, uvec3]);
+            w.inst(op::VARIABLE, &[ptr, group_var_id, SC_INPUT]);
+            decos.inst(op::DECORATE, &[group_var_id, DEC_BUILTIN, BUILTIN_WORKGROUP_ID]);
+            res.group_var = Some(group_var_id);
+        }
+        if want_local_id {
+            let ptr = ids.take();
+            w.inst(op::TYPE_POINTER, &[ptr, SC_INPUT, uvec3]);
+            w.inst(op::VARIABLE, &[ptr, local_var_id, SC_INPUT]);
+            decos.inst(op::DECORATE, &[local_var_id, DEC_BUILTIN, BUILTIN_LOCAL_INVOCATION_ID]);
+            res.local_var = Some(local_var_id);
+            // The flattening constants, `Sx` and `Sx*Sy`, are module constants:
+            // a constant cannot appear in a function body. Declared here, in the
+            // type/constant section, only when the flat form is actually used.
+            let [sx, sy, _] = res.local_size;
+            let mut flat_consts = [0u32; 2];
+            for (slot, value) in flat_consts.iter_mut().zip([sx, sx * sy]) {
+                let id = ids.take();
+                w.result(op::CONSTANT, i32_ty, id, &[value]);
+                *slot = id;
+            }
+            res.flat_consts = Some(flat_consts);
+        }
     }
 
     // Splice the decorations in just before the types: find where the type
@@ -1725,6 +1794,52 @@ fn emit_intrinsic(
             Ok(())
         }
 
+        // The compute thread ids: `groupId.i32(c)` is `WorkgroupId[c]` and
+        // `threadIdInGroup.i32(c)` is `LocalInvocationId[c]`, both `uvec3`
+        // built-in inputs, `OpLoad`ed then component-extracted. The component
+        // index is a constant operand (`ops[0]`).
+        "groupId.i32" | "threadIdInGroup.i32" => {
+            let var = if name == "groupId.i32" {
+                res.group_var.ok_or(Unwritable::Intrinsic)?
+            } else {
+                res.local_var.ok_or(Unwritable::Intrinsic)?
+            };
+            let vec_ty = res.compute_id_ty.ok_or(Unwritable::Intrinsic)?;
+            let c = super::intrinsics::const_int(module, ops[0]).ok_or(Unwritable::Intrinsic)?;
+            let loaded = ids.take();
+            w.result(op::LOAD, vec_ty, loaded, &[var]);
+            w.result(op::COMPOSITE_EXTRACT, _ty, _id, &[loaded, c as u32]);
+            Ok(())
+        }
+
+        // `flattenedThreadIdInGroup.i32()` flattens `LocalInvocationId` to one
+        // index: `x + y*Sx + z*Sx*Sy`, where `(Sx, Sy)` is the workgroup size
+        // from `OpExecutionMode LocalSize`. SPIR-V has no built-in for the flat
+        // form, so it is arithmetic on the loaded `uvec3`.
+        "flattenedThreadIdInGroup.i32" => {
+            let var = res.local_var.ok_or(Unwritable::Intrinsic)?;
+            let vec_ty = res.compute_id_ty.ok_or(Unwritable::Intrinsic)?;
+            let i32t = res.i32;
+            let [sx_const, sxsy_const] = res.flat_consts.ok_or(Unwritable::Intrinsic)?;
+            let loaded = ids.take();
+            w.result(op::LOAD, vec_ty, loaded, &[var]);
+            let x = ids.take();
+            w.result(op::COMPOSITE_EXTRACT, i32t, x, &[loaded, 0]);
+            let y = ids.take();
+            w.result(op::COMPOSITE_EXTRACT, i32t, y, &[loaded, 1]);
+            let z = ids.take();
+            w.result(op::COMPOSITE_EXTRACT, i32t, z, &[loaded, 2]);
+            // y*Sx, z*(Sx*Sy), then x + those.
+            let yx = ids.take();
+            w.result(op::I_MUL, i32t, yx, &[y, sx_const]);
+            let zxy = ids.take();
+            w.result(op::I_MUL, i32t, zxy, &[z, sxsy_const]);
+            let sum = ids.take();
+            w.result(op::I_ADD, i32t, sum, &[x, yx]);
+            w.result(op::I_ADD, i32t, _id, &[sum, zxy]);
+            Ok(())
+        }
+
         // A subgroup vote: `waveAnyTrue(bit)` / `waveAllTrue(bit)`. The argument
         // and the result are both booleans, so each maps straight to
         // `OpGroupNonUniformAny` / `OpGroupNonUniformAll` at `Subgroup` scope.
@@ -2105,6 +2220,19 @@ struct Res {
     lane_var: Option<Id>,
     /// The `u32` type of the lane-id variable's load.
     lane_ty: Option<Id>,
+    /// The `uvec3` type both compute thread-id built-ins are declared with.
+    compute_id_ty: Option<Id>,
+    /// The `BuiltIn WorkgroupId` input variable (`groupId.i32`).
+    group_var: Option<Id>,
+    /// The `BuiltIn LocalInvocationId` input variable (`threadIdInGroup.i32`,
+    /// and the basis of `flattenedThreadIdInGroup.i32`).
+    local_var: Option<Id>,
+    /// The workgroup size (`OpExecutionMode LocalSize`), needed to flatten
+    /// `LocalInvocationId` for `flattenedThreadIdInGroup.i32`.
+    local_size: [u32; 3],
+    /// The two constants `Sx` and `Sx*Sy` used to flatten the local id, declared
+    /// in the type section because a constant cannot appear in a function body.
+    flat_consts: Option<[Id; 2]>,
     /// The `OpTypeImage` of a typed texture UAV a `textureStore` writes.
     uav_image_ty: Option<Id>,
     /// The image variable id for a `textureStore`, keyed by the `RootUav` slot.
@@ -2879,6 +3007,24 @@ mod tests {
         match validator.validate(&words, None) {
             Ok(()) => println!("spirv-val: the tertiary-fma module is valid"),
             Err(e) => panic!("spirv-val rejected the tertiary-fma module: {e}"),
+        }
+    }
+
+    /// The thread-id module is valid SPIR-V: `BuiltIn WorkgroupId` /
+    /// `LocalInvocationId` (`uvec3`) input variables, and the flattened form as
+    /// arithmetic on the loaded local id.
+    #[test]
+    fn the_thread_id_module_is_valid_spirv() {
+        let bytes = super::super::thread_ids_to_uav_compute([8, 4, 1]);
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let validator = spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_3));
+        use spirv_tools::val::Validator;
+        match validator.validate(&words, None) {
+            Ok(()) => println!("spirv-val: the thread-id module is valid"),
+            Err(e) => panic!("spirv-val rejected the thread-id module: {e}"),
         }
     }
 
