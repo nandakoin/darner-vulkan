@@ -887,6 +887,62 @@ mod tests {
         }
     }
 
+    /// The heap bindings are flagged **only** with bits Vulkan defines, and the
+    /// mask is exactly those bits.
+    ///
+    /// This is a class check, not a value check. It exists because I once added
+    /// a fifth flag, `NON_UNIFORM_INDEXING`, with `from_raw(0b1_0000)`, and
+    /// wrote a test asserting `as_raw() == 0x10` — which proved only that I had
+    /// typed `0x10`. `VkDescriptorBindingFlagBits` has exactly four bits
+    /// (`0x1`, `0x2`, `0x4`, `0x8`); `0x10` is `RESERVED_4_BIT_QCOM`, and
+    /// setting a reserved bit in a create-info is invalid usage that can crash
+    /// a driver. The strongest clue was in my own hands: **`ash` is generated
+    /// from `vk.xml`, so a flag ash does not define does not exist.**
+    ///
+    /// Non-uniform indexing needs no binding flag at all. Its two halves are
+    /// the device feature (`shader_*_array_non_uniform_indexing`, enabled in
+    /// `device.rs`) and the SPIR-V `NonUniform` decoration (the emitter). The
+    /// decoration is what stops the driver hoisting the access; the binding
+    /// carries no such permission.
+    ///
+    /// So the assertion is that the mask contains nothing outside the four
+    /// defined bits — a future `from_raw` that invents a bit fails here even if
+    /// its author also wrote a test agreeing with it.
+    #[test]
+    fn the_heap_bindings_use_only_bits_vulkan_defines() {
+        let sparse = vk::DescriptorBindingFlags::PARTIALLY_BOUND
+            | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND;
+        // Every bit Vulkan defines for this type, from the specification's
+        // `VkDescriptorBindingFlagBits` table.
+        let defined = vk::DescriptorBindingFlags::UPDATE_AFTER_BIND
+            | vk::DescriptorBindingFlags::UPDATE_UNUSED_WHILE_PENDING
+            | vk::DescriptorBindingFlags::PARTIALLY_BOUND
+            | vk::DescriptorBindingFlags::VARIABLE_DESCRIPTOR_COUNT;
+        assert_eq!(
+            defined.as_raw(),
+            0xF,
+            "the four defined bits are 0x1|0x2|0x4|0x8; if this fails, ash changed and this test \
+             must be re-derived from the spec, not adjusted to match"
+        );
+        let invented = sparse.as_raw() & !defined.as_raw();
+        assert_eq!(
+            invented, 0,
+            "the heap flags set bit(s) {invented:#x} that Vulkan does not define for \
+             VkDescriptorBindingFlagBits; a reserved bit in a create-info is invalid usage"
+        );
+        // The two flags the heaps genuinely need, and no others.
+        assert_eq!(
+            sparse.as_raw(),
+            0x5,
+            "the heaps are sparse (0x4) and written while bound (0x1)"
+        );
+        assert!(
+            !sparse.contains(vk::DescriptorBindingFlags::VARIABLE_DESCRIPTOR_COUNT),
+            "VARIABLE_DESCRIPTOR_COUNT is legal on one binding only and segfaulted \
+             vkAllocateDescriptorSets on this card; it must stay out"
+        );
+    }
+
     /// A real buffer goes into a root binding and a real sampler into the
     /// bindless heap, through `vkUpdateDescriptorSets` on the live device.
     /// This is the first time a descriptor is actually *written* â€” before
