@@ -411,7 +411,6 @@ pub fn casts_to_uav_compute(threads: [u32; 3]) -> Vec<u8> {
     let mut s = crate::emit::shader::Shader::new(false);
     let b = s.entry;
     let uav = s.root_uav_handle(0);
-    let i8t = s.m.int(8);
     let one8 = s.m.i8(1);
     // i8 -> i32 (zero extend, `UConvert`)
     let wide = s.m.cast(b, Cast::ZExt, one8, s.t.i32);

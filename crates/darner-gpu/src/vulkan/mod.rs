@@ -35,6 +35,7 @@ pub(crate) mod cmd;
 pub(crate) mod descriptor;
 pub(crate) mod device;
 pub(crate) mod format;
+pub(crate) mod frame;
 pub(crate) mod memory;
 pub(crate) mod pipeline;
 pub(crate) mod record;
