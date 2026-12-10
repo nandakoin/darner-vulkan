@@ -278,6 +278,13 @@ const SC_UNIFORM_CONSTANT: u32 = 0;
 const SC_UNIFORM: u32 = 2;
 const SC_STORAGE_BUFFER: u32 = 12;
 const SC_PUSH_CONSTANT: u32 = 9;
+/// The `Input` storage class, used only by the built-in lane-id variable.
+const SC_INPUT: u32 = 1;
+
+/// The `BuiltIn` decoration and the `SubgroupLocalInvocationId` built-in it
+/// names: the lane's index within its subgroup (`waveGetLaneIndex`).
+const DEC_BUILTIN: u32 = 11;
+const BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID: u32 = 41;
 
 /// The descriptor set that holds the bindless heaps (`descriptor.rs`'s
 /// `SET_HEAPS`), and the binding inside it that holds the sampled-image heap
@@ -533,6 +540,22 @@ pub(crate) fn write(
     }
     // The function's own id, allocated here so the bound below counts it.
     let main_id = ids.take();
+    // `waveGetLaneIndex` reads the lane's id within its subgroup, which SPIR-V
+    // exposes as a `BuiltIn SubgroupLocalInvocationId` input variable, not an
+    // opcode. Its id is allocated here, before the entry point, because SPIR-V
+    // 1.3 *does* list such an Input variable in `OpEntryPoint`'s interface --
+    // unlike the descriptor variables, which are reached through their binding.
+    let mut wave_lane_id = false;
+    for inst in module.insts {
+        if let crate::emit::bitcode::Op::Call(f, _) = &inst.op {
+            let name = super::intrinsics::short_name(super::intrinsics::call_name(module, *f));
+            if name.starts_with("waveGetLaneIndex") {
+                wave_lane_id = true;
+                break;
+            }
+        }
+    }
+    let lane_var_id = if wave_lane_id { ids.take() } else { 0 };
 
     // ---- the module -------------------------------------------------------
     let mut w = Words::default();
@@ -588,6 +611,7 @@ pub(crate) fn write(
     let mut wave_ballot = false;
     let mut wave_arith = false;
     let mut wave_quad = false;
+    let mut wave_lane = false;
     // A `waveActiveBallot` result is a `uvec4`; the others are scalars, so the
     // vector type is declared only when the ballot is used.
     let mut ballot_result = false;
@@ -613,9 +637,12 @@ pub(crate) fn write(
                 wave_ballot = true;
                 ballot_result = true;
             }
+            if name.starts_with("waveGetLaneIndex") {
+                wave_lane = true;
+            }
         }
     }
-    if wave_vote || wave_ballot || wave_arith || wave_quad {
+    if wave_vote || wave_ballot || wave_arith || wave_quad || wave_lane {
         w.inst(op::CAPABILITY, &[CAP_GROUP_NON_UNIFORM]);
     }
     if wave_vote {
@@ -654,12 +681,17 @@ pub(crate) fn write(
     // not the interface list.
     let name_words = string_words("main");
     // Word count includes the opcode word itself: opcode, model, function id,
-    // then the name words.
-    let count = (3 + name_words.len()) as u32;
+    // then the name words, then any interface variables (only the built-in lane
+    // id, when the shader reads it).
+    let interface = if wave_lane_id { 1 } else { 0 };
+    let count = (3 + name_words.len() + interface) as u32;
     w.word((count << 16) | op::ENTRY_POINT);
     w.word(entry_model(stage));
     w.word(main_id);
     w.out.extend_from_slice(&name_words);
+    if wave_lane_id {
+        w.word(lane_var_id);
+    }
     if let Stage::Compute { threads } = stage {
         w.inst(
             op::EXECUTION_MODE,
@@ -829,6 +861,13 @@ pub(crate) fn write(
         .iter()
         .position(|t| matches!(t, TypeDef::Float))
         .map(|i| type_ids[i]);
+    // Decorations go in the annotation section, which precedes every type
+    // and global. They are collected here and spliced in before the type
+    // section below (SPIR-V's logical layout requires it; interleaving them
+    // with types makes NVIDIA's compiler crash rather than reject). The buffer
+    // is unconditional so the built-in lane-id variable (below) can decorate a
+    // shader that has no resources at all.
+    let mut decos = Words::default();
     // A shader that samples through the heap needs the same i32 scaffolding a
     // resource shader does, so the block below runs for either.
     if !bindings.variables.is_empty() || !image_dims.is_empty() {
@@ -880,7 +919,6 @@ pub(crate) fn write(
         // and global. They are collected here and spliced in before the type
         // section below (SPIR-V's logical layout requires it; interleaving them
         // with types makes NVIDIA's compiler crash rather than reject).
-        let mut decos = Words::default();
         for var in &bindings.variables {
             match var.handle {
                 super::intrinsics::Handle::RootUav(_) | super::intrinsics::Handle::RootSrv(_) => {
@@ -1053,9 +1091,29 @@ pub(crate) fn write(
             res.i32_vec3 = Some(i3);
             res.f32_zero = Some(fzero);
         }
+    }
 
-        // Splice the decorations in just before the types: find where the type
-        // section begins and insert. `types_at` was recorded before the loop.
+    // The built-in lane-id variable, when the shader reads `waveGetLaneIndex`.
+    // It is a `u32` in the `Input` storage class, decorated `BuiltIn
+    // SubgroupLocalInvocationId`; a body load of it is the lane's index. Its id
+    // was allocated before the entry point (so the interface could name it); the
+    // type and variable are declared here, in the type section, and the
+    // decoration joins the annotation splice below.
+    if wave_lane_id {
+        // The module's own 32-bit integer, which is unsigned (`OpTypeInt 32 0`),
+        // exactly what the built-in needs.
+        let lane_ty = i32_ty;
+        let ptr = ids.take();
+        w.inst(op::TYPE_POINTER, &[ptr, SC_INPUT, lane_ty]);
+        w.inst(op::VARIABLE, &[ptr, lane_var_id, SC_INPUT]);
+        decos.inst(op::DECORATE, &[lane_var_id, DEC_BUILTIN, BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID]);
+        res.lane_var = Some(lane_var_id);
+        res.lane_ty = Some(lane_ty);
+    }
+
+    // Splice the decorations in just before the types: find where the type
+    // section begins and insert. `types_at` was recorded before the loop.
+    {
         let deco_words = decos.out;
         let at = types_at;
         // Grow the vector and shift the tail up by the decoration words.
@@ -1575,6 +1633,16 @@ fn emit_intrinsic(
             Ok(())
         }
 
+        // The lane's index within its subgroup: `waveGetLaneIndex()`. Not an
+        // opcode -- it loads the `BuiltIn SubgroupLocalInvocationId` variable
+        // declared in the type section.
+        "waveGetLaneIndex" => {
+            let var = res.lane_var.ok_or(Unwritable::Intrinsic)?;
+            let lane_ty = res.lane_ty.ok_or(Unwritable::Intrinsic)?;
+            w.result(op::LOAD, lane_ty, _id, &[var]);
+            Ok(())
+        }
+
         // A subgroup vote: `waveAnyTrue(bit)` / `waveAllTrue(bit)`. The argument
         // and the result are both booleans, so each maps straight to
         // `OpGroupNonUniformAny` / `OpGroupNonUniformAll` at `Subgroup` scope.
@@ -1919,6 +1987,11 @@ struct Res {
     /// The `u32` constant `Subgroup` (3), the `Scope` operand of every wave
     /// intrinsic.
     wave_scope: Option<Id>,
+    /// The `BuiltIn SubgroupLocalInvocationId` input variable a
+    /// `waveGetLaneIndex` loads (its lane's index within its subgroup).
+    lane_var: Option<Id>,
+    /// The `u32` type of the lane-id variable's load.
+    lane_ty: Option<Id>,
     /// `OpTypeVector u32 4`, the result type of `OpGroupNonUniformBallot`
     /// (`waveActiveBallot`). The ballot is a uvec4 of lane bits; the lowering
     /// reads it as the `dx.types.fouri32` struct, whose members are the module's
@@ -2638,6 +2711,23 @@ mod tests {
         match validator.validate(&words, None) {
             Ok(()) => println!("spirv-val: the quad-read module is valid"),
             Err(e) => panic!("spirv-val rejected the quad-read module: {e}"),
+        }
+    }
+
+    /// The lane-index module is valid SPIR-V: a load of a `BuiltIn
+    /// SubgroupLocalInvocationId` input variable, listed in the entry point.
+    #[test]
+    fn the_wave_lane_index_module_is_valid_spirv() {
+        let bytes = super::super::wave_lane_index_to_uav_compute([1, 1, 1]);
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let validator = spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_3));
+        use spirv_tools::val::Validator;
+        match validator.validate(&words, None) {
+            Ok(()) => println!("spirv-val: the wave-lane-index module is valid"),
+            Err(e) => panic!("spirv-val rejected the wave-lane-index module: {e}"),
         }
     }
 
