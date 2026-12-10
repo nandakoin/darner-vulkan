@@ -149,7 +149,6 @@ pub(crate) struct PipelineCache {
     /// Whether the seed came from disk (a miss compiles everything and says
     /// so in the log, the way the shader cache counts its misses).
     seeded: bool,
-    size: u64,
 }
 
 impl PipelineCache {
@@ -163,7 +162,15 @@ impl PipelineCache {
         let path = blob_path(properties);
         let initial = path
             .as_ref()
-            .and_then(|path| std::fs::read(path).ok())
+            .and_then(|path| match std::fs::read(path) {
+                Ok(bytes) => Some(bytes),
+                Err(e) => {
+                    // A blob that will not read is dropped, never fatal —
+                    // but silently is not the same as safely: say so.
+                    tracing::warn!(error = %e, "vulkan: the pipeline cache blob could not be read, compiling afresh");
+                    None
+                }
+            })
             .filter(|bytes| {
                 if usable(bytes.len() as u64) {
                     true
@@ -184,28 +191,32 @@ impl PipelineCache {
             None => vk::PipelineCacheCreateInfo::default(),
         };
         // SAFETY: `info` and its data outlive the call; the device is ours.
-        let cache = match unsafe { runtime.device().create_pipeline_cache(&info, None) } {
-            Ok(cache) => cache,
-            Err(e) => {
-                // A driver that rejects the seed bytes makes an empty cache
-                // instead of failing: the blob is dropped and rewritten.
-                tracing::warn!("vulkan: the pipeline cache seed was rejected ({e}), compiling afresh");
-                // SAFETY: the device is ours; an empty cache with no data.
-                match unsafe {
-                    runtime
-                        .device()
-                        .create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None)
-                } {
-                    Ok(cache) => cache,
-                    Err(e) => {
-                        tracing::error!("vulkan: no pipeline cache could be made ({e})");
-                        // A null handle is valid everywhere a cache is
-                        // optional: pipelines are made without one.
-                        vk::PipelineCache::null()
+        // `seeded` must reflect what the driver accepted, not what was read:
+        // a seed it rejects means everything compiled afresh, and the log
+        // must not claim a warm start that did not happen.
+        let (cache, seeded) =
+            match unsafe { runtime.device().create_pipeline_cache(&info, None) } {
+                Ok(cache) => (cache, seeded),
+                Err(e) => {
+                    // A driver that rejects the seed bytes makes an empty cache
+                    // instead of failing: the blob is dropped and rewritten.
+                    tracing::warn!("vulkan: the pipeline cache seed was rejected ({e}), compiling afresh");
+                    // SAFETY: the device is ours; an empty cache with no data.
+                    match unsafe {
+                        runtime
+                            .device()
+                            .create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None)
+                    } {
+                        Ok(cache) => (cache, false),
+                        Err(e) => {
+                            tracing::error!("vulkan: no pipeline cache could be made ({e})");
+                            // A null handle is valid everywhere a cache is
+                            // optional: pipelines are made without one.
+                            (vk::PipelineCache::null(), false)
+                        }
                     }
                 }
-            }
-        };
+            };
         if seeded {
             tracing::info!(bytes = size, "vulkan: the pipeline cache was seeded from disk");
         }
@@ -213,7 +224,6 @@ impl PipelineCache {
             cache,
             path,
             seeded,
-            size,
         }
     }
 
@@ -224,7 +234,9 @@ impl PipelineCache {
         self.cache
     }
 
-    /// Whether the seed came from disk, and how many bytes it was.
+    /// Whether the seed came from disk. The byte count is logged at seed
+    /// time, not kept for callers: a cold start is the only decision it
+    /// feeds.
     pub(crate) fn seeded(&self) -> bool {
         self.seeded
     }
