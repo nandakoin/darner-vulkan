@@ -242,4 +242,16 @@
     // y mod 8 = 0 or 4 to 6). As the console runs it, two console lanes to a host thread, one
     // reservation covers the whole group and none is lost.
     (0x1aa2_47ed_3653_b616, Rule::LanePairs),
+    // The two screen-space reflection ray pre-passes (opaque and alpha; paint and glass
+    // reflections). Ported from a LARP pull request by TallTeezSteez. Both run in their
+    // stripped forms on a host of 32-lane waves ([`STRIPPED_GONE`]: 54 and 20 skips left out),
+    // and their masks came out in 4x4 stair-steps that showed as small square blocks in the
+    // reflections on paint and glass. Run as the console runs them, every skip kept and the two
+    // host waves exchanging, the squares were gone in every capture (RTX 4080, native Windows
+    // D3D12, 1968x1104 drawn, DLSS to 2560x1440); with both passes left out the squares went
+    // too and so did nearly every reflection, and with the ray-traced reflection traces left out
+    // instead the squares stayed. The idle-LDS-read rule they also carry still holds for the
+    // forms tried after this one.
+    (0x7168_dd78_1ca7_efb9, Rule::WaveWide),
+    (0xd2b1_69b8_2f67_ec5b, Rule::WaveWide),
 ]
