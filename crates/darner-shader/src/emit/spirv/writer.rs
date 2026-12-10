@@ -436,7 +436,19 @@ pub(crate) enum Unwritable {
     /// A `dx.op` call. These are DirectX intrinsics with no SPIR-V equivalent;
     /// each has to be lowered to a Vulkan operation by name, and that mapping
     /// is not written yet.
+    ///
+    /// This variant is the *generic* refusal: some piece of module state the
+    /// lowering needs (a type id, a constant, a scope) was absent. The
+    /// catch-all arm names the intrinsic instead, with [`Unwritable::Unknown`],
+    /// because "which intrinsic" is the only question worth asking there.
     Intrinsic,
+    /// An intrinsic the writer has no arm for at all. The name is the `dx.op`
+    /// name the corpus used, so the refusal says *what to implement* rather than
+    /// merely that something was not implemented.
+    ///
+    /// Owned rather than `&'static str`: the name is read out of the module,
+    /// which the writer only borrows for the length of the call.
+    Unknown(String),
     /// The writer panicked on this module. Caught at the sink boundary
     /// (`spirv::translate_module`) so a bug here can never unwind through the
     /// shared `emit()` and take the DXIL path down with it.
@@ -2910,7 +2922,7 @@ fn emit_intrinsic(
             Ok(())
         }
 
-        _ => Err(Unwritable::Intrinsic),
+        _ => Err(Unwritable::Unknown(name.to_string())),
     }
 }
 
@@ -3609,7 +3621,6 @@ mod tests {
 
     /// The dynamic-sampler fixture: a sample whose sampler index (heap slot 1)
     /// differs from its image index (heap slot 0).
-    ///
     /// This is the regression trap Claude asked for. An emitter that ignores the
     /// sampler operand produces a valid module here too -- it just samples with
     /// the wrong sampler -- so validity alone proves nothing. What this asserts
@@ -3680,6 +3691,29 @@ mod tests {
             sampler_chain.2, chains[0].2,
             "the sampler chain must use its own index, not the image chain's"
         );
+    }
+
+    /// An unimplemented intrinsic is refused **by name**.
+    ///
+    /// This is the diagnostic that makes an empty SPIR-V blob actionable. Before
+    /// it, every failure -- an unknown intrinsic, a missing module constant, a
+    /// stage with no writer -- collapsed into the same empty `Vec`, and the host
+    /// could not tell a shader with nothing to do from one that was never
+    /// translated. The `Unknown` variant carries the `dx.op` name so the log
+    /// line says what to implement.
+    #[test]
+    fn an_unimplemented_intrinsic_is_refused_by_name() {
+        use super::Unwritable;
+        // A name the writer certainly has no arm for.
+        let refused = super::super::unknown_intrinsic_compute("definitelyNotAnIntrinsic.f32");
+        match refused {
+            Err(Unwritable::Unknown(name)) => assert_eq!(
+                name, "definitelyNotAnIntrinsic.f32",
+                "the refusal must name the intrinsic the shader actually called"
+            ),
+            Err(other) => panic!("expected Unwritable::Unknown, got {other:?}"),
+            Ok(_) => panic!("the writer accepted an intrinsic it has no arm for"),
+        }
     }
 
     /// The `sampleLevel` module is valid SPIR-V: `OpImageSampleExplicitLod`

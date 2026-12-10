@@ -426,5 +426,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         lds_meetings,
         constant_reads,
         slot_views,
+        spirv: Vec::new(),
+        spirv_error: None,
     })
 }

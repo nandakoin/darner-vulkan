@@ -2052,3 +2052,54 @@ fn sample_variant_at(threads: [u32; 3], intrinsic: &'static str, sampler_index: 
     write(&m.view(), &flow, Stage::Compute { threads })
         .expect("a sampling compute shader always writes")
 }
+
+/// A compute shader that calls an intrinsic the writer has no arm for, and
+/// returns the refusal rather than the bytes.
+///
+/// The point is not the shader: it is that the refusal must *name* the op. A
+/// shader the writer cannot express produces an empty SPIR-V blob, and an empty
+/// blob is a silently missing draw once the host reads it, so the name is the
+/// only thing that turns "nothing rendered" into a to-do item.
+#[cfg(test)]
+pub(crate) fn unknown_intrinsic_compute(name: &str) -> Result<Vec<u8>, writer::Unwritable> {
+    use crate::emit::bitcode::{Attr, Module, Term};
+    use crate::emit::spirv::writer::{write, Stage};
+    use crate::ir::{Block, Exit, Program};
+
+    let mut s = crate::emit::shader::Shader::new(false);
+    let b = s.entry;
+    let zero = s.m.i32(0);
+    // The UAV the result is stored through, so the shader is otherwise ordinary.
+    let uav = s.heap_handle(b, zero, false, false, (1, 0));
+    let x = s.m.i32(1);
+    // An intrinsic name the writer does not know, called with plausible
+    // operands: the writer must refuse by name, not by shape.
+    let r = s.op(b, name, Attr::ReadOnly, s.t.i32, 0, &[x]);
+    let all = s.m.i8(3);
+    let align = s.m.i32(4);
+    s.op(
+        b,
+        "rawBufferStore.i32",
+        Attr::NoUnwind,
+        s.t.void,
+        140,
+        &[uav, zero, r, r, r, r, r, all, align],
+    );
+    s.m.terminate(b, Term::Ret);
+
+    let m: Module = s.m;
+    let program = Program {
+        wave64: false,
+        vgprs: 4,
+        blocks: vec![Block {
+            offset: 0,
+            preds: Vec::new(),
+            phis: Vec::new(),
+            insts: Vec::new(),
+            exit: Exit::End,
+        }],
+        inputs: Vec::new(),
+    };
+    let flow = structure::structure(&program);
+    write(&m.view(), &flow, Stage::Compute { threads: [1, 1, 1] })
+}

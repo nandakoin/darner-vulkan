@@ -304,6 +304,16 @@ pub struct HostShader {
     /// when the sink could not translate the module (a refusal the SPIR-V
     /// writer reports). The D3D12 path never reads it.
     pub spirv: Vec<u8>,
+    /// Why [`HostShader::spirv`] is empty, when it is empty for a *reason*:
+    /// the stage has no SPIR-V writer, an intrinsic is not implemented, the
+    /// control flow would not structure, or the writer panicked.
+    ///
+    /// Without this an empty `spirv` is indistinguishable from a shader that
+    /// simply has nothing to do, and the Vulkan back end draws nothing with no
+    /// explanation. The D3D12 path ignores it. `None` when the translation
+    /// succeeded (or when the `vulkan` feature is off, in which case there was
+    /// nothing to translate).
+    pub spirv_error: Option<String>,
 }
 
 /// The entry of [`HostShader::slot_views`] that stands for every entry of
@@ -405,6 +415,7 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         slot_views: Vec::new(),
         lds_meetings: [0; 2],
         spirv: Vec::new(),
+        spirv_error: None,
     })
 }
 
@@ -996,6 +1007,10 @@ fn emit_program(
     // The Vulkan sink: write SPIR-V from the same module the DXIL came from.
     // Best-effort — a module the writer cannot yet express leaves this empty and
     // the D3D12 path is unaffected.
+    // Declared unconditionally: the `HostShader` literal below always sets the
+    // field, and with the feature off there is simply nothing to report.
+    #[allow(unused_mut)]
+    let mut spirv_error: Option<String> = None;
     #[cfg(feature = "vulkan")]
     let spirv = {
         let stage = match native.stage {
@@ -1012,8 +1027,26 @@ fn emit_program(
             _ => None,
         };
         match stage {
-            Some(stage) => spirv::translate_module(&l.module, p, stage).unwrap_or_default(),
-            None => Vec::new(),
+            Some(stage) => match spirv::translate_module(&l.module, p, stage) {
+                Ok(bytes) => bytes,
+                // A shader the writer cannot express leaves `spirv` empty, and
+                // an empty blob is a *silently missing* shader once the host
+                // reads it: Vulkan does not complain, the draw writes nothing.
+                // `unwrap_or_default` hid three different failures behind the
+                // same empty `Vec` -- an unsupported stage, an unsupported
+                // intrinsic (the catch-all returns `Err(Unwritable::Intrinsic)`)
+                // and a genuine emitter bug. The reason is kept, not logged:
+                // this crate has no logger, and the caller has one.
+                Err(why) => {
+                    spirv_error = Some(format!("{why:?}"));
+                    Vec::new()
+                }
+            },
+            None => {
+                // The hull/mesh family has no writer stage yet.
+                spirv_error = Some(format!("no SPIR-V writer stage for {:?}", native.stage));
+                Vec::new()
+            }
         }
     };
     #[cfg(not(feature = "vulkan"))]
@@ -1045,6 +1078,7 @@ fn emit_program(
         constant_reads: l.constant_reads,
         slot_views: l.slot_views,
         spirv,
+        spirv_error,
     };
     Ok((shader, wave_size))
 }
