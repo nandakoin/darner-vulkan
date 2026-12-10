@@ -279,3 +279,42 @@ pub(crate) fn texture_uav_slots(
     }
     slots
 }
+
+/// The element stride, in dwords, of a **typed** buffer handle, or `None` if the
+/// handle is not a typed buffer.
+///
+/// The lowering builds a typed-buffer handle as `handle(..., (10 | u, format))`
+/// (`lower.rs`): the `annotateHandle`'s props aggregate is `[kind|flags,
+/// format]`. Only two formats reach `bufferLoad`/`bufferStore` -- the lowering
+/// pins them (`lower.rs`):
+///
+/// | format | DXGI | element | stride |
+/// |---|---|---|---|
+/// | `0x409` | `R32G32B32A32_FLOAT` | 4 x f32 | 4 dwords |
+/// | `0x405` | `R16G16B16A16_UINT`  | 4 x u16 | 2 dwords |
+///
+/// A typed `bufferLoad(h, index, u)` indexes **elements**, so its byte offset is
+/// `index * stride`, and its dword index is `index * stride` (stride already in
+/// dwords).
+pub(crate) fn typed_buffer_stride(
+    view: &crate::emit::bitcode::View<'_>,
+    h: V,
+) -> Option<u32> {
+    // The handle is a `V::Inst` naming the `annotateHandle` that wraps the
+    // `createHandleFromBinding`. Its props aggregate's second element is the
+    // format.
+    let V::Inst(idx) = h else { return None };
+    let inst = view.insts.get(idx as usize)?;
+    let Op::Call(f, args) = &inst.op else { return None };
+    if short_name(call_name(view, *f)) != "annotateHandle" {
+        return None;
+    }
+    // args[0] is the opcode; args[1] the handle; args[2] the props aggregate.
+    let props = const_aggregate(view, *args.get(2)?)?;
+    let format = const_int(view, *props.get(1)?)?;
+    match format {
+        0x409 => Some(4), // R32G32B32A32_FLOAT: four dwords
+        0x405 => Some(2), // R16G16B16A16_UINT:  eight bytes, two dwords
+        _ => None,
+    }
+}

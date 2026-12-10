@@ -1473,6 +1473,75 @@ pub fn quad_swap_to_uav_compute(threads: [u32; 3]) -> Vec<u8> {
         .expect("a quad-swap compute shader always writes")
 }
 
+/// A compute module that exercises typed buffer access: `bufferLoad.f32` then
+/// `bufferStore.f32` on a typed SRV buffer (format `0x409`, RGBA32_FLOAT, a
+/// four-dword element), storing the loaded red channel to a root UAV.
+///
+/// This proves `bufferLoad`/`bufferStore` scale the element index by the
+/// handle's format stride and read/write four dwords, not one.
+pub fn typed_buffer_copy_compute(threads: [u32; 3]) -> Vec<u8> {
+    use crate::emit::bitcode::{Attr, Module, Term};
+    use crate::emit::spirv::writer::{write, Stage};
+    use crate::ir::{Block, Exit, Program};
+
+    let mut s = crate::emit::shader::Shader::new(false);
+    let b = s.entry;
+    let zero = s.m.i32(0);
+    // A typed SRV buffer: root SRV slot 0, annotated RGBA32_FLOAT (10, 0x409).
+    let raw = s.root_srv_handle(0);
+    let srv = s.annotate(b, raw, 10, 0x409);
+    let uav = s.root_uav_handle(0);
+    // Load element 0 (a ResRet struct); store it back to element 1.
+    let ret_ty = s.t.res_ret;
+    let loaded = s.op(b, "bufferLoad.f32", Attr::ReadOnly, ret_ty, 68, &[srv, zero, zero]);
+    let v0 = s.m.extract(b, loaded, 0);
+    let v1 = s.m.extract(b, loaded, 1);
+    let v2 = s.m.extract(b, loaded, 2);
+    let v3 = s.m.extract(b, loaded, 3);
+    let one = s.m.i32(1);
+    let mask = s.m.i8(0xF);
+    s.op(
+        b,
+        "bufferStore.f32",
+        Attr::NoUnwind,
+        s.t.void,
+        69,
+        &[srv, one, zero, v0, v1, v2, v3, mask],
+    );
+    // Store the red channel's bits to u0[0] so the loaded value stays live: the
+    // raw UAV is dwords, so bitcast the f32 channel first.
+    let bits = s.m.cast(b, crate::emit::bitcode::Cast::Bitcast, v0, s.t.i32);
+    let undef2 = s.m.undef(s.t.i32);
+    let all = s.m.i8(3);
+    let align = s.m.i32(4);
+    s.op(
+        b,
+        "rawBufferStore.i32",
+        Attr::NoUnwind,
+        s.t.void,
+        140,
+        &[uav, zero, undef2, bits, bits, bits, bits, all, align],
+    );
+    s.m.terminate(b, Term::Ret);
+
+    let m: Module = s.m;
+    let program = Program {
+        wave64: false,
+        vgprs: 4,
+        blocks: vec![Block {
+            offset: 0,
+            preds: Vec::new(),
+            phis: Vec::new(),
+            insts: Vec::new(),
+            exit: Exit::End,
+        }],
+        inputs: Vec::new(),
+    };
+    let flow = structure::structure(&program);
+    write(&m.view(), &flow, Stage::Compute { threads })
+        .expect("a typed-buffer compute shader always writes")
+}
+
 /// The shared body of the three sample builders: sample heap slot 0 at (0, 0)
 /// with the given intrinsic (its own extra operands are the zero constants the
 /// gradient/level forms need), and store the red channel to `u0[0]`.

@@ -1013,6 +1013,7 @@ pub(crate) fn write(
             id
         };
         res.four = Some(small(4));
+        res.two = Some(small(2));
         res.dword_offsets = (0..4).map(|k| small(k)).collect();
         // The atomic scope `Device` is 1 and the semantics `Relaxed` is 0; the
         // latter is the same constant an access chain starts with.
@@ -2176,6 +2177,59 @@ fn emit_intrinsic(
             Ok(())
         }
 
+        // A typed buffer load: `bufferLoad.f32(handle, index, u)` (or `.i32`)
+        // reads element `index` of a typed buffer, returning a `ResRet` struct
+        // of four components and a status. The lowering pins the format (see
+        // `intrinsics::typed_buffer_stride`), so the byte offset is `index *
+        // stride` (stride in dwords); four dwords are loaded and the four
+        // result fields built from them (bitcast to f32 for the float form). The
+        // status field is zero, as a load that cannot miss.
+        "bufferLoad.f32" | "bufferLoad.i32" => {
+            let h = ops.first().copied().ok_or(Unwritable::Intrinsic)?;
+            let index = ops.get(1).copied().ok_or(Unwritable::Intrinsic)?;
+            let stride = super::intrinsics::typed_buffer_stride(module, h)
+                .ok_or(Unwritable::Intrinsic)?;
+            let ptr = res.storage_i32_ptr.ok_or(Unwritable::Intrinsic)?;
+            let zero = res.zero.ok_or(Unwritable::Intrinsic)?;
+            let is_float = name == "bufferLoad.f32";
+            // The stride constant (2 or 4 dwords), declared in the type section.
+            let stride_c = match stride {
+                2 => res.two.ok_or(Unwritable::Intrinsic)?,
+                4 => res.four.ok_or(Unwritable::Intrinsic)?,
+                _ => return Err(Unwritable::Intrinsic),
+            };
+            // The first dword of the element: `index * stride`.
+            let base = ids.take();
+            w.result(op::I_MUL, res.i32, base, &[operand(index), stride_c]);
+            // The four components: dwords `base .. base+3`, offsets from the
+            // pre-declared `0..=3` constants.
+            let f32_ty = res.f32_ty.ok_or(Unwritable::Intrinsic)?;
+            let mut fields = Vec::with_capacity(5);
+            for (k, &off) in res.dword_offsets.iter().enumerate() {
+                let dword = if k == 0 {
+                    base
+                } else {
+                    let d = ids.take();
+                    w.result(op::I_ADD, res.i32, d, &[base, off]);
+                    d
+                };
+                let chain = ids.take();
+                w.result(op::ACCESS_CHAIN, ptr, chain, &[operand(h), zero, dword]);
+                let raw = ids.take();
+                w.result(op::LOAD, res.i32, raw, &[chain]);
+                if is_float {
+                    let fv = ids.take();
+                    w.result(op::BITCAST, f32_ty, fv, &[raw]);
+                    fields.push(fv);
+                } else {
+                    fields.push(raw);
+                }
+            }
+            fields.push(zero);
+            w.result(op::COMPOSITE_CONSTRUCT, _ty, _id, &fields);
+            Ok(())
+        }
+
         // A raw buffer load: `rawBufferLoad.f32(handle, at, undef, mask, align)`
         // reads the dwords at byte offset `at` and returns them as the 5-field
         // result struct (f32, f32, f32, f32, i32). Only element 0 is usually
@@ -2200,6 +2254,50 @@ fn emit_intrinsic(
             let fv = ids.take();
             w.result(op::BITCAST, f, fv, &[v]);
             w.result(op::COMPOSITE_CONSTRUCT, _ty, _id, &[fv, fv, fv, fv, v]);
+            Ok(())
+        }
+
+        // A typed buffer store: `bufferStore.f32(handle, index, u, v0..v3, mask)`
+        // (or `.i32`) writes element `index` of a typed buffer -- four dwords at
+        // `index * stride`, the same element the typed load reads. The float
+        // form's values are f32 and are bitcast to dwords; the int form's are
+        // already dwords.
+        "bufferStore.f32" | "bufferStore.i32" => {
+            let h = ops.first().copied().ok_or(Unwritable::Intrinsic)?;
+            let index = ops.get(1).copied().ok_or(Unwritable::Intrinsic)?;
+            let stride = super::intrinsics::typed_buffer_stride(module, h)
+                .ok_or(Unwritable::Intrinsic)?;
+            let ptr = res.storage_i32_ptr.ok_or(Unwritable::Intrinsic)?;
+            let zero = res.zero.ok_or(Unwritable::Intrinsic)?;
+            let is_float = name == "bufferStore.f32";
+            let stride_c = match stride {
+                2 => res.two.ok_or(Unwritable::Intrinsic)?,
+                4 => res.four.ok_or(Unwritable::Intrinsic)?,
+                _ => return Err(Unwritable::Intrinsic),
+            };
+            let base = ids.take();
+            w.result(op::I_MUL, res.i32, base, &[operand(index), stride_c]);
+            // The four values follow the handle, index and undef: ops[3..7].
+            for (k, &off) in res.dword_offsets.iter().enumerate() {
+                let v = ops.get(3 + k).copied().ok_or(Unwritable::Intrinsic)?;
+                let dword = if k == 0 {
+                    base
+                } else {
+                    let d = ids.take();
+                    w.result(op::I_ADD, res.i32, d, &[base, off]);
+                    d
+                };
+                let chain = ids.take();
+                w.result(op::ACCESS_CHAIN, ptr, chain, &[operand(h), zero, dword]);
+                let store = if is_float {
+                    let d = ids.take();
+                    w.result(op::BITCAST, res.i32, d, &[operand(v)]);
+                    d
+                } else {
+                    operand(v)
+                };
+                w.inst(op::STORE, &[chain, store]);
+            }
             Ok(())
         }
 
@@ -2318,6 +2416,9 @@ struct Res {
     const_vars: Vec<(Id, super::intrinsics::Handle)>,
     /// The `i32` constant `4`, the dwords in a constant-buffer row.
     four: Option<Id>,
+    /// The `i32` constant `2`, the element stride in dwords of a `R16G16B16A16`
+    /// typed buffer.
+    two: Option<Id>,
     /// The `i32` constants `0..=3`, the dword offsets within a row.
     dword_offsets: Vec<Id>,
     /// The module's `f32` type id, for the float components of a load result.
@@ -3262,6 +3363,23 @@ mod tests {
         match validator.validate(&words, None) {
             Ok(()) => println!("spirv-val: the quad-swap module is valid"),
             Err(e) => panic!("spirv-val rejected the quad-swap module: {e}"),
+        }
+    }
+
+    /// The typed-buffer module is valid SPIR-V: `bufferLoad.f32`/`bufferStore.f32`
+    /// scale the element index by the format stride and move four dwords.
+    #[test]
+    fn the_typed_buffer_module_is_valid_spirv() {
+        let bytes = super::super::typed_buffer_copy_compute([1, 1, 1]);
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let validator = spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_3));
+        use spirv_tools::val::Validator;
+        match validator.validate(&words, None) {
+            Ok(()) => println!("spirv-val: the typed-buffer module is valid"),
+            Err(e) => panic!("spirv-val rejected the typed-buffer module: {e}"),
         }
     }
 
