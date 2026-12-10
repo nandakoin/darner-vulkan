@@ -1539,12 +1539,16 @@ fn sample_texture_dispatches_and_reads_back() {
     let waited = unsafe { device.wait_semaphores(&wait, 5_000_000_000) };
     assert_eq!(waited, Ok(()), "the dispatch should finish within 5 s");
 
-    // The UAV dword 0 is the red channel bitcast to i32. 0x7F/255 in UNORM
-    // round-trips to 0x7F.
+    // The UAV dword 0 is the red channel BITCAST to i32: the fixture uses
+    // `Cast::Bitcast`, not a numeric conversion, so what lands in the UAV is the
+    // IEEE-754 bit pattern of the sampled float. The texel is 0x7F in UNORM, so
+    // the sampled f32 is 127/255 and its bit pattern is 0x3EFEFEFF. (A
+    // round-trip conversion was never the fixture's contract; 127/255 rounds
+    // just under 0.5 LSB, so a x255/truncate path would land on 0x7E anyway.)
     // SAFETY: `out_ptr` maps the buffer's memory.
     let got = unsafe { std::ptr::read_volatile(out_ptr as *const u32) };
-    println!("sample readback: red channel = {got:#x} (expected 0x7f)");
-    assert_eq!(got, 0x7f, "the sampled texel's red channel reached the UAV");
+    println!("sample readback: red channel = {got:#x} (expected 0x3efefeff)");
+    assert_eq!(got, 0x3EFEFEFF, "the sampled texel's red channel reached the UAV");
 
     // SAFETY: nothing is using these any more.
     unsafe {
