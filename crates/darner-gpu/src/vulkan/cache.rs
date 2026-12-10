@@ -19,6 +19,14 @@
 //!   so a driver update or a different card starts fresh instead of feeding
 //!   the driver bytes it cannot use.
 //!
+//! The emitter (`darner-shader`) is deliberately *not* in the key. A cache
+//! entry is matched by the driver against the pipeline's full creation state,
+//! so SPIR-V that changed since the blob was written simply misses and is
+//! compiled afresh, while shaders whose output did not change still hit.
+//! Hashing the emitter in would drop every hit on an emitter change, for no
+//! correctness gain: the blob stays valid for its device and driver whatever
+//! the emitter does.
+//!
 //! Everything else follows `shader_cache`'s rules: entries live under the
 //! configured cache folder through `darner_pipeline`'s content-addressed
 //! store (write-then-rename, so a reader never sees a partial blob, and
