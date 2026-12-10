@@ -692,6 +692,16 @@ pub(crate) fn submitted(lists: &[This]) {
 
 type M4 = [[f64; 4]; 4];
 
+fn mul(a: &M4, b: &M4) -> M4 {
+    let mut out = [[0.0; 4]; 4];
+    for (i, row) in out.iter_mut().enumerate() {
+        for (j, v) in row.iter_mut().enumerate() {
+            *v = (0..4).map(|k| a[i][k] * b[k][j]).sum();
+        }
+    }
+    out
+}
+
 fn single(m: &M4) -> [[f32; 4]; 4] {
     m.map(|row| row.map(|v| v as f32))
 }
@@ -700,8 +710,9 @@ fn single(m: &M4) -> [[f32; 4]; 4] {
 /// to their right, as in the title: translation in the fourth row.
 #[derive(Clone, Copy)]
 struct View {
-    /// Camera space to the world.
+    /// Camera space to the world, and back.
     to_world: M4,
+    from_world: M4,
     /// Camera space to clip space without jitter, and back.
     to_clip: M4,
     from_clip: M4,
@@ -750,6 +761,13 @@ impl View {
             [back[0], back[1], back[2], 0.0],
             [at[0], at[1], at[2], 1.0],
         ];
+        // The inverse of a rotation and a translation.
+        let from_world = [
+            [right[0], up[0], back[0], 0.0],
+            [right[1], up[1], back[1], 0.0],
+            [right[2], up[2], back[2], 0.0],
+            [-dot(at, right), -dot(at, up), -dot(at, back), 1.0],
+        ];
         // The camera looks down its negative third axis; depth runs from 0
         // at the near plane to 1 at the far one, or the other way round.
         let (sx, sy) = (1.0 / ((fov / 2.0).tan() * aspect), 1.0 / (fov / 2.0).tan());
@@ -760,7 +778,12 @@ impl View {
         };
         let to_clip = [[sx, 0.0, 0.0, 0.0], [0.0, sy, 0.0, 0.0], [0.0, 0.0, a, -1.0], [0.0, 0.0, b, 0.0]];
         let from_clip = [[1.0 / sx, 0.0, 0.0, 0.0], [0.0, 1.0 / sy, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0 / b], [0.0, 0.0, -1.0, a / b]];
-        Some(View { to_world, to_clip, from_clip, near: near as f32, far: far as f32, fov: fov as f32, aspect: aspect as f32 })
+        Some(View { to_world, from_world, to_clip, from_clip, near: near as f32, far: far as f32, fov: fov as f32, aspect: aspect as f32 })
+    }
+
+    /// This camera's clip space to `other`'s.
+    fn clip_to_clip_of(&self, other: &View) -> M4 {
+        mul(&mul(&mul(&self.from_clip, &self.to_world), &other.from_world), &other.to_clip)
     }
 
     /// The camera in the world: its right, up and forward axes and its
@@ -1289,6 +1312,8 @@ struct Evaluation<'a> {
     pictures: &'a Pictures,
     inputs: &'a Inputs,
     view: &'a View,
+    clip_to_earlier: [[f32; 4]; 4],
+    earlier_to_clip: [[f32; 4]; 4],
     reset: bool,
     count: u32,
 }
@@ -1321,12 +1346,8 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     map.set_pointer(c"DLSSG.CameraViewToClip", to_clip.as_ptr().cast());
     map.set_pointer(c"DLSSG.ClipToCameraView", from_clip.as_ptr().cast());
     map.set_pointer(c"DLSSG.ClipToLensClip", identity.as_ptr().cast());
-    // Camera motion is left to the title's motion vectors (larp #590): the
-    // cameras' clip-to-clip transforms counted it a second time on top of
-    // the vectors, and object edges ghosted in the generated frames. Both
-    // transforms are the identity.
-    map.set_pointer(c"DLSSG.ClipToPrevClip", identity.as_ptr().cast());
-    map.set_pointer(c"DLSSG.PrevClipToClip", identity.as_ptr().cast());
+    map.set_pointer(c"DLSSG.ClipToPrevClip", e.clip_to_earlier.as_ptr().cast());
+    map.set_pointer(c"DLSSG.PrevClipToClip", e.earlier_to_clip.as_ptr().cast());
     // The upscaler's jitter is in render pixels; in clip space as the title
     // gives it to its shaders: twice it, with y down, over the size.
     map.set_f32(c"DLSSG.JitterOffsetX", 2.0 * inputs.jitter[0] / width);
@@ -1577,6 +1598,7 @@ pub(crate) fn present(
         return aside(p, failed);
     };
     let reset = p.anew || inputs.reset || p.earlier.is_none();
+    let earlier = p.earlier.unwrap_or(view);
     let mut feature = p.feature.clone().filter(|f| f.made_for == wanted);
     let mut made = None;
     // Why the generation failed, if it did.
@@ -1627,6 +1649,8 @@ pub(crate) fn present(
                             pictures: &pictures,
                             inputs: &inputs,
                             view: &view,
+                            clip_to_earlier: single(&view.clip_to_clip_of(&earlier)),
+                            earlier_to_clip: single(&earlier.clip_to_clip_of(&view)),
                             reset,
                             count: each,
                         };
