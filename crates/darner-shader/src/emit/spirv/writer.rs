@@ -101,6 +101,12 @@ mod op {
     pub const TYPE_IMAGE: u32 = 25;
     pub const TYPE_SAMPLER: u32 = 26;
     pub const TYPE_SAMPLED_IMAGE: u32 = 27;
+    /// `OpSampledImage`: combine an image and a sampler into the value a sample
+    /// instruction takes. Assembler-derived (wordcount 5: result type, result,
+    /// image, sampler). Needed because a title's sampler index is a *runtime*
+    /// value (`lower.rs:12983` passes `[h, sh]`), so the sampler cannot be baked
+    /// into the descriptor at the image's index.
+    pub const SAMPLED_IMAGE: u32 = 86;
     /// `OpTypeVector`.
     pub const TYPE_VECTOR: u32 = 23;
     /// `OpCompositeExtract`.
@@ -344,11 +350,13 @@ const BUILTIN_WORKGROUP_ID: u32 = 26;
 const BUILTIN_LOCAL_INVOCATION_ID: u32 = 27;
 
 /// The descriptor set that holds the bindless heaps (`descriptor.rs`'s
-/// `SET_HEAPS`), and the binding inside it that holds the sampled-image heap
-/// (`HEAP_IMAGES`). The buffer heap is binding 0 and the sampler heap binding
-/// 1; this writer only reads the image heap.
+/// `SET_HEAPS`), and the bindings inside it: the sampled-image heap
+/// (`HEAP_IMAGES` = 2) and the sampler heap (`HEAP_SAMPLERS` = 1). The buffer
+/// heap is binding 0 and the storage-image heap binding 3; this writer reads
+/// the image and sampler heaps.
 const SET_HEAPS: u32 = 2;
 const HEAP_IMAGES: u32 = 2;
+const HEAP_SAMPLERS: u32 = 1;
 
 /// The guaranteed push-constant budget in bytes (`maxPushConstantsSize` is at
 /// least 128, and 256 on the RTX 5070 Ti). The user-data block is sized to it;
@@ -1366,6 +1374,31 @@ pub(crate) fn write(
             res.i32_vec2 = Some(i2);
             res.i32_vec3 = Some(i3);
             res.f32_zero = Some(fzero);
+
+            // The **separate sampler heap** (`SamplerDescriptorHeap[]`, set 2
+            // binding `HEAP_SAMPLERS` = 1). A title's sampler index is a
+            // runtime value -- `lower.rs:12983` builds `args = vec![h, sh]`,
+            // where `sh` comes from `shs[0]` -- so it cannot be baked into the
+            // image descriptor at the image's index. The image and the sampler
+            // are therefore two heaps, combined per sample with
+            // `OpSampledImage` (86). Declared only when the shader samples,
+            // like the image heap.
+            let samp_ty = ids.take();
+            w.inst(op::TYPE_SAMPLER, &[samp_ty]);
+            let samp_arr = ids.take();
+            w.inst(op::TYPE_RUNTIME_ARRAY, &[samp_arr, samp_ty]);
+            let samp_ptr = ids.take();
+            w.inst(op::TYPE_POINTER, &[samp_ptr, SC_UNIFORM_CONSTANT, samp_arr]);
+            let samp_var = ids.take();
+            w.inst(op::VARIABLE, &[samp_ptr, samp_var, SC_UNIFORM_CONSTANT]);
+            decos.inst(op::DECORATE, &[samp_var, dec::DESCRIPTOR_SET, SET_HEAPS]);
+            decos.inst(op::DECORATE, &[samp_var, dec::BINDING, HEAP_SAMPLERS]);
+            // The pointer type an access chain into the sampler array yields.
+            let samp_elem_ptr = ids.take();
+            w.inst(op::TYPE_POINTER, &[samp_elem_ptr, SC_UNIFORM_CONSTANT, samp_ty]);
+            res.sampler_heap_var = Some(samp_var);
+            res.sampler_elem_ptr = Some(samp_elem_ptr);
+            res.sampler_ty = Some(samp_ty);
         }
     }
 
@@ -1602,6 +1635,45 @@ fn emit_op(
 /// id of the `OpVariable` it names (pass 2b rewrote the handle instruction's id),
 /// so `operand(h)` here is the variable to read or write through.
 #[allow(clippy::too_many_arguments)]
+/// Build the `OpSampledImage` value a sample reads: the image loaded from the
+/// image heap at `handle` combined with the sampler the shader names.
+///
+/// The two are independent. The lowering passes `[h, sh]` (`lower.rs:12983`),
+/// where `sh` is a runtime value read out of `shs[0]`; an earlier version
+/// ignored `sh` and relied on the combined descriptor at the image's index,
+/// which samples with the wrong sampler as soon as the two differ.
+///
+/// `sampler_handle` is itself an access chain into the sampler heap (a
+/// `createHandleFromHeap` of resource kind 14), so it is a pointer to a
+/// sampler, not an index: it is loaded directly.
+fn sampled_image_value(
+    w: &mut Words,
+    ids: &mut Ids,
+    res: &Res,
+    handle: V,
+    sampler_handle: V,
+    operand: &impl Fn(V) -> Id,
+) -> Result<Id, Unwritable> {
+    let image_ty = res.image_ty.ok_or(Unwritable::Intrinsic)?;
+    let sampled_ty = res.sampled_ty.ok_or(Unwritable::Intrinsic)?;
+    let sampler_ty = res.sampler_ty.ok_or(Unwritable::Intrinsic)?;
+    // `handle` is an access chain into the image heap, whose element is a
+    // `COMBINED_IMAGE_SAMPLER` -- so the load yields an `OpTypeSampledImage`,
+    // not an `OpTypeImage`. `OpSampledImage` wants an image, so the image is
+    // taken back out of the combined value with `OpImage`. The combined
+    // descriptor's own sampler is discarded: the shader names its sampler
+    // separately, and that is the one that must be used.
+    let combined = ids.take();
+    w.result(op::LOAD, sampled_ty, combined, &[operand(handle)]);
+    let img = ids.take();
+    w.result(op::IMAGE, image_ty, img, &[combined]);
+    let samp = ids.take();
+    w.result(op::LOAD, sampler_ty, samp, &[operand(sampler_handle)]);
+    let si = ids.take();
+    w.result(op::SAMPLED_IMAGE, sampled_ty, si, &[img, samp]);
+    Ok(si)
+}
+
 fn emit_intrinsic(
     w: &mut Words,
     module: &crate::emit::bitcode::View<'_>,
@@ -1635,6 +1707,19 @@ fn emit_intrinsic(
                     let var = res.image_heap_var.ok_or(Unwritable::Intrinsic)?;
                     let ptr = res.sampled_elem_ptr.ok_or(Unwritable::Intrinsic)?;
                     // The heap is a bare runtime array: [var, index].
+                    w.result(op::ACCESS_CHAIN, ptr, _id, &[var, operand(index)]);
+                    Ok(())
+                }
+                // A **sampler** heap handle (kind 14): an access chain into the
+                // sampler heap, yielding the pointer a sample loads its sampler
+                // from. Previously nothing was emitted here because the sampler
+                // operand was ignored; now that `OpSampledImage` consumes it,
+                // the handle has to be a real value or the module references an
+                // undefined id (spirv-val: "ID has not been defined").
+                None if kind == Some(super::intrinsics::KIND_SAMPLER) => {
+                    let index = ops.first().copied().ok_or(Unwritable::Intrinsic)?;
+                    let var = res.sampler_heap_var.ok_or(Unwritable::Intrinsic)?;
+                    let ptr = res.sampler_elem_ptr.ok_or(Unwritable::Intrinsic)?;
                     w.result(op::ACCESS_CHAIN, ptr, _id, &[var, operand(index)]);
                     Ok(())
                 }
@@ -1806,7 +1891,6 @@ fn emit_intrinsic(
         "sample.f32" | "sampleLevel.f32" | "sampleGrad.f32" => {
             let h = ops.first().copied().ok_or(Unwritable::Intrinsic)?;
             let (dim, arrayed) = res.image_dim.ok_or(Unwritable::Intrinsic)?;
-            let sampled_ty = res.sampled_ty.ok_or(Unwritable::Intrinsic)?;
             let v4 = res.f32_vec4.ok_or(Unwritable::Intrinsic)?;
             let v2 = res.f32_vec2.ok_or(Unwritable::Intrinsic)?;
             let v3 = res.f32_vec3.ok_or(Unwritable::Intrinsic)?;
@@ -1838,9 +1922,11 @@ fn emit_intrinsic(
             let coord = ids.take();
             w.result(op::COMPOSITE_CONSTRUCT, coord_ty, coord, &comps);
             let extra = 2 + ncoord;
-            // Load the combined image-sampler value the chain points at.
-            let si = ids.take();
-            w.result(op::LOAD, sampled_ty, si, &[operand(h)]);
+            // The image from the image heap and the sampler from the sampler
+            // heap, combined with `OpSampledImage`: the two indices are
+            // independent, so neither can be baked into the other's descriptor.
+            let sh = ops.get(1).copied().ok_or(Unwritable::Intrinsic)?;
+            let si = sampled_image_value(w, ids, res, h, sh, operand)?;
             // The `ImageOperands` that follow the coordinate, by intrinsic:
             // `Lod` (0x2) for `sample` (Lod 0) and `sampleLevel` (its level),
             // `Grad` (0x4) with two gradient vectors for `sampleGrad`.
@@ -1903,7 +1989,6 @@ fn emit_intrinsic(
         "sampleCmp.f32" | "sampleCmpLevelZero.f32" => {
             let h = ops.first().copied().ok_or(Unwritable::Intrinsic)?;
             let (dim, _arrayed) = res.image_dim.ok_or(Unwritable::Intrinsic)?;
-            let sampled_ty = res.sampled_ty.ok_or(Unwritable::Intrinsic)?;
             let v2 = res.f32_vec2.ok_or(Unwritable::Intrinsic)?;
             let f32_ty = res.f32_ty.ok_or(Unwritable::Intrinsic)?;
             let zero_i32 = res.zero.ok_or(Unwritable::Intrinsic)?;
@@ -1919,10 +2004,9 @@ fn emit_intrinsic(
             let reference = ops.get(4).copied().ok_or(Unwritable::Intrinsic)?;
             let coord = ids.take();
             w.result(op::COMPOSITE_CONSTRUCT, v2, coord, &[operand(cx), operand(cy)]);
-            let si = ids.take();
-            w.result(op::LOAD, sampled_ty, si, &[operand(h)]);
-            let compared = ids.take();
-            w.result(
+            let sh = ops.get(1).copied().ok_or(Unwritable::Intrinsic)?;
+            let si = sampled_image_value(w, ids, res, h, sh, operand)?;
+            let compared = ids.take();            w.result(
                 op::IMAGE_SAMPLE_DREF_EXPLICIT_LOD,
                 f32_ty,
                 compared,
@@ -1947,7 +2031,6 @@ fn emit_intrinsic(
         "textureGather.f32" => {
             let h = ops.first().copied().ok_or(Unwritable::Intrinsic)?;
             let (dim, _arrayed) = res.image_dim.ok_or(Unwritable::Intrinsic)?;
-            let sampled_ty = res.sampled_ty.ok_or(Unwritable::Intrinsic)?;
             let v4 = res.f32_vec4.ok_or(Unwritable::Intrinsic)?;
             let v2 = res.f32_vec2.ok_or(Unwritable::Intrinsic)?;
             let f32_ty = res.f32_ty.ok_or(Unwritable::Intrinsic)?;
@@ -1960,8 +2043,8 @@ fn emit_intrinsic(
             let component = ops.get(4).copied().ok_or(Unwritable::Intrinsic)?;
             let coord = ids.take();
             w.result(op::COMPOSITE_CONSTRUCT, v2, coord, &[operand(cx), operand(cy)]);
-            let si = ids.take();
-            w.result(op::LOAD, sampled_ty, si, &[operand(h)]);
+            let sh = ops.get(1).copied().ok_or(Unwritable::Intrinsic)?;
+            let si = sampled_image_value(w, ids, res, h, sh, operand)?;
             // `OpImageGather` takes no image operands (the validator refuses
             // `Lod` on it: it is not an explicit-LOD opcode). The four gathered
             // texels come back as a `vec4`.
@@ -1993,7 +2076,6 @@ fn emit_intrinsic(
             let h = ops.first().copied().ok_or(Unwritable::Intrinsic)?;
             let mip = ops.get(1).copied().ok_or(Unwritable::Intrinsic)?;
             let (dim, arrayed) = res.image_dim.ok_or(Unwritable::Intrinsic)?;
-            let sampled_ty = res.sampled_ty.ok_or(Unwritable::Intrinsic)?;
             let image_ty = res.image_ty.ok_or(Unwritable::Intrinsic)?;
             let v4 = res.f32_vec4.ok_or(Unwritable::Intrinsic)?;
             let i2 = res.i32_vec2.ok_or(Unwritable::Intrinsic)?;
@@ -2022,11 +2104,14 @@ fn emit_intrinsic(
             }
             let coord = ids.take();
             w.result(op::COMPOSITE_CONSTRUCT, coord_ty, coord, &comps);
-            // Load the combined descriptor, then the image inside it.
-            let si = ids.take();
-            w.result(op::LOAD, sampled_ty, si, &[operand(h)]);
+            // `OpImageFetch` has no sampler (a fetch is unfiltered), so the
+            // combined descriptor is loaded and the image taken out of it; the
+            // shader's sampler operand is not needed and is not read.
+            let combined = ids.take();
+            let sampled_ty = res.sampled_ty.ok_or(Unwritable::Intrinsic)?;
+            w.result(op::LOAD, sampled_ty, combined, &[operand(h)]);
             let img = ids.take();
-            w.result(op::IMAGE, image_ty, img, &[si]);
+            w.result(op::IMAGE, image_ty, img, &[combined]);
             let texel = ids.take();
             w.result(
                 op::IMAGE_FETCH,
@@ -2349,7 +2434,9 @@ fn emit_intrinsic(
                 0 => res.i32_vec2.ok_or(Unwritable::Intrinsic)?, // 1D -> (w, 1)
                 _ => res.i32_vec2.ok_or(Unwritable::Intrinsic)?,
             };
-            // Load the combined image-sampler, take the image out of it.
+            // The image alone: `getDimensions(h, mip)` carries no sampler, so
+            // the heap element (a sampled image) is loaded and the image taken
+            // out of it -- no `OpSampledImage` is needed or possible here.
             let si = ids.take();
             w.result(op::LOAD, sampled_ty, si, &[operand(h)]);
             let image = ids.take();
@@ -2814,6 +2901,14 @@ struct Res {
     /// The `OpTypeSampledImage` id, the result type of an access chain into the
     /// heap.
     sampled_ty: Option<Id>,
+    /// The sampler-heap variable (`OpVariable` of the `OpTypeSampler` runtime
+    /// array), when the shader samples with a runtime sampler index.
+    sampler_heap_var: Option<Id>,
+    /// The `OpTypePointer UniformConstant OpTypeSampler` type an access chain
+    /// into the sampler heap yields.
+    sampler_elem_ptr: Option<Id>,
+    /// The `OpTypeSampler` id, the result type of a load from the sampler heap.
+    sampler_ty: Option<Id>,
     /// The `OpTypeImage` id the sampled image wraps, for `OpImage`.
     image_ty: Option<Id>,
     /// The `Dim` and `arrayed` flag the heap image was declared with, so a

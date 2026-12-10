@@ -153,6 +153,11 @@ pub(crate) fn samples_depth(view: &crate::emit::bitcode::View<'_>) -> bool {
     })
 }
 
+/// The DXIL `ResourceKind` of a sampler (`props0 & 0x1F`). It is not an image
+/// kind, so [`image_dim`] returns `None` for it; a caller that needs to tell a
+/// sampler handle from a buffer handle compares against this.
+pub(crate) const KIND_SAMPLER: u32 = 14;
+
 /// The SPIR-V image dimension (`Dim`) a DXIL resource kind names, or `None`
 /// when the kind is not a sampled image (a buffer, a structured buffer, a
 /// sampler). DXIL's `ResourceKind` low five bits (`props0 & 0x1F`) are:
