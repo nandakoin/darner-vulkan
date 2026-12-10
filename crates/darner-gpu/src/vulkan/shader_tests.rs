@@ -1343,13 +1343,24 @@ fn sample_texture_dispatches_and_reads_back() {
     // SAFETY: an empty layout is valid.
     let set0 = unsafe { device.create_descriptor_set_layout(&empty_info, None) }
         .expect("vkCreateDescriptorSetLayout set0");
-    // set 2: the image heap, one combined image sampler at binding 2.
+    // set 2: the bindless heaps the shader reads. `HEAP_SAMPLERS` (binding 1)
+    // holds the sampler and `HEAP_IMAGES` (binding 2) the image: they are two
+    // independent bindings, because the title's sampler index is a runtime
+    // value that need not equal the image's (`lower.rs:12983` passes `[h, sh]`).
+    // An earlier version of this test put the sampler *inside* the combined
+    // image descriptor and declared only binding 2; that is what the writer used
+    // to assume, and the sample silently read zero once it stopped.
+    let sampler_heap_binding = vk::DescriptorSetLayoutBinding::default()
+        .binding(1)
+        .descriptor_type(vk::DescriptorType::SAMPLER)
+        .descriptor_count(1)
+        .stage_flags(vk::ShaderStageFlags::COMPUTE);
     let heap_binding = vk::DescriptorSetLayoutBinding::default()
         .binding(2)
         .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
         .descriptor_count(1)
         .stage_flags(vk::ShaderStageFlags::COMPUTE);
-    let set2_bindings = [heap_binding];
+    let set2_bindings = [sampler_heap_binding, heap_binding];
     let set2_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&set2_bindings);
     // SAFETY: the info borrows `set2_bindings`.
     let set2_layout = unsafe { device.create_descriptor_set_layout(&set2_info, None) }
@@ -1439,11 +1450,14 @@ fn sample_texture_dispatches_and_reads_back() {
     // SAFETY: plain creation.
     let sampler = unsafe { device.create_sampler(&sampler_info, None) }.expect("vkCreateSampler");
 
-    // The descriptor pool: one storage buffer (set 1) and one combined image
-    // sampler (set 2).
+    // The descriptor pool: one storage buffer (set 1), one sampler and one
+    // combined image sampler (set 2's two heap bindings).
     let pool_sizes = [
         vk::DescriptorPoolSize::default()
             .ty(vk::DescriptorType::STORAGE_BUFFER)
+            .descriptor_count(1),
+        vk::DescriptorPoolSize::default()
+            .ty(vk::DescriptorType::SAMPLER)
             .descriptor_count(1),
         vk::DescriptorPoolSize::default()
             .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
@@ -1479,8 +1493,17 @@ fn sample_texture_dispatches_and_reads_back() {
         .dst_binding(2)
         .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
         .image_info(&img_writes);
+    // The sampler heap (binding 1): the shader loads its sampler from here, at
+    // the index the fixture names, which is why the two are separate writes.
+    let samp_write = vk::DescriptorImageInfo::default().sampler(sampler);
+    let samp_writes = [samp_write];
+    let sampler_heap_write = vk::WriteDescriptorSet::default()
+        .dst_set(set2)
+        .dst_binding(1)
+        .descriptor_type(vk::DescriptorType::SAMPLER)
+        .image_info(&samp_writes);
     // SAFETY: the writes borrow live infos.
-    unsafe { device.update_descriptor_sets(&[uav_write, heap_write], &[]) };
+    unsafe { device.update_descriptor_sets(&[uav_write, heap_write, sampler_heap_write], &[]) };
 
     let pool_create = vk::CommandPoolCreateInfo::default()
         .queue_family_index(runtime.family_index(super::device::Family::Graphics))
