@@ -904,7 +904,13 @@ mod tests {
             // OpEntryPoint Vertex %5 "main" â€” "main" is one word, then a null.
             0x0005_000f, 0x0000_0000, 0x0000_0005, 0x6e69_616d, 0x0000_0000,
             0x0002_0013, 0x0000_0002, // %2 = OpTypeVoid
-            0x0003_0016, 0x0000_0001, 0x0000_0002, // %1 = OpTypeFunction %2
+            // %1 = OpTypeFunction %2 -- opcode 33 (0x21). 0x16 is OpTypeFloat;
+            // with it the driver reads a float whose width operand is the id
+            // `%2` (an OpTypeVoid), which is invalid SPIR-V and faults rather
+            // than being rejected. The same typo was fixed in the two triangle
+            // fixtures last tick but missed here -- `a_pipeline_can_be_built`
+            // uses these, so it kept crashing while the draw test passed.
+            0x0003_0021, 0x0000_0001, 0x0000_0002, // %1 = OpTypeFunction %2
             0x0005_0036, 0x0000_0002, 0x0000_0005, 0x0000_0000, 0x0000_0001, // %5 = OpFunction %2 None %1 (opcode 54)
             0x0002_00f8, 0x0000_0006, // %6 = OpLabel (opcode 248)
             0x0001_00fd, // OpReturn (opcode 253)
@@ -921,7 +927,9 @@ mod tests {
             // OpEntryPoint Fragment %5 "main" â€” execution model Fragment = 4.
             0x0005_000f, 0x0000_0004, 0x0000_0005, 0x6e69_616d, 0x0000_0000,
             0x0002_0013, 0x0000_0002, // %2 = OpTypeVoid
-            0x0003_0016, 0x0000_0001, 0x0000_0002, // %1 = OpTypeFunction %2
+            // %1 = OpTypeFunction %2 -- opcode 33 (0x21), the same typo as
+            // `minimal_vert` above.
+            0x0003_0021, 0x0000_0001, 0x0000_0002, // %1 = OpTypeFunction %2
             0x0005_0036, 0x0000_0002, 0x0000_0005, 0x0000_0000, 0x0000_0001, // %5 = OpFunction %2 None %1 (opcode 54)
             0x0002_00f8, 0x0000_0006, // %6 = OpLabel (opcode 248)
             0x0001_00fd, // OpReturn (opcode 253)
