@@ -921,6 +921,66 @@ pub fn wave_active_add_to_uav_compute(threads: [u32; 3]) -> Vec<u8> {
         .expect("a wave-reducing compute shader always writes")
 }
 
+/// A compute module that reduces a 64-bit float across the wave and writes the
+/// low word to a root UAV: the `makeDouble` -> `waveActiveOp.f64` ->
+/// `splitDouble` shape the lowering emits for `WaveActiveSum` of a double.
+///
+/// This proves the f64 path: `makeDouble`/`splitDouble` bitcast through a
+/// `uvec2`, `waveActiveOp.f64` lowers to `OpGroupNonUniformFAdd` on the 64-bit
+/// float, and the module declares `Float64`.
+pub fn f64_wave_sum_to_uav_compute(threads: [u32; 3]) -> Vec<u8> {
+    use crate::emit::bitcode::{Attr, Module, Term};
+    use crate::emit::spirv::writer::{write, Stage};
+    use crate::ir::{Block, Exit, Program};
+
+    let mut s = crate::emit::shader::Shader::new(false);
+    let b = s.entry;
+    let zero = s.m.i32(0);
+    let uav = s.root_uav_handle(0);
+    let f64t = s.m.double();
+    let split_ty = s
+        .m
+        .named_struct("dx.types.splitdouble", vec![s.t.i32, s.t.i32]);
+    // f64 = makeDouble(0, 0).
+    let d = s.op(b, "makeDouble.f64", Attr::ReadNone, f64t, 101, &[zero, zero]);
+    // sum = waveActiveOp.f64(d, 0, 0) -- code 0 is the sum.
+    let add = s.m.i8(0);
+    let flag = s.m.i8(0);
+    let sum = s.op(b, "waveActiveOp.f64", Attr::NoUnwind, f64t, 119, &[d, add, flag]);
+    // split = splitDouble(sum); write the low word to u0[0].
+    let split = s.op(b, "splitDouble.f64", Attr::ReadNone, split_ty, 102, &[sum]);
+    let lo = s.m.extract(b, split, 0);
+    let undef2 = s.m.undef(s.t.i32);
+    let all = s.m.i8(3);
+    let align = s.m.i32(4);
+    s.op(
+        b,
+        "rawBufferStore.i32",
+        Attr::NoUnwind,
+        s.t.void,
+        140,
+        &[uav, zero, undef2, lo, lo, lo, lo, all, align],
+    );
+    s.m.terminate(b, Term::Ret);
+
+    let m: Module = s.m;
+    let program = Program {
+        wave64: false,
+        vgprs: 4,
+        blocks: vec![Block {
+            offset: 0,
+            preds: Vec::new(),
+            phis: Vec::new(),
+            insts: Vec::new(),
+            exit: Exit::End,
+        }],
+        inputs: Vec::new(),
+    };
+    let flow = structure::structure(&program);
+    write(&m.view(), &flow, Stage::Compute { threads })
+        .expect("an f64 wave-reducing compute shader always writes")
+}
+
 /// A compute module that ands a value across the wave and writes it to a root
 /// UAV: `u0[0] = waveActiveBit.i32(1, 0)` (a bitwise and).
 ///

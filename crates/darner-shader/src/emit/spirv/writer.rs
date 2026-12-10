@@ -246,6 +246,8 @@ const CAP_INT8: u32 = 39;
 const CAP_INT16: u32 = 22;
 const CAP_INT64: u32 = 11;
 const CAP_FLOAT16: u32 = 9;
+/// `Float64`: a 64-bit float (`OpTypeFloat 64`), from `makeDouble`/`splitDouble`.
+const CAP_FLOAT64: u32 = 10;
 /// `VK_EXT_descriptor_indexing`'s runtime array of descriptors, needed by the
 /// bindless heaps later. Declared only when a runtime array of resources is
 /// actually emitted, since declaring a capability the module does not use is a
@@ -632,12 +634,14 @@ pub(crate) fn write(
     let mut cap_int16 = false;
     let mut cap_int64 = false;
     let mut cap_float16 = false;
+    let mut cap_float64 = false;
     for def in module.types {
         match def {
             TypeDef::Int(8) => cap_int8 = true,
             TypeDef::Int(16) => cap_int16 = true,
             TypeDef::Int(64) => cap_int64 = true,
             TypeDef::Half => cap_float16 = true,
+            TypeDef::Double => cap_float64 = true,
             _ => {}
         }
     }
@@ -653,6 +657,9 @@ pub(crate) fn write(
     if cap_float16 {
         w.inst(op::CAPABILITY, &[CAP_FLOAT16]);
     }
+    if cap_float64 {
+        w.inst(op::CAPABILITY, &[CAP_FLOAT64]);
+    }
     // The wave intrinsics (`OpGroupNonUniform*`) need `GroupNonUniform` plus a
     // family capability: a vote (`Any`/`All`) needs `GroupNonUniformVote`, a
     // broadcast needs `GroupNonUniformBallot`. Scanned from the calls the
@@ -667,9 +674,18 @@ pub(crate) fn write(
     // A `waveActiveBallot` result is a `uvec4`; the others are scalars, so the
     // vector type is declared only when the ballot is used.
     let mut ballot_result = false;
+    // A `makeDouble`/`splitDouble`/`waveActiveOp.f64` needs the module's 64-bit
+    // float and a `uvec2` to bitcast between it and its two 32-bit words.
+    let mut f64_result = false;
     for inst in module.insts {
         if let crate::emit::bitcode::Op::Call(f, _) = &inst.op {
             let name = super::intrinsics::short_name(super::intrinsics::call_name(module, *f));
+            if name.starts_with("makeDouble")
+                || name.starts_with("splitDouble")
+                || name.starts_with("waveActiveOp.f64")
+            {
+                f64_result = true;
+            }
             if name.starts_with("waveAnyTrue") || name.starts_with("waveAllTrue") {
                 wave_vote = true;
             }
@@ -965,6 +981,20 @@ pub(crate) fn write(
         .iter()
         .position(|t| matches!(t, TypeDef::Float))
         .map(|i| type_ids[i]);
+    // The module's 64-bit float (`makeDouble`/`splitDouble`/`waveActiveOp.f64`).
+    // A `uvec2` is its two 32-bit words, the shape `OpBitcast` needs to move
+    // between the f64 value and a pair of dwords.
+    res.f64_ty = module
+        .types
+        .iter()
+        .position(|t| matches!(t, TypeDef::Double))
+        .map(|i| type_ids[i]);
+    if f64_result {
+        let uvec2 = ids.take();
+        w.inst(op::TYPE_VECTOR, &[uvec2, i32_ty, 2]);
+        res.uvec2 = Some(uvec2);
+        res.i32 = i32_ty;
+    }
     // Decorations go in the annotation section, which precedes every type
     // and global. They are collected here and spliced in before the type
     // section below (SPIR-V's logical layout requires it; interleaving them
@@ -1977,6 +2007,43 @@ fn emit_intrinsic(
             Ok(())
         }
 
+        // `makeDouble.f64(lo, hi)` builds an f64 from its two 32-bit words (low,
+        // high), and `splitDouble.f64(d)` takes it apart again. Both move the
+        // bits through a `uvec2`: construct the vector from the two dwords and
+        // `OpBitcast` to f64, or bitcast the f64 to the vector and extract the
+        // two dwords into the `dx.types.splitdouble` struct. The module's `i32`
+        // is `OpTypeInt 32 0` (unsigned), so the vector components need no cast.
+        "makeDouble.f64" => {
+            let f64t = res.f64_ty.ok_or(Unwritable::Intrinsic)?;
+            let uvec2 = res.uvec2.ok_or(Unwritable::Intrinsic)?;
+            let lo = ops.first().copied().ok_or(Unwritable::Intrinsic)?;
+            let hi = ops.get(1).copied().ok_or(Unwritable::Intrinsic)?;
+            let words = ids.take();
+            w.result(
+                op::COMPOSITE_CONSTRUCT,
+                uvec2,
+                words,
+                &[operand(lo), operand(hi)],
+            );
+            w.result(op::BITCAST, f64t, _id, &[words]);
+            Ok(())
+        }
+        "splitDouble.f64" => {
+            let f64t = res.f64_ty.ok_or(Unwritable::Intrinsic)?;
+            let uvec2 = res.uvec2.ok_or(Unwritable::Intrinsic)?;
+            let d = ops.first().copied().ok_or(Unwritable::Intrinsic)?;
+            let words = ids.take();
+            w.result(op::BITCAST, uvec2, words, &[operand(d)]);
+            // The struct is (i32 low, i32 high); extract each word. The index is
+            // a literal, not a constant id.
+            let lo = ids.take();
+            w.result(op::COMPOSITE_EXTRACT, res.i32, lo, &[words, 0]);
+            let hi = ids.take();
+            w.result(op::COMPOSITE_EXTRACT, res.i32, hi, &[words, 1]);
+            w.result(op::COMPOSITE_CONSTRUCT, _ty, _id, &[lo, hi]);
+            Ok(())
+        }
+
         // A wave-wide reduction: `waveActiveOp.{sfx}(v, op, unsigned)` is a
         // sum / min / max across the active lanes, and
         // `waveActiveBit.i32(v, op)` is an and / or / xor. The `op` operand is a
@@ -1995,11 +2062,12 @@ fn emit_intrinsic(
                 .get(2)
                 .and_then(|&v| super::intrinsics::const_int(module, v))
                 .is_some_and(|u| u != 0);
-            // A float result uses the F-variant of each operation. The only
-            // result types this writer has are the module's `i32` and `f32`; an
-            // `f64` wave sum (`waveActiveOp.f64`) is refused cleanly rather than
-            // mis-handled as an integer (the f64 feature is not yet ported).
-            let is_float = res.f32_ty == Some(_ty);
+            // A float result uses the F-variant of each operation. The result
+            // types this writer handles are the module's `i32`, `f32` and (with
+            // the f64 feature) `f64`; anything else is refused cleanly rather
+            // than mis-handled as an integer.
+            let is_f64 = res.f64_ty == Some(_ty);
+            let is_float = res.f32_ty == Some(_ty) || is_f64;
             if !is_float && _ty != res.i32 {
                 return Err(Unwritable::Unsupported("a wave reduction over a non-32-bit type"));
             }
@@ -2423,6 +2491,11 @@ struct Res {
     dword_offsets: Vec<Id>,
     /// The module's `f32` type id, for the float components of a load result.
     f32_ty: Option<Id>,
+    /// The module's `f64` type id (`OpTypeFloat 64`), for `makeDouble`/
+    /// `splitDouble` and an f64 wave sum.
+    f64_ty: Option<Id>,
+    /// The `uvec2` type, the two 32-bit words an f64 bitcasts to and from.
+    uvec2: Option<Id>,
     /// The `i32` constant `1`, the `Device` memory scope of an atomic.
     atomic_scope: Option<Id>,
     /// The `i32` constant `0`, the `Relaxed` memory semantics of an atomic.
@@ -3380,6 +3453,23 @@ mod tests {
         match validator.validate(&words, None) {
             Ok(()) => println!("spirv-val: the typed-buffer module is valid"),
             Err(e) => panic!("spirv-val rejected the typed-buffer module: {e}"),
+        }
+    }
+
+    /// The f64 module is valid SPIR-V: `makeDouble`/`splitDouble` bitcast through
+    /// a `uvec2` and `waveActiveOp.f64` lowers to `OpGroupNonUniformFAdd`.
+    #[test]
+    fn the_f64_module_is_valid_spirv() {
+        let bytes = super::super::f64_wave_sum_to_uav_compute([1, 1, 1]);
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let validator = spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_3));
+        use spirv_tools::val::Validator;
+        match validator.validate(&words, None) {
+            Ok(()) => println!("spirv-val: the f64 module is valid"),
+            Err(e) => panic!("spirv-val rejected the f64 module: {e}"),
         }
     }
 
