@@ -69,6 +69,8 @@ const GENERATOR: u32 = 0;
 mod op {
     pub const NOP: u32 = 0;
     pub const EXT_INST_IMPORT: u32 = 11;
+    /// `OpExtInst`: one `GLSL.std.450` extended instruction.
+    pub const EXT_INST: u32 = 12;
     /// `OpExtension`: an extension the module uses.
     pub const EXTENSION: u32 = 10;
     pub const MEMORY_MODEL: u32 = 14;
@@ -171,6 +173,8 @@ mod op {
     pub const U_MOD: u32 = 137;
     pub const S_REM: u32 = 138;
     pub const S_MOD: u32 = 139;
+    /// `OpSNegate`: the integer negation of `unary.i32` (DXIL 30).
+    pub const S_NEGATE: u32 = 126;
     pub const SHIFT_LEFT: u32 = 196;
     pub const SHIFT_RIGHT_LOGICAL: u32 = 194;
     pub const SHIFT_RIGHT_ARITHMETIC: u32 = 195;
@@ -587,6 +591,18 @@ pub(crate) fn write(
     let lane_var_id = if wave_lane_id { ids.take() } else { 0 };
     let group_var_id = if want_group_id { ids.take() } else { 0 };
     let local_var_id = if want_local_id { ids.take() } else { 0 };
+    // `unary.f32` lowers to `GLSL.std.450` extended instructions (SPIR-V has no
+    // core `OpFAbs`/`OpSqrt`/…). The import's id is allocated here, before the
+    // module is written, because `OpExtInstImport` precedes the entry point.
+    let want_glsl = module.insts.iter().any(|inst| {
+        if let crate::emit::bitcode::Op::Call(f, _) = &inst.op {
+            let name = super::intrinsics::short_name(super::intrinsics::call_name(module, *f));
+            name.starts_with("unary.f32")
+        } else {
+            false
+        }
+    });
+    let glsl_id = if want_glsl { ids.take() } else { 0 };
 
     // ---- the module -------------------------------------------------------
     let mut w = Words::default();
@@ -709,7 +725,24 @@ pub(crate) fn write(
             w.word(word);
         }
     }
+    // The `GLSL.std.450` extended-instruction set, for the float `unary` ops that
+    // have no core SPIR-V opcode (abs, sqrt, floor, trig...). Declared only when
+    // the shader uses one. SPIR-V's logical layout puts the imports section
+    // *before* `OpMemoryModel`, so this is emitted here, not after it.
+    if want_glsl {
+        let words = string_words("GLSL.std.450");
+        let count = (2 + words.len()) as u32;
+        w.word((count << 16) | op::EXT_INST_IMPORT);
+        w.word(glsl_id);
+        w.out.extend_from_slice(&words);
+    }
     w.inst(op::MEMORY_MODEL, &[ADDRESSING_LOGICAL, MEMORY_GLSL]);
+
+    // The `GLSL.std.450` extended-instruction set, for the float `unary` ops that
+    // have no core SPIR-V opcode. Declared only when the shader uses one. It must
+    // precede `OpMemoryModel` in the logical layout (SPIR-V section 2.4: the
+    // imports section comes before the memory model), so it is emitted just above
+    // rather than here -- see the `if want_glsl` block before the memory model.
 
     // The entry point: `main`. SPIR-V 1.3's `OpEntryPoint` may only list
     // Input/Output variables in its interface; descriptor variables (Uniform,
@@ -874,6 +907,9 @@ pub(crate) fn write(
     res.heap_kind_of = heap_kind_of;
     if let Stage::Compute { threads } = stage {
         res.local_size = threads;
+    }
+    if want_glsl {
+        res.glsl = Some(glsl_id);
     }
     // A wave intrinsic's `Scope` operand is the constant `Subgroup` (3). It is
     // declared here, after every type and before the body, only when the shader
@@ -1489,10 +1525,12 @@ fn emit_intrinsic(
         "tertiary.f32" => {
             let dxil = super::intrinsics::const_int(module, args[0])
                 .ok_or(Unwritable::Intrinsic)?;
-            // `ops[0]` is the DXIL opcode operand; the three floats follow.
-            let a = ops.get(1).copied().ok_or(Unwritable::Intrinsic)?;
-            let b = ops.get(2).copied().ok_or(Unwritable::Intrinsic)?;
-            let c = ops.get(3).copied().ok_or(Unwritable::Intrinsic)?;
+            // The DXIL opcode is the opcode operand (`args[0]`); the three
+            // floats are the user arguments (`ops[0..3]`), exactly as the
+            // lowering spells `tertiary.f32(op, a, b, c)`.
+            let a = ops.first().copied().ok_or(Unwritable::Intrinsic)?;
+            let b = ops.get(1).copied().ok_or(Unwritable::Intrinsic)?;
+            let c = ops.get(2).copied().ok_or(Unwritable::Intrinsic)?;
             if dxil != 46 {
                 return Err(Unwritable::Intrinsic);
             }
@@ -2036,6 +2074,34 @@ fn emit_intrinsic(
             Ok(())
         }
 
+        // A float unary op: `unary.f32(opcode, f)`. SPIR-V has no core opcode
+        // for most of these (abs, sqrt, floor, trig…), so they are
+        // `GLSL.std.450` extended instructions. The DXIL opcode picks the
+        // instruction; every number below was taken from the assembler.
+        "unary.f32" => {
+            // The DXIL opcode is the opcode operand (`args[0]`); the one float
+            // operand is the first user argument (`ops[0]`).
+            let dxil = super::intrinsics::const_int(module, args[0])
+                .ok_or(Unwritable::Intrinsic)?;
+            let a = ops.first().copied().ok_or(Unwritable::Intrinsic)?;
+            let inst = glsl_unary(dxil).ok_or(Unwritable::Intrinsic)?;
+            let glsl = res.glsl.ok_or(Unwritable::Intrinsic)?;
+            w.result(op::EXT_INST, _ty, _id, &[glsl, inst, operand(a)]);
+            Ok(())
+        }
+
+        // `unary.i32(opcode, a)`: the emitter uses only DXIL 30, `OpSNegate`.
+        "unary.i32" => {
+            let dxil = super::intrinsics::const_int(module, args[0])
+                .ok_or(Unwritable::Intrinsic)?;
+            if dxil != 30 {
+                return Err(Unwritable::Intrinsic);
+            }
+            let a = ops.first().copied().ok_or(Unwritable::Intrinsic)?;
+            w.result(op::S_NEGATE, _ty, _id, &[operand(a)]);
+            Ok(())
+        }
+
         // A raw buffer load: `rawBufferLoad.f32(handle, at, undef, mask, align)`
         // reads the dwords at byte offset `at` and returns them as the 5-field
         // result struct (f32, f32, f32, f32, i32). Only element 0 is usually
@@ -2233,6 +2299,9 @@ struct Res {
     /// The two constants `Sx` and `Sx*Sy` used to flatten the local id, declared
     /// in the type section because a constant cannot appear in a function body.
     flat_consts: Option<[Id; 2]>,
+    /// The `OpExtInstImport` id of `GLSL.std.450`, when a float `unary` op needs
+    /// an extended instruction.
+    glsl: Option<Id>,
     /// The `OpTypeImage` of a typed texture UAV a `textureStore` writes.
     uav_image_ty: Option<Id>,
     /// The image variable id for a `textureStore`, keyed by the `RootUav` slot.
@@ -2259,6 +2328,46 @@ impl Res {
             _ => None,
         }
     }
+}
+
+/// The `GLSL.std.450` instruction for a DXIL `unary.f32` opcode, or `None` for
+/// one the emitter does not produce.
+///
+/// The DXIL opcode meanings are the lowering's own (`lower.rs`: `v_sqrt_f32 =>
+/// 24`, `v_fract_f32 => 22`, `v_floor_f32 => 27`, `v_rndne_f32 => 26`, …), and
+/// the `GLSL.std.450` instruction numbers were all taken from the assembler.
+/// DXIL `Neg` is not here: the lowering spells negation as `0.0 - f`, not a
+/// unary op.
+fn glsl_unary(dxil: i64) -> Option<u32> {
+    // GLSL.std.450 instruction numbers, assembler-derived.
+    const GLSL_ROUND: u32 = 1;
+    const GLSL_ROUND_EVEN: u32 = 2;
+    const GLSL_TRUNC: u32 = 3;
+    const GLSL_FABS: u32 = 4;
+    const GLSL_FLOOR: u32 = 8;
+    const GLSL_CEIL: u32 = 9;
+    const GLSL_FRACT: u32 = 10;
+    const GLSL_SIN: u32 = 13;
+    const GLSL_COS: u32 = 14;
+    const GLSL_EXP2: u32 = 29;
+    const GLSL_LOG2: u32 = 30;
+    const GLSL_SQRT: u32 = 31;
+    const GLSL_INVERSE_SQRT: u32 = 32;
+    Some(match dxil {
+        6 => GLSL_FABS,
+        12 => GLSL_COS,
+        13 => GLSL_SIN,
+        21 => GLSL_EXP2,
+        22 => GLSL_FRACT,
+        23 => GLSL_LOG2,
+        24 => GLSL_SQRT,
+        25 => GLSL_INVERSE_SQRT,
+        26 => GLSL_ROUND_EVEN,
+        27 => GLSL_FLOOR,
+        28 => GLSL_CEIL,
+        29 => GLSL_TRUNC,
+        _ => return None,
+    })
 }
 
 /// The SPIR-V opcode for a DXIL `binary` intrinsic, chosen by its DXIL opcode
@@ -3025,6 +3134,23 @@ mod tests {
         match validator.validate(&words, None) {
             Ok(()) => println!("spirv-val: the thread-id module is valid"),
             Err(e) => panic!("spirv-val rejected the thread-id module: {e}"),
+        }
+    }
+
+    /// The unary module is valid SPIR-V: `GLSL.std.450` `OpExtInst` for
+    /// abs/floor/sqrt and `OpSNegate` for the integer negate.
+    #[test]
+    fn the_unary_glsl_module_is_valid_spirv() {
+        let bytes = super::super::unary_glsl_to_uav_compute([1, 1, 1]);
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let validator = spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_3));
+        use spirv_tools::val::Validator;
+        match validator.validate(&words, None) {
+            Ok(()) => println!("spirv-val: the unary-glsl module is valid"),
+            Err(e) => panic!("spirv-val rejected the unary-glsl module: {e}"),
         }
     }
 

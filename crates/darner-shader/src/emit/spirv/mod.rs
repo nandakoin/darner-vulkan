@@ -1245,14 +1245,15 @@ pub fn tertiary_fma_to_uav_compute(threads: [u32; 3]) -> Vec<u8> {
     let a = s.m.f32(1.0f32.to_bits());
     let bb = s.m.f32(2.0f32.to_bits());
     let c = s.m.f32(3.0f32.to_bits());
-    let op46 = s.m.i8(46);
+    // Exactly how the lowering spells it: the DXIL opcode (46 = Fma) is the
+    // opcode operand, and the three floats are the user arguments.
     let _fma = s.op(
         b,
         "tertiary.f32",
         Attr::ReadNone,
         s.t.f32,
         46,
-        &[op46, a, bb, c],
+        &[a, bb, c],
     );
     s.m.terminate(b, Term::Ret);
 
@@ -1324,6 +1325,60 @@ pub fn thread_ids_to_uav_compute(threads: [u32; 3]) -> Vec<u8> {
     let flow = structure::structure(&program);
     write(&m.view(), &flow, Stage::Compute { threads })
         .expect("a thread-id compute shader always writes")
+}
+
+/// A compute module that exercises the `GLSL.std.450` unary ops:
+/// `u0[0] = sqrt(abs(floor(x)))`, plus an integer negate.
+///
+/// This proves `unary.f32` lowers to `OpExtInst GLSL.std.450` and `unary.i32`
+/// to `OpSNegate`.
+pub fn unary_glsl_to_uav_compute(threads: [u32; 3]) -> Vec<u8> {
+    use crate::emit::bitcode::{Attr, Module, Term};
+    use crate::emit::spirv::writer::{write, Stage};
+    use crate::ir::{Block, Exit, Program};
+
+    let mut s = crate::emit::shader::Shader::new(false);
+    let b = s.entry;
+    let zero = s.m.i32(0);
+    let uav = s.root_uav_handle(0);
+    let x = s.m.f32(2.5f32.to_bits());
+    // The DXIL unary opcode is the opcode operand; the one float is the user
+    // argument -- exactly how the lowering spells `unary.f32(op, x)`.
+    let fl = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 27, &[x]);
+    let ab = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 6, &[fl]);
+    let _sq = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 24, &[ab]);
+    // An integer negate (DXIL 30), stored -- so the stored value matches the
+    // i32 buffer's element type.
+    let n = s.op(b, "unary.i32", Attr::ReadNone, s.t.i32, 30, &[zero]);
+    let undef2 = s.m.undef(s.t.i32);
+    let all = s.m.i8(3);
+    let align = s.m.i32(4);
+    s.op(
+        b,
+        "rawBufferStore.i32",
+        Attr::NoUnwind,
+        s.t.void,
+        140,
+        &[uav, zero, undef2, n, n, n, n, all, align],
+    );
+    s.m.terminate(b, Term::Ret);
+
+    let m: Module = s.m;
+    let program = Program {
+        wave64: false,
+        vgprs: 4,
+        blocks: vec![Block {
+            offset: 0,
+            preds: Vec::new(),
+            phis: Vec::new(),
+            insts: Vec::new(),
+            exit: Exit::End,
+        }],
+        inputs: Vec::new(),
+    };
+    let flow = structure::structure(&program);
+    write(&m.view(), &flow, Stage::Compute { threads })
+        .expect("a unary-glsl compute shader always writes")
 }
 
 /// The shared body of the three sample builders: sample heap slot 0 at (0, 0)
