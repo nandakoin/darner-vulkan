@@ -30,6 +30,7 @@
 //! build without it carries no Vulkan code at all.
 
 pub(crate) mod barriers;
+pub(crate) mod cache;
 pub(crate) mod cmd;
 pub(crate) mod descriptor;
 pub(crate) mod device;
