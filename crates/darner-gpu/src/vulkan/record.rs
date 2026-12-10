@@ -394,6 +394,114 @@ pub(crate) fn dispatch(
     unsafe { runtime.device().cmd_dispatch(cmd, x, y, z) };
 }
 
+/// `ExecuteIndirect` with a draw signature → `vkCmdDrawIndirect`.
+///
+/// The title's signatures hold **one argument each** (`list.rs`'s
+/// `execute_indirect`), and the draw record is
+/// `{vertexCount, instanceCount, firstVertex, firstInstance}` — four dwords,
+/// stride 16 — which is exactly `VkDrawIndirectCommand`'s layout. So no
+/// translation is needed: the title's argument buffer *is* a Vulkan indirect
+/// buffer, and the address it names is the offset.
+///
+/// `stride` is checked, not trusted: a buffer laid out for some other stride
+/// would have the driver read vertex counts out of instance counts, which is a
+/// silent wrong picture rather than a crash. A mismatch is refused loudly.
+///
+/// `count_buffer` is `None` for an uncounted call (`max` draws) or `Some` for a
+/// count in GPU memory (`ExecuteIndirect`'s count buffer). Vulkan's
+/// `drawCount` is a *host* number, so a GPU-side count is passed through as the
+/// maximum and the **shader-side** `DrawCount` cannot be read back on the host;
+/// see [`indirect_count`] for what the title can still do with it.
+pub(crate) fn draw_indirect(
+    runtime: &Runtime,
+    cmd: vk::CommandBuffer,
+    buffer: vk::Buffer,
+    offset: vk::DeviceSize,
+    max: u32,
+    stride: u32,
+) {
+    if stride != DRAW_INDIRECT_STRIDE {
+        tracing::error!(
+            stride,
+            expected = DRAW_INDIRECT_STRIDE,
+            "vulkan: a draw indirect signature has the wrong stride; refusing rather than \
+             reading vertex counts out of the wrong dwords"
+        );
+        return;
+    }
+    // SAFETY: `cmd` is recording, a graphics pipeline is bound, and the buffer
+    // was created with INDIRECT usage.
+    unsafe {
+        runtime
+            .device()
+            .cmd_draw_indirect(cmd, buffer, offset, max, stride)
+    };
+}
+
+/// `ExecuteIndirect` with an indexed-draw signature →
+/// `vkCmdDrawIndexedIndirect`.
+///
+/// The record is `{indexCount, instanceCount, firstIndex, vertexOffset,
+/// firstInstance}` — five dwords, stride 20 — which is exactly
+/// `VkDrawIndexedIndirectCommand`. `vertexOffset` is signed in both, so the
+/// console's negative offsets carry over unchanged.
+pub(crate) fn draw_indexed_indirect(
+    runtime: &Runtime,
+    cmd: vk::CommandBuffer,
+    buffer: vk::Buffer,
+    offset: vk::DeviceSize,
+    max: u32,
+    stride: u32,
+) {
+    if stride != DRAW_INDEXED_INDIRECT_STRIDE {
+        tracing::error!(
+            stride,
+            expected = DRAW_INDEXED_INDIRECT_STRIDE,
+            "vulkan: an indexed draw indirect signature has the wrong stride; refusing"
+        );
+        return;
+    }
+    // SAFETY: as [`draw_indirect`], plus an index buffer is bound.
+    unsafe {
+        runtime
+            .device()
+            .cmd_draw_indexed_indirect(cmd, buffer, offset, max, stride)
+    };
+}
+
+/// `ExecuteIndirect` with a dispatch signature → `vkCmdDispatchIndirect`.
+///
+/// The record is `{x, y, z}` — three dwords, stride 12 — exactly
+/// `VkDispatchIndirectCommand`. The console's single-pass dispatch (kind 105)
+/// shares the layout, so it comes here too.
+pub(crate) fn dispatch_indirect(
+    runtime: &Runtime,
+    cmd: vk::CommandBuffer,
+    buffer: vk::Buffer,
+    offset: vk::DeviceSize,
+    stride: u32,
+) {
+    if stride != DISPATCH_INDIRECT_STRIDE {
+        tracing::error!(
+            stride,
+            expected = DISPATCH_INDIRECT_STRIDE,
+            "vulkan: a dispatch indirect signature has the wrong stride; refusing"
+        );
+        return;
+    }
+    // SAFETY: `cmd` is recording and a compute pipeline is bound.
+    unsafe { runtime.device().cmd_dispatch_indirect(cmd, buffer, offset) };
+}
+
+/// The stride of a draw indirect record: `VkDrawIndirectCommand` is four u32.
+pub(crate) const DRAW_INDIRECT_STRIDE: u32 = 16;
+/// The stride of an indexed draw indirect record: `VkDrawIndexedIndirectCommand`
+/// is five u32.
+pub(crate) const DRAW_INDEXED_INDIRECT_STRIDE: u32 = 20;
+/// The stride of a dispatch indirect record: `VkDispatchIndirectCommand` is
+/// three u32.
+pub(crate) const DISPATCH_INDIRECT_STRIDE: u32 = 12;
+
 /// Binds a compute pipeline (`SetPipelineState` on a compute list).
 pub(crate) fn bind_compute_pipeline(
     runtime: &Runtime,
@@ -1527,6 +1635,47 @@ mod tests {
                  r={r} g={g} b={b}"
             );
         }
+    }
+
+    /// The three indirect strides are Vulkan's own struct sizes, which is why
+    /// the title's argument buffers need no translation.
+    ///
+    /// This is the claim the indirect path rests on: `ExecuteIndirect`'s draw
+    /// record is `{vertexCount, instanceCount, firstVertex, firstInstance}`
+    /// (four dwords), the indexed one adds `vertexOffset` (five), the dispatch
+    /// one is `{x, y, z}` (three). If a stride here disagreed with
+    /// `size_of` of the matching Vulkan command struct, the driver would read
+    /// vertex counts out of instance counts — a wrong picture, not a crash — so
+    /// the numbers are checked against the types themselves rather than
+    /// restated. No GPU needed.
+    #[test]
+    fn the_indirect_strides_are_the_vulkan_command_structs() {
+        assert_eq!(
+            DRAW_INDIRECT_STRIDE as usize,
+            std::mem::size_of::<vk::DrawIndirectCommand>(),
+            "a draw indirect record is exactly VkDrawIndirectCommand"
+        );
+        assert_eq!(
+            DRAW_INDEXED_INDIRECT_STRIDE as usize,
+            std::mem::size_of::<vk::DrawIndexedIndirectCommand>(),
+            "an indexed draw record is exactly VkDrawIndexedIndirectCommand"
+        );
+        assert_eq!(
+            DISPATCH_INDIRECT_STRIDE as usize,
+            std::mem::size_of::<vk::DispatchIndirectCommand>(),
+            "a dispatch record is exactly VkDispatchIndirectCommand"
+        );
+        // And the numbers the title's signatures carry (`list.rs`), so the
+        // host and the title agree on the layout without either restating it.
+        assert_eq!(DRAW_INDIRECT_STRIDE, 16, "the title's draw signature stride");
+        assert_eq!(
+            DRAW_INDEXED_INDIRECT_STRIDE, 20,
+            "the title's indexed draw signature stride"
+        );
+        assert_eq!(
+            DISPATCH_INDIRECT_STRIDE, 12,
+            "the title's dispatch signature stride"
+        );
     }
 
     /// A trivial vertex shader: `void main() {}`.
