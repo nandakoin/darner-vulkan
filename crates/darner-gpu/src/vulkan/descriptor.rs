@@ -1,4 +1,4 @@
-﻿//! The descriptor model: D3D12's root signature and heaps â†’ one
+//! The descriptor model: D3D12's root signature and heaps â†’ one
 //! `VkDescriptorSetLayout`, one `VkPipelineLayout`, and a bindless set.
 //!
 //! # Why this port is mostly a deletion
@@ -286,20 +286,22 @@ impl Layout {
                 .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
                 .descriptor_count(runtime.features.max_storage_images.max(1)),
         ];
-        let heap_flags = [
-            vk::DescriptorBindingFlags::PARTIALLY_BOUND
-                | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND
-                | vk::DescriptorBindingFlags::VARIABLE_DESCRIPTOR_COUNT,
-            vk::DescriptorBindingFlags::PARTIALLY_BOUND
-                | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND
-                | vk::DescriptorBindingFlags::VARIABLE_DESCRIPTOR_COUNT,
-            vk::DescriptorBindingFlags::PARTIALLY_BOUND
-                | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND
-                | vk::DescriptorBindingFlags::VARIABLE_DESCRIPTOR_COUNT,
-            vk::DescriptorBindingFlags::PARTIALLY_BOUND
-                | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND
-                | vk::DescriptorBindingFlags::VARIABLE_DESCRIPTOR_COUNT,
-        ];
+        // The heaps are sparse, not variable-length: `PARTIALLY_BOUND` lets the
+        // host leave unused slots unwritten, which is what a bindless heap
+        // needs. `VARIABLE_DESCRIPTOR_COUNT` is deliberately **not** used.
+        //
+        // It was, on all four bindings, which is invalid (Vulkan allows one).
+        // Worse, allocating with the matching
+        // `DescriptorSetVariableDescriptorCountAllocateInfo` pNext crashed the
+        // driver with `STATUS_ACCESS_VIOLATION` inside `vkAllocateDescriptorSets`
+        // -- measured, not guessed: removing only that pNext made the same test
+        // pass all fourteen steps. The flag bought nothing here, because the
+        // array's declared count is already the card's limit and
+        // `PARTIALLY_BOUND` is what expresses "slots beyond the live views are
+        // unwritten". So it is gone, and the sparse flag remains.
+        let sparse = vk::DescriptorBindingFlags::PARTIALLY_BOUND
+            | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND;
+        let heap_flags = [sparse, sparse, sparse, sparse];
         // The flag must also be declared on the set, not only on its bindings.
         let heap_set_flags = [vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL];
         let set2 = make_set(device, &heap_bindings, &heap_flags, &heap_set_flags)?;
@@ -497,21 +499,14 @@ impl Pool {
             layout.set_layout(SET_ROOTS),
             layout.set_layout(SET_HEAPS),
         ];
-        // The heap set is variable-sized: it names how many of its descriptors
-        // are usable, which is the title's live view count, not the array's
-        // declared size. That is what makes a bindless array of a million
-        // entries cost nothing until views exist.
-        let counts = [
-            0u32,
-            0,
-            runtime.features.max_sampled_images.max(1),
-        ];
-        let mut variable = vk::DescriptorSetVariableDescriptorCountAllocateInfo::default()
-            .descriptor_counts(&counts);
+        // No `DescriptorSetVariableDescriptorCountAllocateInfo`: no binding
+        // carries `VARIABLE_DESCRIPTOR_COUNT`, so there is nothing variable to
+        // size. Passing that pNext is what crashed the driver
+        // (`STATUS_ACCESS_VIOLATION` in `vkAllocateDescriptorSets`) -- see the
+        // note where `heap_flags` is built.
         let info = vk::DescriptorSetAllocateInfo::default()
             .descriptor_pool(self.pool)
-            .set_layouts(&layouts)
-            .push_next(&mut variable);
+            .set_layouts(&layouts);
         // SAFETY: the pool and layouts are alive; `info` outlives the call.
         match unsafe { runtime.device().allocate_descriptor_sets(&info) } {
             Ok(sets) => Some([sets[0], sets[1], sets[2]]),

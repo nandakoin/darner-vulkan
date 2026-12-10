@@ -1,4 +1,4 @@
-﻿//! Graphics pipelines: the place of `ID3D12PipelineState`.
+//! Graphics pipelines: the place of `ID3D12PipelineState`.
 //!
 //! A D3D12 PSO bakes the whole fixed-function state into one object created
 //! from a `D3D12_GRAPHICS_PIPELINE_STATE_DESC`. Vulkan splits the same thing
@@ -709,7 +709,6 @@ mod tests {
     /// the real writer cannot silently disagree about what `OpFunction` is.
     fn expected_word_count(opcode: u32) -> Option<usize> {
         Some(match opcode {
-            15 => 5,  // OpEntryPoint (model, id, "main", null)
             17 => 2,  // OpCapability
             14 => 3,  // OpMemoryModel
             19 => 2,  // OpTypeVoid
@@ -812,19 +811,34 @@ mod tests {
                     index + word_count <= words.len(),
                     "{name}: instruction at {index} overruns the module"
                 );
-                let expected = expected_word_count(opcode);
-                assert!(
-                    expected.is_some(),
-                    "{name}: opcode {opcode} at {index} is not one these modules may use \
-                     (a wrong opcode with a matching count is how `OpTypeStruct` stood in for \
-                     `OpFunction`)"
-                );
-                assert_eq!(
-                    word_count,
-                    expected.unwrap(),
-                    "{name}: opcode {opcode} at {index} must be {} words",
-                    expected.unwrap()
-                );
+                // `OpEntryPoint` (15) is the one instruction here whose word
+                // count is not fixed: it carries a name *and* an interface
+                // list whose length varies per module. Vulkan 1.3 requires
+                // every input/output global the entry point uses to be named,
+                // so the count grows with the shader. It is checked by a
+                // minimum instead, and every other opcode against its exact
+                // count.
+                if opcode == 15 {
+                    assert!(
+                        word_count >= 5,
+                        "{name}: OpEntryPoint at {index} needs at least 5 words \
+                         (model, id, name, null), saw {word_count}"
+                    );
+                } else {
+                    let expected = expected_word_count(opcode);
+                    assert!(
+                        expected.is_some(),
+                        "{name}: opcode {opcode} at {index} is not one these modules may use \
+                         (a wrong opcode with a matching count is how `OpTypeStruct` stood in for \
+                         `OpFunction`)"
+                    );
+                    assert_eq!(
+                        word_count,
+                        expected.unwrap(),
+                        "{name}: opcode {opcode} at {index} must be {} words",
+                        expected.unwrap()
+                    );
+                }
                 // Every result id is `bound > id`; check the ids we emit.
                 if word_count >= 2 {
                     max_id = max_id.max(words[index + 1]);
@@ -941,14 +955,25 @@ mod tests {
             0x0723_0203, 0x0001_0000, 0x0000_0000, 0x0000_001b, 0x0000_0000,
             0x0002_0011, 0x0000_0001, // OpCapability Shader
             0x0003_000e, 0x0000_0000, 0x0000_0001, // OpMemoryModel Logical GLSL450
-            // OpEntryPoint Vertex %12 "main": model 0, id 12, "main", null.
-            0x0005_000f, 0x0000_0000, 0x0000_000c, 0x6e69_616d, 0x0000_0000,
+            // OpEntryPoint Vertex %12 "main" with the interface ids it uses.
+            // Vulkan 1.3 requires every input/output global in the interface
+            // list; leaving it empty is what a SPIR-V 1.0 module could get away
+            // with, and this driver faults on it rather than rejecting.
+            // model 0, id 12, "main" (2 words), %9, %10 -> 7 words.
+            0x0007_000f, 0x0000_0000, 0x0000_000c, 0x6e69_616d, 0x0000_0000,
+            0x0000_0009, 0x0000_000a,
             // OpDecorate %9 BuiltIn 0  (Decoration BuiltIn=11, BuiltIn Position=0)
             0x0004_0047, 0x0000_0009, 0x0000_000b, 0x0000_0000,
             // OpDecorate %10 BuiltIn 42 (BuiltIn VertexIndex=42)
             0x0004_0047, 0x0000_000a, 0x0000_000b, 0x0000_002a,
             0x0002_0013, 0x0000_0002, // %2 = OpTypeVoid
-            0x0003_0016, 0x0000_000b, 0x0000_0002, // %11 = OpTypeFunction %2
+            // %11 = OpTypeFunction %2 -- opcode 33 (0x21), NOT 0x16, which is
+            // OpTypeFloat. With 0x16 the driver reads a float whose width
+            // operand is the *id* `%2` (an OpTypeVoid), which is invalid SPIR-V
+            // and crashed it with STATUS_ACCESS_VIOLATION rather than returning
+            // an error. This fixture had never reached the driver before -- the
+            // VRAM guard skipped the test every time it ran.
+            0x0003_0021, 0x0000_000b, 0x0000_0002, // %11 = OpTypeFunction %2
             0x0003_0016, 0x0000_0003, 0x0000_0020, // %3 = OpTypeFloat 32 (opcode 22 = 0x16)
             0x0004_0017, 0x0000_0004, 0x0000_0003, 0x0000_0004, // %4 = OpTypeVector %3 4
             0x0004_0015, 0x0000_0005, 0x0000_0020, 0x0000_0001, // %5 = OpTypeInt 32 1 (opcode 21 = 0x15)
@@ -989,12 +1014,18 @@ mod tests {
             0x0723_0203, 0x0001_0000, 0x0000_0000, 0x0000_000d, 0x0000_0000,
             0x0002_0011, 0x0000_0001, // OpCapability Shader
             0x0003_000e, 0x0000_0000, 0x0000_0001, // OpMemoryModel Logical GLSL450
-            // OpEntryPoint Fragment %11 "main": model 4, id 11, "main", null.
-            0x0005_000f, 0x0000_0004, 0x0000_000b, 0x6e69_616d, 0x0000_0000,
+            // OpEntryPoint Fragment %11 "main" with its interface: model 4,
+            // id 11, "main" (2 words), %6 -> 6 words. Same requirement as the
+            // vertex entry point above.
+            0x0006_000f, 0x0000_0004, 0x0000_000b, 0x6e69_616d, 0x0000_0000,
+            0x0000_0006,
             // OpDecorate %6 Location 0  (Decoration Location=30)
             0x0004_0047, 0x0000_0006, 0x0000_001e, 0x0000_0000,
             0x0002_0013, 0x0000_0002, // %2 = OpTypeVoid
-            0x0003_0016, 0x0000_000a, 0x0000_0002, // %10 = OpTypeFunction %2
+            // %10 = OpTypeFunction %2 -- opcode 33 (0x21). 0x16 is OpTypeFloat,
+            // the same mistyped opcode the vertex fixture had, and the same
+            // STATUS_ACCESS_VIOLATION in the driver.
+            0x0003_0021, 0x0000_000a, 0x0000_0002, // %10 = OpTypeFunction %2
             0x0003_0016, 0x0000_0003, 0x0000_0020, // %3 = OpTypeFloat 32 (opcode 22 = 0x16)
             0x0004_0017, 0x0000_0004, 0x0000_0003, 0x0000_0004, // %4 = OpTypeVector %3 4
             0x0004_0020, 0x0000_0005, 0x0000_0003, 0x0000_0004, // %5 = OpTypePointer Output %4 (opcode 32)

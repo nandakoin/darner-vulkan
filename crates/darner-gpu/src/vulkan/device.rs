@@ -61,6 +61,31 @@ impl Family {
     }
 }
 
+/// The largest bindless heap the port will size an array to.
+///
+/// The card reports its `maxPerStageDescriptorUpdateAfterBind*` limit, which on
+/// an RTX 5070 Ti is **1,048,576** -- the whole global descriptor space, not a
+/// sensible array length. Using it directly makes `Pool::new` request
+/// `sets * 1,048,576` descriptors of each type, which is millions of
+/// descriptors; `vkAllocateDescriptorSets` then overflows the pool's bookkeeping
+/// and the process dies with `STATUS_ACCESS_VIOLATION` before the first write.
+/// That crash was invisible for many ticks because the VRAM guard skipped these
+/// tests, and only appeared when free VRAM let them run.
+///
+/// A title's `ResourceDescriptorHeap` is bounded in practice -- tens of
+/// thousands of live views at most, never a million -- so the array is capped
+/// here and the card's own limit remains the upper bound. A shader indexing
+/// past the cap is a real out-of-range access the title would also have made,
+/// and `PARTIALLY_BOUND` means an unwritten slot inside the cap reads as zero
+/// rather than faulting.
+const MAX_HEAP_DESCRIPTORS: u32 = 65_536;
+
+/// A descriptor-heap array size: the card's limit, capped at
+/// [`MAX_HEAP_DESCRIPTORS`], and never zero (an empty array is not a heap).
+fn capped(card_limit: u32) -> u32 {
+    card_limit.clamp(1, MAX_HEAP_DESCRIPTORS)
+}
+
 /// One physical device's features, asked for at creation and checked against
 /// what the card reports. A feature the port cannot work without that the card
 /// lacks stops the start with its name; one the port can live without is
@@ -105,7 +130,7 @@ pub(crate) struct Features {
     /// format in the shader would be wrong for the other one. The SPIR-V
     /// capability this needs is `StorageImageWriteWithoutFormat`, and the
     /// device must declare the feature or `vkCreateShaderModule`/pipeline
-    /// creation fails — so it is requested and checked like the rest.
+    /// creation fails â€” so it is requested and checked like the rest.
     pub(crate) storage_image_write_without_format: bool,
     /// `VK_KHR_acceleration_structure` + `VK_KHR_ray_query`: the title's ray
     /// tracing (`crate::rt`).
@@ -158,7 +183,7 @@ pub(crate) struct Runtime {
     submitting: std::sync::Mutex<()>,
     /// Deferred destruction: resources the GPU may still be reading. Every
     /// per-resource destroy site parks its handle here instead of calling
-    /// `vkDestroy*` (guide §7, §16.10). See [`super::retire`].
+    /// `vkDestroy*` (guide Â§7, Â§16.10). See [`super::retire`].
     pub(crate) retire: super::retire::Retire,
 }
 
@@ -322,7 +347,7 @@ impl Runtime {
         // in a pNext struct. `shaderStorageImageWriteWithoutFormat` is what a
         // `textureStore` to a format-`Unknown` storage image needs -- the
         // title's typed texture UAVs, whose format the host knows and the
-        // shader does not (DeepSeek 2's `MSG-…-0945` §3). Without it the
+        // shader does not (DeepSeek 2's `MSG-â€¦-0945` Â§3). Without it the
         // shader's `StorageImageWriteWithoutFormat` capability is undeclared at
         // the device and pipeline creation fails.
         features2.features = vk::PhysicalDeviceFeatures::default()
@@ -627,12 +652,15 @@ unsafe fn read_features(
             ray_query: has("VK_KHR_acceleration_structure") && has("VK_KHR_ray_query"),
             mesh_shader: has("VK_EXT_mesh_shader"),
             swapchain: has("VK_KHR_swapchain"),
-            max_sampler_descriptors: indexing_props
-                .max_per_stage_descriptor_update_after_bind_samplers,
-            max_sampled_images: indexing_props
-                .max_per_stage_descriptor_update_after_bind_sampled_images,
-            max_storage_images: indexing_props
-                .max_per_stage_descriptor_update_after_bind_storage_images,
+            max_sampler_descriptors: capped(
+                indexing_props.max_per_stage_descriptor_update_after_bind_samplers,
+            ),
+            max_sampled_images: capped(
+                indexing_props.max_per_stage_descriptor_update_after_bind_sampled_images,
+            ),
+            max_storage_images: capped(
+                indexing_props.max_per_stage_descriptor_update_after_bind_storage_images,
+            ),
             max_uniform_buffers: indexing_props
                 .max_per_stage_descriptor_update_after_bind_uniform_buffers,
             max_storage_buffers: indexing_props
@@ -691,7 +719,7 @@ fn pick_queues(instance: &Instance, physical: vk::PhysicalDevice) -> Result<[u32
 /// * more than 92% of the card in use.
 ///
 /// The second is what catches the LLM server's steady state (15010 of 16303
-/// MiB used leaves ~1.3 GB free — above a flat floor, but not enough for the
+/// MiB used leaves ~1.3 GB free â€” above a flat floor, but not enough for the
 /// driver to JIT a pipeline, which is exactly the `ACCESS_VIOLATION` seen at
 /// that occupancy). The skip is loud, so a green run on a starved machine is
 /// not mistaken for proof the submitting path works: it says it did not run.
