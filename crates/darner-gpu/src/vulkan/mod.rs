@@ -32,6 +32,7 @@
 pub(crate) mod addresses;
 pub(crate) mod barriers;
 pub(crate) mod bringup;
+pub(crate) mod budget;
 pub(crate) mod cache;
 pub(crate) mod cmd;
 pub(crate) mod coverage;

@@ -266,6 +266,8 @@ impl Allocator {
         }
         // SAFETY: nothing references it; the caller destroyed the resource.
         unsafe { runtime.device().free_memory(block.memory, None) };
+        // Give the block's bytes back to the bring-up budget.
+        super::budget::release_handle(block.memory);
         block.memory = vk::DeviceMemory::null();
         block.mapped = None;
         block.size = 0;
@@ -326,6 +328,16 @@ impl Allocator {
                 return None;
             }
         };
+        // Count the block against the bring-up budget, so a run that is meant
+        // to allocate nothing cannot quietly allocate everything. The block is
+        // the unit the suballocator hands out of, so this is where the real
+        // number comes from.
+        if !super::budget::reserve(size, "suballoc block") {
+            // SAFETY: nothing uses it yet.
+            unsafe { runtime.device().free_memory(memory, None) };
+            return None;
+        }
+        super::budget::remember(memory, size);
         let pointer = if mapped {
             // SAFETY: the memory was just made and nothing uses it yet.
             match unsafe {
@@ -338,6 +350,8 @@ impl Allocator {
                     tracing::error!("vulkan: a memory block could not be mapped ({e})");
                     // SAFETY: nothing uses it.
                     unsafe { runtime.device().free_memory(memory, None) };
+                    // The block was counted before the map was tried.
+                    super::budget::release_handle(memory);
                     return None;
                 }
             }
@@ -366,6 +380,7 @@ impl Allocator {
             }
             // SAFETY: as above.
             unsafe { runtime.device().free_memory(block.memory, None) };
+            super::budget::release_handle(block.memory);
         }
         self.live.lock().unwrap_or_else(|p| p.into_inner()).clear();
     }

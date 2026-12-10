@@ -136,6 +136,13 @@ pub(crate) fn allocate(
     let device = runtime.device();
     let type_index = memory_type(runtime, requirements, kind)?;
 
+    // The bring-up budget, if one is set: a run that is supposed to allocate
+    // almost nothing must not quietly become the full-VRAM title. Off unless
+    // DARNER_VULKAN_BRINGUP asked for it (see `vulkan::budget`).
+    if !super::budget::reserve(requirements.size, name) {
+        return None;
+    }
+
     let mut dedicated_info = vk::MemoryDedicatedAllocateInfo::default();
     let mut flags = vk::MemoryAllocateFlagsInfo::default();
     // The title's GPU virtual addresses are buffer device addresses, so a
@@ -163,6 +170,9 @@ pub(crate) fn allocate(
     let memory = match unsafe { device.allocate_memory(&info, None) } {
         Ok(memory) => memory,
         Err(e) => {
+            // The budget was charged before the call; give it back, or the
+            // failed request would count against every later one.
+            super::budget::release(requirements.size);
             tracing::error!(
                 name,
                 size = requirements.size,
@@ -172,6 +182,8 @@ pub(crate) fn allocate(
             return None;
         }
     };
+    // Remember the size against the handle so `free` can give it back.
+    super::budget::remember(memory, requirements.size);
     tracing::trace!(name, size = requirements.size, type_index, "vulkan: memory allocated");
     Some((memory, requirements.size))
 }
@@ -184,6 +196,10 @@ pub(crate) fn free(runtime: &Runtime, memory: vk::DeviceMemory) {
     }
     // SAFETY: the memory came from `allocate` and nothing uses it now.
     unsafe { runtime.device().free_memory(memory, None) };
+    // And the bring-up budget gets the bytes back, so a long run that creates
+    // and destroys resources does not drift over a budget it never really
+    // crossed.
+    super::budget::release_handle(memory);
 }
 
 /// The memory heaps, as the F3 panel and the memory-limit logic read them
