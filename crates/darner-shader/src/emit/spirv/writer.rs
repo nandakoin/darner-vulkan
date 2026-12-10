@@ -114,6 +114,9 @@ mod op {
     /// `OpGroupNonUniformBallot`: the lane-activity mask as a uvec4 (a
     /// `waveActiveBallot`).
     pub const GROUP_NON_UNIFORM_BALLOT: u32 = 339;
+    /// `OpGroupNonUniformQuadBroadcast`: lane `index` of this lane's quad (a
+    /// `quadReadLaneAt`).
+    pub const GROUP_NON_UNIFORM_QUAD_BROADCAST: u32 = 365;
     /// `OpGroupNonUniformIAdd`: a wave-wide integer sum (a `Reduce` group op).
     pub const GROUP_NON_UNIFORM_IADD: u32 = 349;
     /// `OpGroupNonUniformFAdd`: a wave-wide float sum.
@@ -246,6 +249,9 @@ const CAP_GROUP_NON_UNIFORM_BALLOT: u32 = 64;
 /// `GroupNonUniformArithmetic`: the `OpGroupNonUniform{Add,Min,Max,Bitwise*}`
 /// reductions (`waveActiveOp` / `waveActiveBit`).
 const CAP_GROUP_NON_UNIFORM_ARITHMETIC: u32 = 63;
+/// `GroupNonUniformQuad`: the quad operations `OpGroupNonUniformQuadBroadcast` /
+/// `QuadSwap` (`quadReadLaneAt`).
+const CAP_GROUP_NON_UNIFORM_QUAD: u32 = 68;
 /// The `GroupOperation` operand value `Reduce` (0): a wave-wide reduction.
 const GROUP_OPERATION_REDUCE: u32 = 0;
 /// The `GroupOperation` operand value `ExclusiveScan` (2): a wave-wide prefix
@@ -581,6 +587,7 @@ pub(crate) fn write(
     let mut wave_vote = false;
     let mut wave_ballot = false;
     let mut wave_arith = false;
+    let mut wave_quad = false;
     // A `waveActiveBallot` result is a `uvec4`; the others are scalars, so the
     // vector type is declared only when the ballot is used.
     let mut ballot_result = false;
@@ -590,11 +597,11 @@ pub(crate) fn write(
             if name.starts_with("waveAnyTrue") || name.starts_with("waveAllTrue") {
                 wave_vote = true;
             }
-            if name.starts_with("waveReadLaneFirst")
-                || name.starts_with("waveReadLaneAt")
-                || name.starts_with("quadReadLaneAt")
-            {
+            if name.starts_with("waveReadLaneFirst") || name.starts_with("waveReadLaneAt") {
                 wave_ballot = true;
+            }
+            if name.starts_with("quadReadLaneAt") {
+                wave_quad = true;
             }
             if name.starts_with("waveActiveOp") || name.starts_with("waveActiveBit") {
                 wave_arith = true;
@@ -608,7 +615,7 @@ pub(crate) fn write(
             }
         }
     }
-    if wave_vote || wave_ballot || wave_arith {
+    if wave_vote || wave_ballot || wave_arith || wave_quad {
         w.inst(op::CAPABILITY, &[CAP_GROUP_NON_UNIFORM]);
     }
     if wave_vote {
@@ -619,6 +626,9 @@ pub(crate) fn write(
     }
     if wave_arith {
         w.inst(op::CAPABILITY, &[CAP_GROUP_NON_UNIFORM_ARITHMETIC]);
+    }
+    if wave_quad {
+        w.inst(op::CAPABILITY, &[CAP_GROUP_NON_UNIFORM_QUAD]);
     }
     // The image heap is a runtime array of descriptors, which needs
     // `RuntimeDescriptorArray` (a Vulkan 1.2 / `VK_EXT_descriptor_indexing`
@@ -789,7 +799,7 @@ pub(crate) fn write(
     // votes or broadcasts: a constant inside a function body is invalid, and it
     // reuses the module's `i32` type (a second `OpTypeInt 32` is a duplicate
     // declaration, which SPIR-V forbids).
-    if wave_vote || wave_ballot || wave_arith {
+    if wave_vote || wave_ballot || wave_arith || wave_quad {
         let scope = ids.take();
         w.result(op::CONSTANT, i32_ty, scope, &[SCOPE_SUBGROUP]);
         res.wave_scope = Some(scope);
@@ -1584,7 +1594,7 @@ fn emit_intrinsic(
         // `waveReadLaneFirst(v)` -> `OpGroupNonUniformBroadcastFirst`, and
         // `waveReadLaneAt(v, lane)` -> `OpGroupNonUniformBroadcast`. The lane is
         // an unsigned id, but the value it reads is the operand's own type.
-        "waveReadLaneFirst.i32" | "waveReadLaneFirst.f32" | "quadReadLaneAt.i32" => {
+        "waveReadLaneFirst.i32" | "waveReadLaneFirst.f32" => {
             let scope = res.wave_scope.ok_or(Unwritable::Intrinsic)?;
             let value = ops.first().copied().ok_or(Unwritable::Intrinsic)?;
             w.result(
@@ -1592,6 +1602,22 @@ fn emit_intrinsic(
                 _ty,
                 _id,
                 &[scope, operand(value)],
+            );
+            Ok(())
+        }
+        // A quad read: `quadReadLaneAt.i32(v, lane)` reads lane `lane` (0..3) of
+        // this lane's quad. `OpGroupNonUniformQuadBroadcast` needs the
+        // `GroupNonUniformQuad` capability, a `Subgroup` scope (the validator
+        // refuses a `Quad` scope: VUID-04642), and an unsigned lane index.
+        "quadReadLaneAt.i32" => {
+            let scope = res.wave_scope.ok_or(Unwritable::Intrinsic)?;
+            let value = ops.first().copied().ok_or(Unwritable::Intrinsic)?;
+            let lane = ops.get(1).copied().ok_or(Unwritable::Intrinsic)?;
+            w.result(
+                op::GROUP_NON_UNIFORM_QUAD_BROADCAST,
+                _ty,
+                _id,
+                &[scope, operand(value), operand(lane)],
             );
             Ok(())
         }
@@ -2595,6 +2621,23 @@ mod tests {
         match validator.validate(&words, None) {
             Ok(()) => println!("spirv-val: the wave-ballot module is valid"),
             Err(e) => panic!("spirv-val rejected the wave-ballot module: {e}"),
+        }
+    }
+
+    /// The quad-read module is valid SPIR-V: `OpGroupNonUniformQuadBroadcast`
+    /// with the `GroupNonUniformQuad` capability and a `Subgroup` scope.
+    #[test]
+    fn the_quad_read_module_is_valid_spirv() {
+        let bytes = super::super::quad_read_to_uav_compute([1, 1, 1]);
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let validator = spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_3));
+        use spirv_tools::val::Validator;
+        match validator.validate(&words, None) {
+            Ok(()) => println!("spirv-val: the quad-read module is valid"),
+            Err(e) => panic!("spirv-val rejected the quad-read module: {e}"),
         }
     }
 
