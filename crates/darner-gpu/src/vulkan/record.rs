@@ -408,6 +408,128 @@ pub(crate) fn bind_compute_pipeline(
     };
 }
 
+/// What a frame clears its colour attachment to, and what happens to it at
+/// the end of the pass. A present path stores; an offscreen read stores so it
+/// can be copied back.
+#[derive(Clone, Copy)]
+pub(crate) struct Clear {
+    /// The colour to clear to, linear.
+    pub(crate) colour: [f32; 4],
+    /// Whether to keep the rendered contents (`true`) or discard them (`false`).
+    pub(crate) store: bool,
+}
+
+impl Clear {
+    /// The title's usual "clear the back buffer to a colour and keep it".
+    pub(crate) fn colour(colour: [f32; 4]) -> Clear {
+        Clear { colour, store: true }
+    }
+}
+
+/// Renders one frame's colour pass into `image`/`view`, from the `UNDEFINED`
+/// layout (or the swapchain's `PRESENT_SRC_KHR`) to a presentable one.
+///
+/// This is the whole of what a frame records before it is submitted: the
+/// transition into `COLOR_ATTACHMENT_OPTIMAL`, the dynamic-rendering pass that
+/// clears to [`Clear::colour`], the viewport and scissor, and the transition
+/// out to the layout the caller names. `after` is `PRESENT_SRC_KHR` for a
+/// swapchain image and `TRANSFER_SRC_OPTIMAL` for one that will be read back.
+///
+/// The title draws its own geometry between the clear and the end of the pass;
+/// this function does the clear and the edges, and a caller that has geometry
+/// issues its own [`bind_pipeline`] and [`draw`] between [`begin_rendering`] and
+/// [`end_rendering`] by calling those directly. For a cleared frame -- the first
+/// thing the port will show -- this one call is the whole frame.
+///
+/// `from` is the layout `image` is in when called: `UNDEFINED` the first time a
+/// swapchain image is used, `PRESENT_SRC_KHR` after a present, and
+/// `UNDEFINED` for a freshly made offscreen image.
+pub(crate) fn draw_clear_frame(
+    runtime: &Runtime,
+    cmd: vk::CommandBuffer,
+    image: vk::Image,
+    view: vk::ImageView,
+    extent: vk::Extent2D,
+    from: vk::ImageLayout,
+    after: vk::ImageLayout,
+    clear: Clear,
+) {
+    let device = runtime.device();
+    let range = vk::ImageSubresourceRange {
+        aspect_mask: vk::ImageAspectFlags::COLOR,
+        base_mip_level: 0,
+        level_count: 1,
+        base_array_layer: 0,
+        layer_count: 1,
+    };
+
+    // `from` -> COLOR_ATTACHMENT_OPTIMAL. A transition from UNDEFINED discards
+    // the contents, which is why the pass clears.
+    let to_colour = vk::ImageMemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
+        .src_access_mask(vk::AccessFlags2::empty())
+        .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+        .dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+        .old_layout(from)
+        .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .image(image)
+        .subresource_range(range);
+    let dependency =
+        vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&to_colour));
+    // SAFETY: `cmd` is recording and the barrier names a live image.
+    unsafe { device.cmd_pipeline_barrier2(cmd, &dependency) };
+
+    let colour = Colour {
+        view,
+        resolve: vk::ImageView::null(),
+        load: vk::AttachmentLoadOp::CLEAR,
+        store: if clear.store {
+            vk::AttachmentStoreOp::STORE
+        } else {
+            vk::AttachmentStoreOp::DONT_CARE
+        },
+        layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+        clear: vk::ClearValue {
+            color: vk::ClearColorValue {
+                float32: clear.colour,
+            },
+        },
+    };
+    let area = vk::Rect2D {
+        offset: vk::Offset2D { x: 0, y: 0 },
+        extent,
+    };
+    begin_rendering(runtime, cmd, area, &[colour], None);
+    set_viewport(runtime, cmd, 0.0, 0.0, extent.width as f32, extent.height as f32, 0.0, 1.0);
+    set_scissor(runtime, cmd, 0, 0, extent.width, extent.height);
+    end_rendering(runtime, cmd);
+
+    // COLOR_ATTACHMENT_OPTIMAL -> `after`.
+    let from_colour = vk::ImageMemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+        .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+        .dst_stage_mask(match after {
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL => vk::PipelineStageFlags2::TRANSFER,
+            _ => vk::PipelineStageFlags2::BOTTOM_OF_PIPE,
+        })
+        .dst_access_mask(match after {
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL => vk::AccessFlags2::TRANSFER_READ,
+            _ => vk::AccessFlags2::empty(),
+        })
+        .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+        .new_layout(after)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .image(image)
+        .subresource_range(range);
+    let dependency =
+        vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&from_colour));
+    // SAFETY: `cmd` is recording and the barrier names a live image.
+    unsafe { device.cmd_pipeline_barrier2(cmd, &dependency) };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -898,6 +1020,163 @@ mod tests {
             "the blue clear must read back through the frame path (got r={r} g={g} b={b})"
         );
         let _ = a; // alpha is unconstrained by the shader's write semantics here
+    }
+
+    /// The one function a present path calls per frame -- [`draw_clear_frame`]
+    /// -- clears an image to green and leaves it in `TRANSFER_SRC_OPTIMAL`, and
+    /// the green reads back. This is the exact call the swapchain present path
+    /// will make, exercised on an offscreen image standing in for a swapchain
+    /// image (the swapchain image itself needs a real window surface, which a
+    /// headless test cannot make).
+    #[test]
+    fn draw_clear_frame_clears_and_leaves_a_readable_image() {
+        let Some(runtime) = Runtime::get() else {
+            return;
+        };
+        if super::super::device::too_starved_to_submit() {
+            return;
+        }
+        let device = runtime.device();
+        let extent = vk::Extent2D { width: 8, height: 8 };
+        let size = (extent.width * extent.height * 4) as u64;
+
+        let image_info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(vk::Format::R8G8B8A8_UNORM)
+            .extent(vk::Extent3D { width: extent.width, height: extent.height, depth: 1 })
+            .mip_levels(1).array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        // SAFETY: plain creation.
+        let image = unsafe { device.create_image(&image_info, None) }.expect("image");
+        // SAFETY: not bound yet.
+        let requirements = unsafe { device.get_image_memory_requirements(image) };
+        let memory = super::super::memory::allocate(
+            runtime, &requirements, super::super::memory::Kind::Default, false, false, "frame image",
+        ).expect("image memory");
+        // SAFETY: the memory fits.
+        unsafe { device.bind_image_memory(image, memory.0, 0) }.expect("bind image");
+
+        let view_info = vk::ImageViewCreateInfo::default()
+            .image(image).view_type(vk::ImageViewType::TYPE_2D)
+            .format(vk::Format::R8G8B8A8_UNORM)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1,
+            });
+        // SAFETY: `image` is live.
+        let view = unsafe { device.create_image_view(&view_info, None) }.expect("view");
+
+        let buffer_info = vk::BufferCreateInfo::default()
+            .size(size).usage(vk::BufferUsageFlags::TRANSFER_DST);
+        // SAFETY: plain creation.
+        let readback = unsafe { device.create_buffer(&buffer_info, None) }.expect("buffer");
+        // SAFETY: not bound yet.
+        let rb_req = unsafe { device.get_buffer_memory_requirements(readback) };
+        let rb_memory = super::super::memory::allocate(
+            runtime, &rb_req, super::super::memory::Kind::Upload, false, false, "frame readback",
+        ).expect("readback memory");
+        // SAFETY: the memory fits.
+        unsafe { device.bind_buffer_memory(readback, rb_memory.0, 0) }.expect("bind readback");
+
+        let Some(mut pool) = Pool::new(runtime, Family::Graphics) else {
+            return;
+        };
+        let cmd = pool.begin(runtime).expect("command buffer");
+
+        // The whole frame: clear to green, leave in TRANSFER_SRC_OPTIMAL.
+        draw_clear_frame(
+            runtime, cmd, image, view, extent,
+            vk::ImageLayout::UNDEFINED,
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            Clear::colour([0.0, 1.0, 0.0, 1.0]),
+        );
+
+        let region = vk::BufferImageCopy::default()
+            .image_subresource(vk::ImageSubresourceLayers {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                mip_level: 0, base_array_layer: 0, layer_count: 1,
+            })
+            .image_extent(vk::Extent3D { width: extent.width, height: extent.height, depth: 1 });
+        // SAFETY: the image is in TRANSFER_SRC and the buffer is big enough.
+        unsafe {
+            device.cmd_copy_image_to_buffer(
+                cmd, image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, readback,
+                std::slice::from_ref(&region),
+            )
+        };
+
+        assert!(pool.end(runtime, cmd), "the frame must close cleanly");
+
+        let mut sem_type = vk::SemaphoreTypeCreateInfo::default()
+            .semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
+        let sem_info = vk::SemaphoreCreateInfo::default().push_next(&mut sem_type);
+        // SAFETY: `sem_info` outlives the call.
+        let semaphore = unsafe { device.create_semaphore(&sem_info, None) }.expect("semaphore");
+        let cmd_info = vk::CommandBufferSubmitInfo::default().command_buffer(cmd);
+        let signal = vk::SemaphoreSubmitInfo::default()
+            .semaphore(semaphore).value(1).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS);
+        let submit = vk::SubmitInfo2::default()
+            .command_buffer_infos(std::slice::from_ref(&cmd_info))
+            .signal_semaphore_infos(std::slice::from_ref(&signal));
+        // SAFETY: everything named is alive and recorded.
+        let submitted = unsafe {
+            let _queue = runtime.submission();
+            device.queue_submit2(
+                runtime.queue(Family::Graphics),
+                std::slice::from_ref(&submit),
+                vk::Fence::null(),
+            )
+        };
+        if submitted.is_err() {
+            eprintln!("vulkan: submit failed ({submitted:?}); skipping the frame readback");
+            // SAFETY: nothing is in flight.
+            unsafe {
+                device.destroy_semaphore(semaphore, None);
+                device.destroy_image_view(view, None);
+                device.destroy_image(image, None);
+                device.free_memory(memory.0, None);
+                device.destroy_buffer(readback, None);
+                device.free_memory(rb_memory.0, None);
+                pool.destroy(runtime);
+            }
+            return;
+        }
+        let wait = vk::SemaphoreWaitInfo::default()
+            .semaphores(std::slice::from_ref(&semaphore)).values(&[1u64]);
+        // SAFETY: timeline semaphore.
+        assert_eq!(unsafe { device.wait_semaphores(&wait, 5_000_000_000) }, Ok(()));
+
+        let mut pixels = vec![0u8; size as usize];
+        // SAFETY: host-visible, mapped for the read, copy complete (waited).
+        unsafe {
+            let ptr = device
+                .map_memory(rb_memory.0, 0, size, vk::MemoryMapFlags::empty())
+                .expect("map readback");
+            std::ptr::copy_nonoverlapping(ptr as *const u8, pixels.as_mut_ptr(), size as usize);
+            device.unmap_memory(rb_memory.0);
+        }
+        let centre = ((4 * extent.width + 4) * 4) as usize; // texel (4,4) of 8x8
+        let (r, g, b) = (pixels[centre], pixels[centre + 1], pixels[centre + 2]);
+        println!("draw_clear_frame centre pixel: r={r} g={g} b={b}");
+
+        // SAFETY: nothing is in flight; everything was made above.
+        unsafe {
+            device.destroy_semaphore(semaphore, None);
+            device.destroy_image_view(view, None);
+            device.destroy_image(image, None);
+            device.free_memory(memory.0, None);
+            device.destroy_buffer(readback, None);
+            device.free_memory(rb_memory.0, None);
+            pool.destroy(runtime);
+        }
+
+        assert_eq!(
+            (r, g, b), (0, 255, 0),
+            "draw_clear_frame must clear to green and leave a readable image (got r={r} g={g} b={b})"
+        );
     }
 
     /// A trivial vertex shader: `void main() {}`.
