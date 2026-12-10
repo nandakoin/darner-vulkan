@@ -211,6 +211,57 @@ pub(crate) fn submit(
     }
 }
 
+/// Submits one command buffer as a **frame**: it waits on a binary semaphore
+/// (the swapchain image is ready) and signals another (the image is drawn).
+///
+/// This is the present path's submit, and it cannot go through [`submit`],
+/// which signals only a [`Timeline`] with a value. A `VkPresentInfoKHR` wait
+/// must be a **binary** semaphore — a timeline cannot be a present wait — so
+/// [`Frame`](super::swapchain::Frame)'s two semaphores are binary, and this is
+/// the only function that can drive them.
+///
+/// The wait stage is `COLOR_ATTACHMENT_OUTPUT`: the image acquire is ordered
+/// against the writes that colour it, not against the whole of the command
+/// buffer. Waiting earlier (`ALL_COMMANDS`) would stall vertex fetch and the
+/// draw's setup on a semaphore that only needs to gate the attachment writes —
+/// the narrowing is the same principle as the barrier stages (guide A1).
+///
+/// Returns whether the submit was queued.
+pub(crate) fn submit_frame(
+    runtime: &Runtime,
+    family: Family,
+    buffer: vk::CommandBuffer,
+    wait: vk::Semaphore,
+    signal: vk::Semaphore,
+) -> bool {
+    let wait_info = vk::SemaphoreSubmitInfo::default()
+        .semaphore(wait)
+        // A binary semaphore's value is ignored, but the field is read by some
+        // drivers; 0 is the only correct thing to put there.
+        .value(0)
+        .stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT);
+    let buffer_info = vk::CommandBufferSubmitInfo::default().command_buffer(buffer);
+    let signal_info = vk::SemaphoreSubmitInfo::default()
+        .semaphore(signal)
+        .value(0)
+        .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS);
+    let submit = vk::SubmitInfo2::default()
+        .wait_semaphore_infos(std::slice::from_ref(&wait_info))
+        .command_buffer_infos(std::slice::from_ref(&buffer_info))
+        .signal_semaphore_infos(std::slice::from_ref(&signal_info));
+    // SAFETY: `buffer` is recorded, both semaphores are live, and every array
+    // the submit points at outlives the call. The guard makes the queue
+    // exclusive, as Vulkan requires.
+    let _queue = runtime.submission();
+    match unsafe { runtime.device().queue_submit2(runtime.queue(family), &[submit], vk::Fence::null()) } {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::error!(family = family.name(), "vulkan: a frame submit failed ({e})");
+            false
+        }
+    }
+}
+
 /// Waits for the device to finish everything queued on `family`
 /// (`ID3D12CommandQueue` with an empty submission, the "device idle" call).
 pub(crate) fn wait_idle(runtime: &Runtime, family: Family) -> bool {
@@ -305,6 +356,98 @@ mod tests {
         unsafe {
             pool.destroy(runtime);
             timeline.destroy(runtime);
+        }
+    }
+
+    /// The present path's submit: a buffer waits on one **binary** semaphore and
+    /// signals another, and the host sees the signal.
+    ///
+    /// This is the shape `Frame::present` requires and [`submit`] cannot
+    /// produce (it signals a timeline, and a timeline cannot be a
+    /// `VkPresentInfoKHR` wait). Here the first semaphore is signalled by a
+    /// *previous* submission, so the buffer genuinely waits, and the second is
+    /// waited on by the host — the same round trip a present makes, minus the
+    /// window.
+    #[test]
+    fn a_frame_submit_waits_on_one_binary_semaphore_and_signals_another() {
+        use super::super::cmd::Pool;
+
+        let Some(runtime) = Runtime::get() else {
+            return;
+        };
+        if crate::vulkan::device::too_starved_to_submit() {
+            return;
+        }
+        let device = runtime.device();
+        let info = vk::SemaphoreCreateInfo::default();
+        // SAFETY: plain creation of two binary semaphores.
+        let (Some(ready), Some(done)) = (
+            unsafe { device.create_semaphore(&info, None) }.ok(),
+            unsafe { device.create_semaphore(&info, None) }.ok(),
+        ) else {
+            return;
+        };
+        let Some(mut pool) = Pool::new(runtime, Family::Graphics) else {
+            // SAFETY: nothing uses the semaphores.
+            unsafe {
+                device.destroy_semaphore(ready, None);
+                device.destroy_semaphore(done, None);
+            }
+            return;
+        };
+
+        // A first submission signals `ready`, standing in for the image
+        // acquire. Signalling a binary semaphore needs no value.
+        let first = pool.begin(runtime).expect("a buffer");
+        assert!(pool.end(runtime, first));
+        let first_info = vk::CommandBufferSubmitInfo::default().command_buffer(first);
+        let ready_signal = vk::SemaphoreSubmitInfo::default()
+            .semaphore(ready)
+            .value(0)
+            .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS);
+        let first_submit = vk::SubmitInfo2::default()
+            .command_buffer_infos(std::slice::from_ref(&first_info))
+            .signal_semaphore_infos(std::slice::from_ref(&ready_signal));
+        // SAFETY: the buffer is recorded and both handles are live.
+        let queued = unsafe {
+            let _queue = runtime.submission();
+            device.queue_submit2(runtime.queue(Family::Graphics), &[first_submit], vk::Fence::null())
+        };
+        if queued.is_err() {
+            eprintln!("vulkan: the priming submit failed; skipping the frame-submit check");
+            // SAFETY: nothing in flight.
+            unsafe {
+                pool.destroy(runtime);
+                device.destroy_semaphore(ready, None);
+                device.destroy_semaphore(done, None);
+            }
+            return;
+        }
+
+        // The frame submit: wait `ready`, signal `done`.
+        let second = pool.begin(runtime).expect("a buffer");
+        assert!(pool.end(runtime, second));
+        assert!(
+            submit_frame(runtime, Family::Graphics, second, ready, done),
+            "the frame submit must queue"
+        );
+
+        // The host waits for `done` — what present would do with the image. A
+        // wrong wait stage or a lost signal would hang here and fail the
+        // timeout rather than pass silently.
+        let wait = vk::SemaphoreWaitInfo::default()
+            .semaphores(std::slice::from_ref(&done))
+            .values(&[0u64]);
+        // SAFETY: binary semaphores, both live; the wait times out if the
+        // signal never lands.
+        let reached = unsafe { device.wait_semaphores(&wait, 5_000_000_000) };
+        assert_eq!(reached, Ok(()), "the frame's finished semaphore must be signalled");
+
+        // SAFETY: both submissions are done (the second's signal was waited on).
+        unsafe {
+            pool.destroy(runtime);
+            device.destroy_semaphore(ready, None);
+            device.destroy_semaphore(done, None);
         }
     }
 }

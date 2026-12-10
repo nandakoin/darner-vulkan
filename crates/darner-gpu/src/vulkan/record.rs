@@ -770,13 +770,98 @@ pub(crate) fn blit_frame(
     unsafe { device.cmd_pipeline_barrier2(cmd, &dependency) };
 }
 
+/// One whole presented frame, in the order a present loop runs it:
+/// acquire the swapchain image, record a clear into it, submit waiting on the
+/// frame's `available` semaphore and signalling its `finished` one, then
+/// present.
+///
+/// This exists as **one function** because the order is the contract and
+/// splitting it invites the classic mistake: signalling before the draw, or
+/// presenting before the submit that signals the wait. Every piece already
+/// existed ([`Frame`](super::swapchain::Frame), [`draw_clear_frame`],
+/// [`sync::submit_frame`], [`Present::present`](super::swapchain::Present));
+/// this is the composition, and it is what `host()` will call once the title's
+/// textures are Vulkan images.
+///
+/// Returns:
+/// * `Some(true)` — a frame was presented,
+/// * `Some(false)` — the swapchain is out of date (the caller recreates it and
+///   tries again; the acquire's signal was never consumed, so nothing is left
+///   half-done),
+/// * `None` — the submit or the present failed, and the caller should not treat
+///   the frame as shown.
+pub(crate) fn present_clear_frame(
+    runtime: &Runtime,
+    frame: &super::swapchain::Frame,
+    present: &mut super::swapchain::Present,
+    family: super::device::Family,
+    pool: &mut super::cmd::Pool,
+    clear: Clear,
+) -> Option<bool> {
+    let extent = present.extent;
+
+    // The image, and the semaphore that says it is ready.
+    let index = match frame.acquire(runtime, present) {
+        Ok(index) => index,
+        Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => return Some(false),
+        Err(e) => {
+            tracing::warn!("vulkan: acquiring a swapchain image failed ({e})");
+            return None;
+        }
+    };
+
+    let image = present.image(index);
+    let view = present.view(index);
+
+    // Record the clear. The acquire left the image in UNDEFINED-or-PRESENT_SRC;
+    // `draw_clear_frame` transitions it and, because the transition's source is
+    // UNDEFINED, discards whatever was there -- which a clear does not mind.
+    let cmd = pool.begin(runtime)?;
+    draw_clear_frame(
+        runtime,
+        cmd,
+        image,
+        view,
+        extent,
+        vk::ImageLayout::UNDEFINED,
+        vk::ImageLayout::PRESENT_SRC_KHR,
+        clear,
+    );
+    if !pool.end(runtime, cmd) {
+        tracing::error!("vulkan: a frame's command buffer did not close");
+        return None;
+    }
+
+    // Submit: wait for the image, signal that it is drawn.
+    let queued = super::sync::submit_frame(
+        runtime,
+        family,
+        cmd,
+        frame.wait_semaphore(),
+        frame.signal_semaphore(),
+    );
+    pool.give_back(cmd);
+    if !queued {
+        return None;
+    }
+
+    // Present, waiting on the signal the submit just made.
+    match frame.present(runtime, present, family) {
+        Ok(()) => Some(true),
+        Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => Some(false),
+        Err(e) => {
+            tracing::warn!("vulkan: presenting a frame failed ({e})");
+            None
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use super::super::cmd::Pool;
     use super::super::device::Family;
     use super::super::descriptor::{Constants, Layout, Pool as DescriptorPool};
-
     /// The recording calls go into a real command buffer on the real device
     /// without the driver rejecting them: bind sets, push the root constants,
     /// bind vertex and index buffers, end. This is the first time a set is
