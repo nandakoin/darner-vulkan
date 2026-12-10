@@ -43,9 +43,12 @@
 
 /// Whether the Vulkan host can construct a host the guest can boot against.
 ///
-/// `false` until the parallel Vulkan host exists. Callers must treat `false`
-/// as a refusal with a reason, never as "carry on with nothing".
-pub(crate) const READY: bool = false;
+/// `true` since M0 landed: the guest boots against this backend, its calls are
+/// counted and skipped, and its `Present` shows a cleared frame in a Vulkan
+/// window (`vulkan::present_boot`, on the guest's Present path). It is not the
+/// game rendering — the draws are still no-ops — but it is the rung the ladder
+/// puts first, and the coverage line says so.
+pub(crate) const READY: bool = true;
 
 /// The reason a bring-up run cannot start yet, in one line, naming the gate
 /// and what it needs. Logged as an error by [`crate::host::host`] and shown to

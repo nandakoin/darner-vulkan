@@ -2092,11 +2092,17 @@ pub(crate) fn host() -> Option<&'static Host> {
         match crate::backend::active() {
             Ok(crate::backend::Backend::D3d12) => {}
             Ok(crate::backend::Backend::Vulkan) => {
-                // M0 of the bring-up ladder: the real guest reaches the Vulkan
-                // host, its calls are counted, and `Present` shows a cleared
-                // frame. Without `DARNER_VULKAN_BRINGUP=1` the named refusal
-                // stands, because a run that quietly did less than asked would
-                // be worse than one that stopped.
+                // M0 of the bring-up ladder: the real guest boots, its calls
+                // are counted, and `Present` shows a cleared frame in a Vulkan
+                // window (the present bridge lives in `vulkan::present_boot`,
+                // on the guest's Present path, not here). There is no D3D12
+                // host under this backend, so `None` is correct and expected:
+                // every D3D12 entry point that asks for it no-ops, which is
+                // exactly what "counted and skipped" means.
+                //
+                // Without `DARNER_VULKAN_BRINGUP=1` the named refusal stands,
+                // because a run that quietly did less than asked would be worse
+                // than one that stopped.
                 if !crate::backend::bringup() {
                     tracing::error!(
                         "DARNER_BACKEND=vulkan: the Vulkan host has no draw path yet (device, memory, \
@@ -2108,17 +2114,22 @@ pub(crate) fn host() -> Option<&'static Host> {
                     );
                     return None;
                 }
-                // Bring-up is asked for. If M0 is not built yet, say so in the
-                // terms of the gate rather than handing back something with no
-                // device behind it.
+                // Bring-up is asked for. If M0's present bridge is not built,
+                // say so in the terms of the gate rather than handing back
+                // something with no device behind it.
                 if !crate::vulkan::bringup::READY {
                     tracing::error!("{}", crate::vulkan::bringup::NOT_READY);
                     return None;
                 }
-                tracing::warn!(
-                    "DARNER_BACKEND=vulkan with DARNER_VULKAN_BRINGUP=1: the guest's calls are counted \
-                     and skipped, not performed. Frames show their coverage numbers. This is not the \
-                     game running on Vulkan."
+                // M0 is built. There is still no D3D12 host: this backend's
+                // work goes through `vulkan::present_boot` on the guest's
+                // Present path, and every D3D12 entry point that asks for a
+                // host here is meant to no-op. Returning `None` is the honest
+                // answer, not a failure.
+                tracing::info!(
+                    "DARNER_BACKEND=vulkan with DARNER_VULKAN_BRINGUP=1: M0. The guest boots, its \
+                     calls are counted and skipped, and Present shows a cleared frame in a Vulkan \
+                     window. This is not the game rendering on Vulkan."
                 );
                 return None;
             }
@@ -14664,7 +14675,7 @@ impl Host {
 
 /// A visible top-level window of this process: the one the title made, if
 /// it made one.
-fn title_window() -> Option<HWND> {
+pub(crate) fn title_window() -> Option<HWND> {
     extern "system" fn visit(hwnd: HWND, found: LPARAM) -> windows::core::BOOL {
         let mut process = 0;
         // SAFETY: a window handle from the enumeration; `found` is ours.
@@ -14683,6 +14694,19 @@ fn title_window() -> Option<HWND> {
     // SAFETY: the callback only writes `found`, which outlives the call.
     let _ = unsafe { EnumWindows(Some(visit), LPARAM(&raw mut found as isize)) };
     found
+}
+
+/// The client area of the title's window, in pixels, or `None` before there is
+/// one. Used by the Vulkan present bridge to size its swapchain to the real
+/// window rather than a guess.
+pub(crate) fn title_client_size() -> Option<(u32, u32)> {
+    let hwnd = title_window()?;
+    let mut rect = RECT::default();
+    // SAFETY: `hwnd` is live; `rect` is ours and outlives the call.
+    unsafe { GetClientRect(hwnd, &mut rect) }.ok()?;
+    let width = (rect.right - rect.left).max(0) as u32;
+    let height = (rect.bottom - rect.top).max(0) as u32;
+    (width > 0 && height > 0).then_some((width, height))
 }
 
 /// The window the swap chain shows the picture in; 0 before there is one.

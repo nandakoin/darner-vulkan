@@ -1414,6 +1414,26 @@ fn present_copied(all: &[CopiedPlane]) {
     if crate::capture::listed(frame) {
         crate::capture::dump_targets(frame);
     }
+    // The Vulkan backend's present, taken before the D3D12 one because there is
+    // no D3D12 host under it. It shows a clear (M0: the guest's Present reaching
+    // a Vulkan window), not the title's picture -- the draws are counted no-ops.
+    #[cfg(feature = "vulkan")]
+    if matches!(crate::backend::active(), Ok(crate::backend::Backend::Vulkan))
+        && crate::backend::bringup()
+    {
+        crate::vulkan::coverage::did("Present");
+        let shown = crate::vulkan::present_boot::show();
+        #[cfg(feature = "diagnostics")]
+        blinks(frame, std::ptr::null_mut(), shown);
+        let _ = shown;
+        // The D3D12 present path below is skipped entirely: there is no host.
+        #[cfg(feature = "diagnostics")]
+        crate::passrec::presented(frame);
+        if let Some(hook) = ON_PRESENT.get() {
+            hook();
+        }
+        return;
+    }
     if let Some(plane) = all.first()
         && plane.count > 0
         && plane.has_resources_ptr
