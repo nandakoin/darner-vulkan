@@ -91,8 +91,14 @@ pub(crate) fn memory_type(
     requirements: &vk::MemoryRequirements,
     kind: Kind,
 ) -> Option<u32> {
+    memory_type_bits(runtime, requirements.memory_type_bits, kind)
+}
+
+/// [`memory_type`] for a bare `memoryTypeBits` word, which is what the
+/// suballocator has once it has dropped the `VkMemoryRequirements` it was
+/// given.
+pub(crate) fn memory_type_bits(runtime: &Runtime, bits: u32, kind: Kind) -> Option<u32> {
     let types = &runtime.memory.memory_types[..runtime.memory.memory_type_count as usize];
-    let bits = requirements.memory_type_bits;
     let pick = |want: vk::MemoryPropertyFlags| {
         types.iter().enumerate().position(|(i, t)| {
             bits & (1 << i) != 0 && t.property_flags.contains(want)
@@ -111,11 +117,20 @@ pub(crate) fn memory_type(
 /// `dedicated` asks the driver for a dedicated allocation, which some drivers
 /// want for large images (`VK_KHR_dedicated_allocation` behaviour is core in
 /// 1.1 through `VkMemoryDedicatedRequirements`).
+///
+/// `addressable` says the memory backs a buffer that is created with
+/// `SHADER_DEVICE_ADDRESS` and whose address the title will use. Only then is
+/// `VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT` set: the spec requires the bit
+/// whenever such a buffer's memory is allocated, and requires it *absent*
+/// otherwise (`VUID-VkMemoryAllocateInfo-flags-03330`). Setting it on
+/// host-visible upload or readback memory — which never carries an address —
+/// is a validation error even though NVIDIA tolerates it.
 pub(crate) fn allocate(
     runtime: &Runtime,
     requirements: &vk::MemoryRequirements,
     kind: Kind,
     dedicated: bool,
+    addressable: bool,
     name: &str,
 ) -> Option<(vk::DeviceMemory, u64)> {
     let device = runtime.device();
@@ -123,16 +138,21 @@ pub(crate) fn allocate(
 
     let mut dedicated_info = vk::MemoryDedicatedAllocateInfo::default();
     let mut flags = vk::MemoryAllocateFlagsInfo::default();
-    // The title's GPU virtual addresses are buffer device addresses, so every
-    // buffer's memory must be allocatable with one.
-    flags = flags.flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+    // The title's GPU virtual addresses are buffer device addresses, so a
+    // buffer whose address it uses needs the bit; nothing else does.
+    let want_address = addressable && runtime.features.device_address;
+    if want_address {
+        flags = flags.flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+    }
     if dedicated {
         dedicated_info = dedicated_info.image(vk::Image::null());
     }
-    let info = vk::MemoryAllocateInfo::default()
+    let mut info = vk::MemoryAllocateInfo::default()
         .allocation_size(requirements.size)
-        .memory_type_index(type_index)
-        .push_next(&mut flags);
+        .memory_type_index(type_index);
+    if want_address {
+        info = info.push_next(&mut flags);
+    }
     let info = if dedicated {
         info.push_next(&mut dedicated_info)
     } else {

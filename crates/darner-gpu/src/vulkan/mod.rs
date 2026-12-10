@@ -34,6 +34,7 @@ pub(crate) mod cmd;
 pub(crate) mod descriptor;
 pub(crate) mod device;
 pub(crate) mod memory;
+pub(crate) mod suballoc;
 pub(crate) mod swapchain;
 pub(crate) mod sync;
 

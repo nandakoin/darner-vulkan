@@ -71,7 +71,7 @@ fn buffer_round_trip() {
     println!("buffer: {} bytes, requirements {:?}", requirements.size, requirements.memory_type_bits);
 
     // 2. Device-local memory for it, then bind.
-    let (mem, allocated) = memory::allocate(runtime, &requirements, Kind::Default, false, "test")
+    let (mem, allocated) = memory::allocate(runtime, &requirements, Kind::Default, false, true, "test")
         .expect("device-local allocation");
     // SAFETY: `mem` was allocated for exactly this buffer's requirements.
     unsafe { device.bind_buffer_memory(buffer, mem, 0) }.expect("vkBindBufferMemory");
@@ -87,7 +87,7 @@ fn buffer_round_trip() {
         .expect("vkCreateBuffer (staging)");
     // SAFETY: the buffer was just made.
     let staging_req = unsafe { device.get_buffer_memory_requirements(staging) };
-    let (staging_mem, _) = memory::allocate(runtime, &staging_req, Kind::Upload, false, "staging")
+    let (staging_mem, _) = memory::allocate(runtime, &staging_req, Kind::Upload, false, false, "staging")
         .expect("upload allocation");
     // SAFETY: as above.
     unsafe { device.bind_buffer_memory(staging, staging_mem, 0) }
@@ -182,7 +182,7 @@ fn buffer_round_trip() {
     let readback = unsafe { device.create_buffer(&rb_create, None) }.expect("readback buffer");
     // SAFETY: just made.
     let rb_req = unsafe { device.get_buffer_memory_requirements(readback) };
-    let (rb_mem, _) = memory::allocate(runtime, &rb_req, Kind::Readback, false, "readback")
+    let (rb_mem, _) = memory::allocate(runtime, &rb_req, Kind::Readback, false, false, "readback")
         .expect("readback allocation");
     // SAFETY: as above.
     unsafe { device.bind_buffer_memory(readback, rb_mem, 0) }.expect("bind readback");

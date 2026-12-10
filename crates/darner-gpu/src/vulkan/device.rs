@@ -103,6 +103,10 @@ pub(crate) struct Features {
     /// The largest push-constant block the card guarantees (bytes). The
     /// title's root constants are written as push constants where they fit.
     pub(crate) max_push_constants: u32,
+    /// `VkPhysicalDeviceMaintenance3Properties::maxMemoryAllocationSize`: the
+    /// largest single `vkAllocateMemory` the card allows. The suballocator
+    /// sizes its blocks to this (`super::suballoc`).
+    pub(crate) max_memory_allocation_size: u64,
 }
 
 /// The Vulkan instance, the device the title's device object wraps, and the
@@ -532,6 +536,10 @@ unsafe fn read_features(
         let mut address = vk::PhysicalDeviceBufferDeviceAddressFeatures::default();
         let mut indexing = vk::PhysicalDeviceDescriptorIndexingFeatures::default();
         let mut indexing_props = vk::PhysicalDeviceDescriptorIndexingProperties::default();
+        // `maxMemoryAllocationSize` (the cap the suballocator sizes its
+        // blocks to) lives in `VkPhysicalDeviceMaintenance3Properties`, a 1.1
+        // struct reached through the properties2 chain.
+        let mut maintenance3 = vk::PhysicalDeviceMaintenance3Properties::default();
         let mut properties2 = vk::PhysicalDeviceProperties2::default();
         features2 = features2
             .push_next(&mut sync2)
@@ -540,7 +548,8 @@ unsafe fn read_features(
             .push_next(&mut address)
             .push_next(&mut indexing);
         properties2 = properties2
-            .push_next(&mut indexing_props);
+            .push_next(&mut indexing_props)
+            .push_next(&mut maintenance3);
         instance.get_physical_device_features2(physical, &mut features2);
         instance.get_physical_device_properties2(physical, &mut properties2);
 
@@ -568,6 +577,7 @@ unsafe fn read_features(
             max_storage_buffers: indexing_props
                 .max_per_stage_descriptor_update_after_bind_storage_buffers,
             max_push_constants: limits.max_push_constants_size,
+            max_memory_allocation_size: maintenance3.max_memory_allocation_size,
         };
         (features, properties, memory, extensions)
     }
@@ -627,6 +637,7 @@ fn log_features(f: &Features) {
         uniform_buffers = f.max_uniform_buffers,
         storage_buffers = f.max_storage_buffers,
         push_constants = f.max_push_constants,
+        max_memory_allocation = f.max_memory_allocation_size,
         "vulkan: descriptor limits"
     );
     if !f.ray_query {
