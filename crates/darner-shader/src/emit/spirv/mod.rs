@@ -25,6 +25,8 @@
 //! Vulkan sink uses. That is a decision about *which programs are handed to
 //! this sink*, not about this module.
 
+pub(crate) mod bindings;
+pub(crate) mod intrinsics;
 pub(crate) mod structure;
 pub(crate) mod writer;
 
@@ -70,4 +72,89 @@ pub fn empty_compute(threads: [u32; 3]) -> Vec<u8> {
     let flow = structure::structure(&program);
     write(&m.view(), &flow, Stage::Compute { threads })
         .expect("an empty compute shader always writes")
+}
+
+/// A compute module that only *declares* a root UAV (`u0 space1`) and returns.
+///
+/// This bisects the resource interface: if the pipeline compiler accepts it, the
+/// interface types and decorations are valid and the fault is in the body (the
+/// access chain or the store); if it crashes, the interface itself is wrong.
+pub fn uav_declare_compute(threads: [u32; 3]) -> Vec<u8> {
+    use crate::emit::bitcode::{Module, Term};
+    use crate::emit::spirv::writer::{write, Stage};
+    use crate::ir::{Block, Exit, Program};
+
+    let mut s = crate::emit::shader::Shader::new(false);
+    let b = s.entry;
+    let _h = s.root_uav_handle(0);
+    s.m.terminate(b, Term::Ret);
+
+    let m: Module = s.m;
+    let program = Program {
+        wave64: false,
+        vgprs: 4,
+        blocks: vec![Block {
+            offset: 0,
+            preds: Vec::new(),
+            phis: Vec::new(),
+            insts: Vec::new(),
+            exit: Exit::End,
+        }],
+        inputs: Vec::new(),
+    };
+    let flow = structure::structure(&program);
+    write(&m.view(), &flow, Stage::Compute { threads })
+        .expect("a UAV-declaring compute shader always writes")
+}
+
+/// A compute module that writes a root UAV (`u0 space1`) through the real
+/// emitter, for proving the resource interface on a real device.
+///
+/// The shader is the smallest one that touches a buffer: `u0[0] = 0x2A`. It is
+/// built with `shader::Shader` — the same front end a real shader uses — so the
+/// `createHandleFromBinding` handle, the `annotateHandle`, and the
+/// `rawBufferStore` are exactly what the title's shaders emit, not a
+/// hand-written imitation. What this proves is the whole path: the handle
+/// decodes to a root UAV, the writer declares a `StorageBuffer` variable at set
+/// 1 binding `ROOT_UAV_BASE`, and the store becomes an access chain and an
+/// `OpStore`.
+pub fn uav_write_compute(threads: [u32; 3]) -> Vec<u8> {
+    use crate::emit::bitcode::{Attr, Module, Term};
+    use crate::emit::spirv::writer::{write, Stage};
+    use crate::ir::{Block, Exit, Program};
+
+    let mut s = crate::emit::shader::Shader::new(false);
+    let b = s.entry;
+    let h = s.root_uav_handle(0);
+    let zero = s.m.i32(0);
+    let value = s.m.i32(0x2A);
+    let undef = s.m.undef(s.t.i32);
+    let all = s.m.i8(3);
+    let align = s.m.i32(4);
+    s.op(
+        b,
+        "rawBufferStore.i32",
+        Attr::NoUnwind,
+        s.t.void,
+        140,
+        &[h, zero, undef, value, value, value, value, all, align],
+    );
+    s.m.terminate(b, Term::Ret);
+
+    let m: Module = s.m;
+    let program = Program {
+        wave64: false,
+        vgprs: 4,
+        blocks: vec![Block {
+            offset: 0,
+            preds: Vec::new(),
+            phis: Vec::new(),
+            insts: Vec::new(),
+            exit: Exit::End,
+        }],
+        inputs: Vec::new(),
+    };
+    let flow = structure::structure(&program);
+    write(&m.view(), &flow, Stage::Compute { threads })
+        .expect("a UAV-writing compute shader always writes")
 }

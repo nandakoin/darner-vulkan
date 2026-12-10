@@ -1,16 +1,16 @@
-//! The SPIR-V writer: a built [`Module`] turned into a Vulkan module.
+﻿//! The SPIR-V writer: a built [`Module`] turned into a Vulkan module.
 //!
 //! # Where this sits
 //!
-//! [`super::shader`] builds a [`Module`] through one interface — `void`, `int`,
+//! [`super::shader`] builds a [`Module`] through one interface â€” `void`, `int`,
 //! `float`, `ptr`, `named_struct`, `function`, `new_block`, `bin`, `cast`,
-//! `cmp`, `load`, `store`, `phi`, `terminate` and the rest — and the interface
+//! `cmp`, `load`, `store`, `phi`, `terminate` and the rest â€” and the interface
 //! is a small, GPU-neutral instruction set ([`crate::emit::bitcode::Op`]). Two sinks
 //! consume it:
 //!
-//! * [`crate::emit::bitcode::Module::write`] — LLVM 3.7 bitcode for DXIL, the D3D12
+//! * [`crate::emit::bitcode::Module::write`] â€” LLVM 3.7 bitcode for DXIL, the D3D12
 //!   host's shaders;
-//! * this module — SPIR-V, the Vulkan host's.
+//! * this module â€” SPIR-V, the Vulkan host's.
 //!
 //! The front half is shared. Only the encoding differs, which is why the port
 //! is a writer and not a second translator.
@@ -18,8 +18,8 @@
 //! # The one thing the DXIL sink never needed
 //!
 //! LLVM accepts a raw CFG; SPIR-V does not. Before a single instruction is
-//! written, [`super::structure`] derives the nested regions — `OpSelectionMerge`
-//! at every two-way branch, `OpLoopMerge` at every loop header — and the order
+//! written, [`super::structure`] derives the nested regions â€” `OpSelectionMerge`
+//! at every two-way branch, `OpLoopMerge` at every loop header â€” and the order
 //! in which blocks are emitted so those regions are contiguous. A program the
 //! structurer refuses is refused here too: this writer returns
 //! `Err(Refusal)` rather than emitting a module the driver would reject.
@@ -28,7 +28,7 @@
 //!
 //! This writes the *instruction* half of a shader: a `main` whose body is the
 //! lowered console instructions, with structured control flow and phis. It does
-//! **not** yet write the resource interface — bindings, push constants, the
+//! **not** yet write the resource interface â€” bindings, push constants, the
 //! bindless descriptor arrays, the entry-point interface. Those depend on the
 //! host binding model (the other DeepSeek's descriptor work) and are the next
 //! step. A module from here has no descriptors, so it is a *compute kernel with
@@ -64,7 +64,7 @@ const MAGIC: u32 = 0x0723_0203;
 /// clean here; 1.6 would force a newer driver than the floor allows.
 const VERSION: u32 = (1 << 16) | (3 << 8);
 /// The generator word: the low 16 bits are a tool id, the high 16 a version.
-/// Zero is "unknown", which is honest — this is not a registered tool.
+/// Zero is "unknown", which is honest â€” this is not a registered tool.
 const GENERATOR: u32 = 0;
 
 // Opcodes, from the SPIR-V specification's instruction table.
@@ -83,6 +83,13 @@ mod op {
     pub const TYPE_FUNCTION: u32 = 33;
     pub const TYPE_STRUCT: u32 = 30;
     pub const TYPE_ARRAY: u32 = 28;
+    pub const TYPE_RUNTIME_ARRAY: u32 = 29;
+    pub const TYPE_IMAGE: u32 = 25;
+    pub const TYPE_SAMPLER: u32 = 26;
+    pub const TYPE_SAMPLED_IMAGE: u32 = 27;
+    pub const DECORATE: u32 = 71;
+    pub const MEMBER_DECORATE: u32 = 72;
+    pub const VARIABLE: u32 = 59;
     pub const CONSTANT_TRUE: u32 = 41;
     pub const CONSTANT_FALSE: u32 = 42;
     pub const CONSTANT: u32 = 43;
@@ -105,7 +112,8 @@ mod op {
     pub const U_DIV: u32 = 134;
     pub const S_DIV: u32 = 135;
     pub const U_MOD: u32 = 137;
-    pub const S_REM: u32 = 139;
+    pub const S_REM: u32 = 138;
+    pub const S_MOD: u32 = 139;
     pub const SHIFT_LEFT: u32 = 196;
     pub const SHIFT_RIGHT_LOGICAL: u32 = 194;
     pub const SHIFT_RIGHT_ARITHMETIC: u32 = 195;
@@ -119,12 +127,12 @@ mod op {
     pub const I_EQUAL: u32 = 170;
     pub const I_NOT_EQUAL: u32 = 171;
     pub const U_GREATER_THAN: u32 = 172;
-    pub const U_GREATER_THAN_EQUAL: u32 = 173;
-    pub const U_LESS_THAN: u32 = 176;
-    pub const U_LESS_THAN_EQUAL: u32 = 177;
-    pub const S_GREATER_THAN: u32 = 174;
+    pub const S_GREATER_THAN: u32 = 173;
+    pub const U_GREATER_THAN_EQUAL: u32 = 174;
     pub const S_GREATER_THAN_EQUAL: u32 = 175;
-    pub const S_LESS_THAN: u32 = 178;
+    pub const U_LESS_THAN: u32 = 176;
+    pub const S_LESS_THAN: u32 = 177;
+    pub const U_LESS_THAN_EQUAL: u32 = 178;
     pub const S_LESS_THAN_EQUAL: u32 = 179;
     pub const F_ORD_EQUAL: u32 = 180;
     pub const F_UNORD_EQUAL: u32 = 181;
@@ -160,6 +168,33 @@ const MODE_LOCAL_SIZE: u32 = 17;
 
 // Capabilities.
 const CAP_SHADER: u32 = 1;
+const CAP_INT8: u32 = 39;
+const CAP_INT16: u32 = 22;
+const CAP_INT64: u32 = 11;
+const CAP_FLOAT16: u32 = 9;
+/// `VK_EXT_descriptor_indexing`'s runtime array of descriptors, needed by the
+/// bindless heaps later. Declared only when a runtime array of resources is
+/// actually emitted, since declaring a capability the module does not use is a
+/// validation warning.
+#[allow(dead_code)]
+const CAP_RUNTIME_DESCRIPTOR_ARRAY: u32 = 5302;
+
+// Decorations, from the SPIR-V specification's decoration table.
+mod dec {
+    pub const BLOCK: u32 = 2;
+    pub const BUFFER_BLOCK: u32 = 3;
+    pub const ARRAY_STRIDE: u32 = 6;
+    pub const BUILT_IN: u32 = 11;
+    pub const NON_UNIFORM: u32 = 5300;
+    pub const DESCRIPTOR_SET: u32 = 34;
+    pub const BINDING: u32 = 33;
+    pub const OFFSET: u32 = 35;
+}
+
+// Storage classes.
+const SC_UNIFORM: u32 = 2;
+const SC_STORAGE_BUFFER: u32 = 12;
+const SC_PUSH_CONSTANT: u32 = 9;
 
 // Addressing and memory model.
 const ADDRESSING_LOGICAL: u32 = 0;
@@ -185,7 +220,7 @@ impl Words {
     }
 
     /// Writes an instruction with a result type and result id: the layout every
-    /// value-producing instruction uses (`OpTypeX`, `OpConstant`, `OpIAdd`, …).
+    /// value-producing instruction uses (`OpTypeX`, `OpConstant`, `OpIAdd`, â€¦).
     fn result(&mut self, opcode: u32, ty: u32, id: u32, operands: &[u32]) {
         let count = (operands.len() + 3) as u32;
         self.out.push((count << 16) | opcode);
@@ -306,6 +341,69 @@ pub(crate) fn write(
             }
         }
     }
+
+    // ---- pass 2b: the resource variables the handles name -----------------
+    //
+    // A `createHandleFromBinding` result is not a value: it is the memory the
+    // following intrinsic reads through. So instead of giving it an id of its
+    // own, its id *is* the id of the variable it names â€” the instruction is
+    // rewritten to point at the variable. That is why this pass runs after the
+    // instruction ids are allocated: it overwrites the handle instructions'
+    // ids with the variable ids, and frees nothing, because a handle
+    // instruction never wrote a value.
+    let mut bindings = super::bindings::Bindings::default();
+    {
+        let scanned = super::bindings::Bindings::scan(module);
+        // Distinct resources, in a stable order, so the module is deterministic.
+        let mut declared: Vec<(super::intrinsics::Handle, u32, u32)> = Vec::new();
+        for (inst, handle) in scanned {
+            if let super::intrinsics::Handle::Unknown(why) = handle {
+                return Err(Unwritable::Unsupported(why));
+            }
+            let var = declared.iter().find(|(h, _, _)| *h == handle).map(|&(_, id, _)| id);
+            let var_id = match var {
+                Some(id) => id,
+                None => {
+                    let id = ids.take();
+                    declared.push((handle, id, inst as u32));
+                    id
+                }
+            };
+            // The handle instruction's "value" is the variable.
+            inst_ids[inst] = var_id;
+            bindings.by_handle.insert(inst as u32, var_id);
+        }
+        // The variables themselves, in declaration order.
+        for &(handle, id, _) in &declared {
+            bindings.variables.push(super::bindings::Variable {
+                id,
+                ptr_ty: 0,     // filled when the type is emitted
+                pointee_ty: 0,
+                handle,
+            });
+        }
+        // `annotateHandle` wraps a handle and returns it: it is metadata about
+        // the resource, not a new one. Its result is therefore the same
+        // variable as its operand's, so the store that consumes the annotated
+        // handle reaches the variable. Without this the annotated handle would
+        // keep its own (undefined) id and the access chain would name garbage â€”
+        // the driver crashed on exactly that.
+        for (i, inst) in module.insts.iter().enumerate() {
+            let Op::Call(f, args) = &inst.op else { continue };
+            let name = super::intrinsics::call_name(module, *f);
+            if name != "dx.op.annotateHandle" {
+                continue;
+            }
+            // args[0] is the opcode; the handle is args[1], a `V::Inst`.
+            if let Some(V::Inst(src)) = args.get(1) {
+                inst_ids[i] = inst_ids[*src as usize];
+            }
+        }
+    }
+    // The entry point's interface would list resource variables, but SPIR-V 1.3
+    // does not allow it (only 1.4+ does), so they are reached through their
+    // bindings instead.
+
     // One label id per block, so a branch can name a block not yet written.
     let mut block_ids: Vec<Id> = vec![0; module.blocks.len()];
     for &b in &flow.order {
@@ -329,12 +427,43 @@ pub(crate) fn write(
 
     // Capabilities and the memory model.
     w.inst(op::CAPABILITY, &[CAP_SHADER]);
+    // The integer widths the module's types use beyond 32 bits need their own
+    // capability: `Int8` for an `i8`, `Int16` for an `i16`, `Float16` for an
+    // `f16`. The emitter's helper types (`dx.types.ResBind` and friends) use
+    // `i8`, so this is not rare. Without it spirv-val rejects the module and the
+    // driver may crash on it.
+    let mut cap_int8 = false;
+    let mut cap_int16 = false;
+    let mut cap_int64 = false;
+    let mut cap_float16 = false;
+    for def in module.types {
+        match def {
+            TypeDef::Int(8) => cap_int8 = true,
+            TypeDef::Int(16) => cap_int16 = true,
+            TypeDef::Int(64) => cap_int64 = true,
+            TypeDef::Half => cap_float16 = true,
+            _ => {}
+        }
+    }
+    if cap_int8 {
+        w.inst(op::CAPABILITY, &[CAP_INT8]);
+    }
+    if cap_int16 {
+        w.inst(op::CAPABILITY, &[CAP_INT16]);
+    }
+    if cap_int64 {
+        w.inst(op::CAPABILITY, &[CAP_INT64]);
+    }
+    if cap_float16 {
+        w.inst(op::CAPABILITY, &[CAP_FLOAT16]);
+    }
     w.inst(op::MEMORY_MODEL, &[ADDRESSING_LOGICAL, MEMORY_GLSL]);
 
-    // The entry point: `main`, with no interface variables yet (this writes the
-    // instruction half of a shader; the resource interface comes with the host
-    // binding model). `OpEntryPoint` takes the execution model, the function
-    // id, the name, and then its interface ids — none, for now.
+    // The entry point: `main`. SPIR-V 1.3's `OpEntryPoint` may only list
+    // Input/Output variables in its interface; descriptor variables (Uniform,
+    // StorageBuffer) are listed only from 1.4. This targets 1.3, so the
+    // interface is empty and the resources are reached through their binding,
+    // not the interface list.
     let name_words = string_words("main");
     // Word count includes the opcode word itself: opcode, model, function id,
     // then the name words.
@@ -351,10 +480,15 @@ pub(crate) fn write(
     }
 
     // Types.
+    let types_at = w.out.len();
     for (i, def) in module.types.iter().enumerate() {
         let id = type_ids[i];
         match def {
             TypeDef::Void => w.inst(op::TYPE_VOID, &[id]),
+            // A 1-bit integer is a boolean in SPIR-V: `OpTypeBool`, not
+            // `OpTypeInt 1`. Emitting `OpTypeInt 1` is invalid and made NVIDIA's
+            // compiler crash (spirv-val: "Invalid number of bits (1)").
+            TypeDef::Int(1) => w.inst(op::TYPE_BOOL, &[id]),
             TypeDef::Int(bits) => w.inst(op::TYPE_INT, &[id, *bits, 0]),
             TypeDef::Half => {
                 // A 16-bit float: `OpTypeFloat` width 16. Its use needs the
@@ -365,6 +499,14 @@ pub(crate) fn write(
             TypeDef::Float => w.inst(op::TYPE_FLOAT, &[id, 32]),
             TypeDef::Double => w.inst(op::TYPE_FLOAT, &[id, 64]),
             TypeDef::Ptr(pointee, space) => {
+                // A pointer to a function type is not a value SPIR-V has
+                // (functions are called, not pointed at); the DXIL module
+                // declares one for each `main`, and emitting it is invalid
+                // ("Invalid use of function type"). It is never referenced by a
+                // real instruction, so it is skipped and its id stays unused.
+                if matches!(module.types.get(pointee.0 as usize), Some(TypeDef::Func(..))) {
+                    continue;
+                }
                 // A logical pointer: storage class from the address space.
                 let class = storage_class(*space);
                 w.inst(op::TYPE_POINTER, &[id, class, type_ids[pointee.0 as usize]]);
@@ -395,6 +537,17 @@ pub(crate) fn write(
         let ty_id = type_ids[ty.0 as usize];
         match c {
             Const::Int(v) => {
+                // A 1-bit integer is a boolean constant: `OpConstantTrue` /
+                // `OpConstantFalse`, not `OpConstant` of an `OpTypeBool`.
+                if int_width(module, *ty) == 1 {
+                    let opcode = if *v != 0 {
+                        op::CONSTANT_TRUE
+                    } else {
+                        op::CONSTANT_FALSE
+                    };
+                    w.result(opcode, ty_id, id, &[]);
+                    continue;
+                }
                 // A 32-bit literal is one word; wider types are split.
                 let bits = int_width(module, *ty);
                 let words = int_literal(*v, bits);
@@ -421,6 +574,113 @@ pub(crate) fn write(
                 w.result(op::CONSTANT_COMPOSITE, ty_id, id, &r);
             }
         }
+    }
+
+    // ---- the resource interface -------------------------------------------
+    //
+    // The variables the handles name, each with the types it needs. This runs
+    // after the module's own types and constants because a resource's index
+    // type and array length are emitted here, and before the function because
+    // SPIR-V wants every global `OpVariable` ahead of the code that uses it.
+    //
+    // Only the root UAV path is written so far: a storage buffer that is a
+    // runtime array of `i32`, which is how the title reads and writes its
+    // buffers (raw dwords at computed offsets). The push-constant and root-CBV
+    // paths follow the same shape and are added once this one is proven on the
+    // device.
+    let mut res = Res::default();
+    // The module's boolean type, needed by any compare the body lowers (min/max
+    // become a compare and a select). Set whether or not the shader has a
+    // resource variable.
+    res.bool_ty = module
+        .types
+        .iter()
+        .position(|t| matches!(t, TypeDef::Int(1)))
+        .map(|i| type_ids[i]);
+    if !bindings.variables.is_empty() {
+        // The `i32` type: `module.types` almost always has one, but a shader
+        // that touches no integer could not, so it is made if missing.
+        let i32_id = match module
+            .types
+            .iter()
+            .position(|t| matches!(t, TypeDef::Int(32)))
+        {
+            Some(i) => type_ids[i],
+            None => {
+                let id = ids.take();
+                w.inst(op::TYPE_INT, &[id, 32, 1 /* signed */]);
+                id
+            }
+        };
+        res.i32 = i32_id;
+        // The constant `2`, for `at >> 2`. Only made if a storage buffer needs it.
+        let shift_two = {
+            let id = ids.take();
+            w.result(op::CONSTANT, i32_id, id, &[2]);
+            id
+        };
+        res.shift_two = Some(shift_two);
+        // The constant `0`, the struct-member index of every access chain.
+        let zero = {
+            let id = ids.take();
+            w.result(op::CONSTANT, i32_id, id, &[0]);
+            id
+        };
+        res.zero = Some(zero);
+
+        // Decorations go in the annotation section, which precedes every type
+        // and global. They are collected here and spliced in before the type
+        // section below (SPIR-V's logical layout requires it; interleaving them
+        // with types makes NVIDIA's compiler crash rather than reject).
+        let mut decos = Words::default();
+        for var in &bindings.variables {
+            match var.handle {
+                super::intrinsics::Handle::RootUav(_) => {
+                    // OpTypeRuntimeArray of i32, then a Block struct wrapping
+                    // it (a storage buffer's pointee is a struct with a runtime
+                    // array as its last member), then a StorageBuffer pointer.
+                    let arr = ids.take();
+                    w.inst(op::TYPE_RUNTIME_ARRAY, &[arr, i32_id]);
+                    decos.inst(op::DECORATE, &[arr, dec::ARRAY_STRIDE, 4]);
+                    let block = ids.take();
+                    w.inst(op::TYPE_STRUCT, &[block, arr]);
+                    decos.inst(op::DECORATE, &[block, dec::BLOCK]);
+                    decos.inst(op::MEMBER_DECORATE, &[block, 0, dec::OFFSET, 0]);
+                    let ptr = ids.take();
+                    w.inst(op::TYPE_POINTER, &[ptr, SC_STORAGE_BUFFER, block]);
+                    w.inst(op::VARIABLE, &[ptr, var.id, SC_STORAGE_BUFFER]);
+                    if let Some((set, binding)) = super::bindings::set_binding(var.handle) {
+                        decos.inst(op::DECORATE, &[var.id, dec::DESCRIPTOR_SET, set]);
+                        decos.inst(op::DECORATE, &[var.id, dec::BINDING, binding]);
+                    }
+                    // The i32 storage pointer an access chain into this buffer
+                    // yields. One per module is enough (they are all i32).
+                    if res.storage_i32_ptr.is_none() {
+                        let p = ids.take();
+                        w.inst(op::TYPE_POINTER, &[p, SC_STORAGE_BUFFER, i32_id]);
+                        res.storage_i32_ptr = Some(p);
+                    }
+                }
+                other => {
+                    return Err(Unwritable::Unsupported(match other {
+                        super::intrinsics::Handle::UserData => "push constants (not yet emitted)",
+                        super::intrinsics::Handle::RootCbv(_) => "root CBV (not yet emitted)",
+                        super::intrinsics::Handle::RootSrv(_) => "root SRV (not yet emitted)",
+                        _ => "resource (not yet emitted)",
+                    }));
+                }
+            }
+        }
+        // Splice the decorations in just before the types: find where the type
+        // section begins and insert. `types_at` was recorded before the loop.
+        let deco_words = decos.out;
+        let at = types_at;
+        // Grow the vector and shift the tail up by the decoration words.
+        w.out.reserve(deco_words.len());
+        let tail_len = w.out.len() - at;
+        w.out.resize(w.out.len() + deco_words.len(), 0);
+        w.out.copy_within(at..at + tail_len, at + deco_words.len());
+        w.out[at..at + deco_words.len()].copy_from_slice(&deco_words);
     }
 
     // ---- the function body ------------------------------------------------
@@ -482,7 +742,7 @@ pub(crate) fn write(
             let ty = type_ids[inst.ty.0 as usize];
             let id = inst_ids[i as usize];
             let operand = |v: V| value_id(module, v, &inst_ids, &const_ids, &type_ids);
-            emit_op(&mut w, module, inst, ty, id, &operand)?;
+            emit_op(&mut w, module, &mut ids, &res, inst, ty, id, &operand)?;
         }
 
         // A selection's merge comes before its terminator.
@@ -516,6 +776,8 @@ pub(crate) fn write(
 fn emit_op(
     w: &mut Words,
     module: &crate::emit::bitcode::View<'_>,
+    ids: &mut Ids,
+    res: &Res,
     inst: &crate::emit::bitcode::Inst,
     ty: Id,
     id: Id,
@@ -545,7 +807,9 @@ fn emit_op(
                 &[operand(*a), *idx],
             );
         }
-        Op::Call(_, _) => return Err(Unwritable::Intrinsic),
+        Op::Call(f, args) => {
+            emit_intrinsic(w, module, ids, res, *f, args, ty, id, operand)?;
+        }
         Op::Phi(_) => return Err(Unwritable::Unsupported("phi outside a block head")),
         Op::Gep(_, p, idx) => {
             // A `getelementptr` is an `OpAccessChain`: the base pointer and the
@@ -555,10 +819,10 @@ fn emit_op(
             w.result(op::ACCESS_CHAIN, ty, id, &r);
         }
         Op::Load(p) => {
-            w.result(op::LOAD, ty, id, &[operand(*p), 0, 0]);
+            w.result(op::LOAD, ty, id, &[operand(*p)]);
         }
         Op::Store(p, v) => {
-            w.inst(op::STORE, &[operand(*p), operand(*v), 0, 0]);
+            w.inst(op::STORE, &[operand(*p), operand(*v)]);
         }
         Op::AtomicRmw(_, _, _) => {
             return Err(Unwritable::Unsupported("atomic read-modify-write"));
@@ -570,8 +834,139 @@ fn emit_op(
     Ok(())
 }
 
-/// The SPIR-V opcode for a binary operation. Integer and float forms differ,
-/// so the instruction's type decides which one.
+/// Emits one `dx.op` intrinsic call as SPIR-V.
+///
+/// The emitter declares every intrinsic as `dx.op.<name>` and calls it with the
+/// DXIL opcode as its first operand, so `args[0]` is the opcode and `args[1..]`
+/// are the intrinsic's own operands. A handle operand is already resolved to the
+/// id of the `OpVariable` it names (pass 2b rewrote the handle instruction's id),
+/// so `operand(h)` here is the variable to read or write through.
+fn emit_intrinsic(
+    w: &mut Words,
+    module: &crate::emit::bitcode::View<'_>,
+    ids: &mut Ids,
+    res: &Res,
+    f: u32,
+    args: &[V],
+    _ty: Id,
+    _id: Id,
+    operand: &impl Fn(V) -> Id,
+) -> Result<(), Unwritable> {
+    let full = super::intrinsics::call_name(module, f);
+    let name = super::intrinsics::short_name(full);
+    let ops = &args[1..]; // args[0] is the opcode
+    match name {
+        // A handle is the variable itself: pass 2b already made the handle
+        // instruction's id the variable's id, so there is nothing to emit.
+        "createHandleFromBinding" | "createHandleFromHeap" | "annotateHandle" => Ok(()),
+
+        // The instruction intrinsics: `binary.<ty>(opcode, a, b)`. The DXIL
+        // opcode picks the SPIR-V opcode, and the instruction's result type
+        // decides the integer/float form.
+        "binary.i32" | "binary.f32" => {
+            let dxil = super::intrinsics::const_int(module, args[0])
+                .ok_or(Unwritable::Intrinsic)?;
+            let a = ops.first().copied().ok_or(Unwritable::Intrinsic)?;
+            let b = ops.get(1).copied().ok_or(Unwritable::Intrinsic)?;
+            let float = name == "binary.f32";
+            // Min and max have no core SPIR-V opcode (they are GLSL.std.450
+            // extended instructions), so they are lowered to a compare and a
+            // select, which needs no extra import.
+            if let Some((cmp, is_min)) = min_max(dxil, float) {
+                let bool_ty = res.bool_ty.ok_or(Unwritable::Intrinsic)?;
+                let pred = ids.take();
+                w.result(cmp, bool_ty, pred, &[operand(a), operand(b)]);
+                w.result(op::SELECT, _ty, _id, &[pred, operand(a), operand(b)]);
+                let _ = is_min;
+                return Ok(());
+            }
+            let opcode = binary_opcode(dxil, float).ok_or(Unwritable::Intrinsic)?;
+            w.result(opcode, _ty, _id, &[operand(a), operand(b)]);
+            Ok(())
+        }
+
+        // A raw buffer store: write the first data word at byte offset `at`.
+        // The variable is a Block struct wrapping a runtime array of i32, so the
+        // dword index is `at / 4` and the access chain is [var, 0, dword].
+        "rawBufferStore.i32" => {
+            let h = ops.first().copied().ok_or(Unwritable::Intrinsic)?;
+            let at = ops.get(1).copied().ok_or(Unwritable::Intrinsic)?;
+            let v = ops.get(3).copied().ok_or(Unwritable::Intrinsic)?;
+            let ptr = res.storage_i32_ptr.ok_or(Unwritable::Intrinsic)?;
+            let shift = res.shift_two.ok_or(Unwritable::Intrinsic)?;
+            let zero = res.zero.ok_or(Unwritable::Intrinsic)?;
+            // `at >> 2`, a fresh id per call.
+            let dword = ids.take();
+            w.result(op::SHIFT_RIGHT_ARITHMETIC, res.i32, dword, &[operand(at), shift]);
+            let chain = ids.take();
+            w.result(op::ACCESS_CHAIN, ptr, chain, &[operand(h), zero, dword]);
+            w.inst(op::STORE, &[chain, operand(v)]);
+            Ok(())
+        }
+
+        _ => Err(Unwritable::Intrinsic),
+    }
+}
+
+/// The type ids and helper constants an intrinsic needs, gathered once by the
+/// resource pass and threaded to every `emit_intrinsic` call.
+#[derive(Default, Clone, Copy)]
+struct Res {
+    /// The `i32` type.
+    i32: Id,
+    /// `OpTypePointer StorageBuffer i32`.
+    storage_i32_ptr: Option<Id>,
+    /// The `i32` constant `2`, the shift amount for a byteâ†’dword index.
+    shift_two: Option<Id>,
+    /// The `i32` constant `0`, the struct-member index an access chain starts
+    /// with (an `OpAccessChain` index is an id, never a literal â€” writing `0`
+    /// there is the "Id is 0" the validator rejects).
+    zero: Option<Id>,
+    /// The module's `OpTypeBool` id, the result type of a compare.
+    bool_ty: Option<Id>,
+}
+
+/// The SPIR-V opcode for a DXIL `binary` intrinsic, chosen by its DXIL opcode
+/// and whether the intrinsic is the float or integer form.
+///
+/// The DXIL opcodes are from the spec's `BinaryOpCode` table. Only the ones the
+/// emitter actually uses are mapped; an unmapped one is refused, never guessed.
+fn binary_opcode(dxil: i64, float: bool) -> Option<u32> {
+    Some(match (dxil, float) {
+        (0, false) => op::I_ADD,
+        (0, true) => op::F_ADD,
+        (2, false) => op::I_SUB,
+        (2, true) => op::F_SUB,
+        (4, false) => op::I_MUL,
+        (4, true) => op::F_MUL,
+        (6, false) => op::U_DIV,
+        (8, false) => op::S_DIV,
+        (7, true) => op::F_DIV,
+        (9, false) => op::U_MOD,
+        (11, false) => op::S_REM,
+        (12, _) => op::BITWISE_AND,
+        (13, _) => op::BITWISE_OR,
+        (14, _) => op::BITWISE_XOR,
+        (15, _) => op::SHIFT_LEFT,
+        (17, _) => op::SHIFT_RIGHT_LOGICAL,
+        (16, _) => op::SHIFT_RIGHT_ARITHMETIC,
+        _ => return None,
+    })
+}
+
+/// The compare and sense for a DXIL min/max intrinsic, which SPIR-V has no core
+/// opcode for. `Some((compare_opcode, is_min))`; the compare yields a bool that
+/// selects between the two operands.
+fn min_max(dxil: i64, float: bool) -> Option<(u32, bool)> {
+    Some(match (dxil, float) {
+        (40, false) => (op::S_LESS_THAN, true),
+        (41, false) => (op::S_GREATER_THAN, false),
+        (42, false) => (op::U_LESS_THAN, true),
+        (43, false) => (op::U_GREATER_THAN, false),
+        _ => return None,
+    })
+}
+
 fn bin_opcode(
     module: &crate::emit::bitcode::View<'_>,
     op: Bin,
@@ -896,6 +1291,71 @@ mod tests {
         assert_eq!(at, words.len(), "the walk ends exactly at the module's end");
         assert!(count > 0, "the module has instructions");
         println!("word counts: {count} instructions, {} words, walk ended cleanly", words.len());
+    }
+
+    /// The UAV-writing module walks cleanly: its instructions' word counts sum
+    /// exactly to the module length, and the bound is past every id it uses.
+    /// The validity check proper is `the_uav_module_is_valid_spirv`; this is the
+    /// cheaper structural walk that names a truncated instruction before the
+    /// validator does.
+    #[test]
+    fn the_uav_module_walks_cleanly() {
+        let bytes = super::super::uav_write_compute([1, 1, 1]);
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let bound = words[3];
+        let mut at = 5;
+        let mut count = 0;
+        while at < words.len() {
+            let w = words[at];
+            let len = (w >> 16) as usize;
+            assert!(len >= 1, "instruction at word {at} has length {len}");
+            assert!(
+                at + len <= words.len(),
+                "instruction at word {at} runs past the end"
+            );
+            at += len;
+            count += 1;
+        }
+        assert_eq!(at, words.len(), "the walk ends exactly at the module's end");
+        assert!(bound > 4, "the bound is past the header ids");
+        assert!(count > 10, "the module has a real body ({count} instructions)");
+    }
+
+    /// The UAV-writing module passes the real SPIR-V validator. This is the
+    /// check the driver's compiler makes; a violation is named here instead of
+    /// crashing the driver, which is what it did before this test existed.
+    #[test]
+    fn the_uav_module_is_valid_spirv() {
+        let bytes = super::super::uav_write_compute([1, 1, 1]);
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let validator = spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_3));
+        use spirv_tools::val::Validator;
+        match validator.validate(&words, None) {
+            Ok(()) => println!("spirv-val: the UAV module is valid"),
+            Err(e) => panic!("spirv-val rejected the UAV module: {e}"),
+        }
+    }
+
+    /// The declare-only module (a buffer, no body) is valid too.
+    #[test]
+    fn the_uav_declare_module_is_valid_spirv() {
+        let bytes = super::super::uav_declare_compute([1, 1, 1]);
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let validator = spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_3));
+        use spirv_tools::val::Validator;
+        match validator.validate(&words, None) {
+            Ok(()) => println!("spirv-val: the UAV-declare module is valid"),
+            Err(e) => panic!("spirv-val rejected the UAV-declare module: {e}"),
+        }
     }
 
     /// A refused program is refused here too, not written as an invalid module.

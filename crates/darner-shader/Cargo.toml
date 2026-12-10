@@ -32,3 +32,8 @@ diagnostics = []
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+# The real SPIR-V validator, so a malformed module is named by spirv-val in a
+# test instead of crashing the driver. Only a test dependency.
+spirv-tools = { version = "0.13", features = ["use-compiled-tools"] }
