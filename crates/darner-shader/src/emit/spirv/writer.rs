@@ -66,6 +66,17 @@ const VERSION: u32 = (1 << 16) | (3 << 8);
 const GENERATOR: u32 = 0;
 
 // Opcodes, from the SPIR-V specification's instruction table.
+//
+// Every number here was derived by assembling a probe with `spirv_tools` and
+// reading the word back, never recalled -- a recalled cast table was wrong by
+// 1-4 for weeks (`9537277`). Some entries are therefore present *before* the
+// code that uses them, and a few are the correct spelling of a case the
+// lowering does not currently emit (`S_MOD`, `IMAGE_QUERY_SIZE` for a storage
+// image's `getDimensions`, `NON_UNIFORM`). Keeping them is deliberate: the
+// verified value is the expensive part, and deleting it invites the next
+// person to guess it again. So the module allows dead code rather than
+// shedding the table.
+#[allow(dead_code)]
 mod op {
     pub const NOP: u32 = 0;
     pub const EXT_INST_IMPORT: u32 = 11;
@@ -297,6 +308,12 @@ const GROUP_OPERATION_EXCLUSIVE_SCAN: u32 = 2;
 const SCOPE_SUBGROUP: u32 = 3;
 
 // Decorations, from the SPIR-V specification's decoration table.
+//
+// As with the opcode table above: a verified number is the expensive part, so
+// entries the lowering does not emit yet (`BUILT_IN` for a built-in variable's
+// decoration, `NON_UNIFORM` for a non-uniform index) stay rather than inviting
+// a guess later.
+#[allow(dead_code)]
 mod dec {
     pub const BLOCK: u32 = 2;
     pub const BUFFER_BLOCK: u32 = 3;
@@ -369,24 +386,6 @@ impl Words {
         self.out.push(ty);
         self.out.push(id);
         self.out.extend_from_slice(operands);
-    }
-
-    /// Writes a string operand as NUL-terminated words.
-    fn string(&mut self, s: &str) {
-        let bytes = s.as_bytes();
-        let mut word = 0u32;
-        let mut shift = 0;
-        for &b in bytes {
-            word |= u32::from(b) << shift;
-            shift += 8;
-            if shift == 32 {
-                self.out.push(word);
-                word = 0;
-                shift = 0;
-            }
-        }
-        // Always terminate, even if the string ended on a word boundary.
-        self.out.push(word);
     }
 }
 
@@ -510,10 +509,10 @@ pub(crate) fn write(
     // the capability section, because the heap needs `RuntimeDescriptorArray`.
     let mut image_dims: Vec<(u32, bool)> = Vec::new();
     for &kind in heap_kinds.values() {
-        if let Some(dim) = super::intrinsics::image_dim(kind) {
-            if !image_dims.contains(&dim) {
-                image_dims.push(dim);
-            }
+        if let Some(dim) = super::intrinsics::image_dim(kind)
+            && !image_dims.contains(&dim)
+        {
+            image_dims.push(dim);
         }
     }
     // Whether any heap sample is a depth comparison. If so the heap's image type
@@ -973,8 +972,10 @@ pub(crate) fn write(
     // buffers (raw dwords at computed offsets). The push-constant and root-CBV
     // paths follow the same shape and are added once this one is proven on the
     // device.
-    let mut res = Res::default();
-    res.heap_kind_of = heap_kind_of;
+    let mut res = Res {
+        heap_kind_of,
+        ..Res::default()
+    };
     if let Stage::Compute { threads } = stage {
         res.local_size = threads;
     }
@@ -1143,7 +1144,7 @@ pub(crate) fn write(
         };
         res.four = Some(small(4));
         res.two = Some(small(2));
-        res.dword_offsets = (0..4).map(|k| small(k)).collect();
+        res.dword_offsets = (0..4).map(&mut small).collect();
         // The atomic scope `Device` is 1 and the semantics `Relaxed` is 0; the
         // latter is the same constant an access chain starts with.
         res.atomic_scope = Some(small(1));
@@ -1158,42 +1159,42 @@ pub(crate) fn write(
             // as an `OpTypeImage sampled=2` variable at its own binding. This
             // must come before the buffer arm because the handle is still a
             // `RootUav`, but the resource is a texture.
-            if let super::intrinsics::Handle::RootUav(slot) = var.handle {
-                if texture_uavs.contains(&slot) {
-                    // OpTypeImage <f32> 2D depth=0 arrayed=0 ms=0 sampled=2
-                    // format=Unknown(0) -- a storage image the shader writes. A
-                    // `textureStore.f32` shader has an f32 type; if it somehow
-                    // does not, fall back to the integer type rather than refuse.
-                    let sampled_ty = res.f32_ty.unwrap_or(i32_id);
-                    let img = ids.take();
-                    w.inst(op::TYPE_IMAGE, &[img, sampled_ty, op::DIM_2D, 0, 0, 0, 2, 0]);
-                    let ptr = ids.take();
-                    w.inst(op::TYPE_POINTER, &[ptr, SC_UNIFORM_CONSTANT, img]);
-                    w.inst(op::VARIABLE, &[ptr, var.id, SC_UNIFORM_CONSTANT]);
-                    if let Some((set, binding)) =
-                        super::bindings::set_binding_image(var.handle)
-                    {
-                        decos.inst(op::DECORATE, &[var.id, dec::DESCRIPTOR_SET, set]);
-                        decos.inst(op::DECORATE, &[var.id, dec::BINDING, binding]);
-                    }
-                    // The image type, so a later `textureStore` knows it.
-                    res.uav_image_ty = Some(img);
-                    res.uav_image_var.push((slot, var.id));
-                    // The coordinate (i32 vec2) and texel (f32 vec4) the store
-                    // constructs, if a sampler path has not already made them.
-                    if res.i32_vec2.is_none() {
-                        let i2 = ids.take();
-                        w.inst(op::TYPE_VECTOR, &[i2, i32_id, 2]);
-                        res.i32_vec2 = Some(i2);
-                    }
-                    if res.f32_vec4.is_none() {
-                        let fty = res.f32_ty.unwrap_or(i32_id);
-                        let v4 = ids.take();
-                        w.inst(op::TYPE_VECTOR, &[v4, fty, 4]);
-                        res.f32_vec4 = Some(v4);
-                    }
-                    continue;
+            if let super::intrinsics::Handle::RootUav(slot) = var.handle
+                && texture_uavs.contains(&slot)
+            {
+                // OpTypeImage <f32> 2D depth=0 arrayed=0 ms=0 sampled=2
+                // format=Unknown(0) -- a storage image the shader writes. A
+                // `textureStore.f32` shader has an f32 type; if it somehow
+                // does not, fall back to the integer type rather than refuse.
+                let sampled_ty = res.f32_ty.unwrap_or(i32_id);
+                let img = ids.take();
+                w.inst(op::TYPE_IMAGE, &[img, sampled_ty, op::DIM_2D, 0, 0, 0, 2, 0]);
+                let ptr = ids.take();
+                w.inst(op::TYPE_POINTER, &[ptr, SC_UNIFORM_CONSTANT, img]);
+                w.inst(op::VARIABLE, &[ptr, var.id, SC_UNIFORM_CONSTANT]);
+                if let Some((set, binding)) =
+                    super::bindings::set_binding_image(var.handle)
+                {
+                    decos.inst(op::DECORATE, &[var.id, dec::DESCRIPTOR_SET, set]);
+                    decos.inst(op::DECORATE, &[var.id, dec::BINDING, binding]);
                 }
+                // The image type, so a later `textureStore` knows it.
+                res.uav_image_ty = Some(img);
+                res.uav_image_var.push((slot, var.id));
+                // The coordinate (i32 vec2) and texel (f32 vec4) the store
+                // constructs, if a sampler path has not already made them.
+                if res.i32_vec2.is_none() {
+                    let i2 = ids.take();
+                    w.inst(op::TYPE_VECTOR, &[i2, i32_id, 2]);
+                    res.i32_vec2 = Some(i2);
+                }
+                if res.f32_vec4.is_none() {
+                    let fty = res.f32_ty.unwrap_or(i32_id);
+                    let v4 = ids.take();
+                    w.inst(op::TYPE_VECTOR, &[v4, fty, 4]);
+                    res.f32_vec4 = Some(v4);
+                }
+                continue;
             }
             match var.handle {
                 super::intrinsics::Handle::RootUav(_) | super::intrinsics::Handle::RootSrv(_) => {
@@ -1500,10 +1501,10 @@ pub(crate) fn write(
         }
 
         // A selection's merge comes before its terminator.
-        if node.merge.is_some() && node.continue_at.is_none() {
-            if let Some(merge) = node.merge {
-                w.inst(op::SELECTION_MERGE, &[block_ids[merge], 0]);
-            }
+        if node.continue_at.is_none()
+            && let Some(merge) = node.merge
+        {
+            w.inst(op::SELECTION_MERGE, &[block_ids[merge], 0]);
         }
 
         // The terminator.
@@ -1527,6 +1528,11 @@ pub(crate) fn write(
 }
 
 /// Emits one `Op` as a SPIR-V instruction.
+// The parameters are the pieces of emitter state an instruction needs
+// (writer, module, ids, result, decorations); bundling them into a struct
+// would add a layer to the emitter's hot path without making a call site
+// clearer, since every caller already holds them separately.
+#[allow(clippy::too_many_arguments)]
 fn emit_op(
     w: &mut Words,
     module: &crate::emit::bitcode::View<'_>,
@@ -1595,6 +1601,7 @@ fn emit_op(
 /// are the intrinsic's own operands. A handle operand is already resolved to the
 /// id of the `OpVariable` it names (pass 2b rewrote the handle instruction's id),
 /// so `operand(h)` here is the variable to read or write through.
+#[allow(clippy::too_many_arguments)]
 fn emit_intrinsic(
     w: &mut Words,
     module: &crate::emit::bitcode::View<'_>,
@@ -2448,6 +2455,11 @@ fn emit_intrinsic(
                 31 => {
                     w.result(op::BIT_COUNT, _ty, _id, &[operand(a)]);
                 }
+                // 32/33/34 are FirstbitLo/FirstbitHi/FirstbitSHi. Spelled as
+                // three values, not `32..=34`, so the names below stay the
+                // obvious ones; a range reads as "any of a run" and these are
+                // three distinct opcodes.
+                #[allow(clippy::manual_range_patterns)]
                 32 | 33 | 34 => {
                     let inst = match dxil {
                         32 => GLSL_FIND_ILSB,
@@ -2920,6 +2932,12 @@ impl Res {
 /// unary op.
 fn glsl_unary(dxil: i64) -> Option<u32> {
     // GLSL.std.450 instruction numbers, assembler-derived.
+    //
+    // `GLSL_ROUND` (1) is deliberately not mapped: D3D's `round` is
+    // round-half-to-even, which is `GLSL_ROUND_EVEN` (2). Mapping `round` to
+    // instruction 1 would look right and be wrong on every exact .5. The value
+    // is kept so the distinction is visible rather than a missing case.
+    #[allow(dead_code)]
     const GLSL_ROUND: u32 = 1;
     const GLSL_ROUND_EVEN: u32 = 2;
     const GLSL_TRUNC: u32 = 3;

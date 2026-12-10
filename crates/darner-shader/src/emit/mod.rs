@@ -1012,10 +1012,7 @@ fn emit_program(
             _ => None,
         };
         match stage {
-            Some(stage) => match spirv::translate_module(&l.module, p, stage) {
-                Ok(bytes) => bytes,
-                Err(_why) => Vec::new(),
-            },
+            Some(stage) => spirv::translate_module(&l.module, p, stage).unwrap_or_default(),
             None => Vec::new(),
         }
     };

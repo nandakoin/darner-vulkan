@@ -128,6 +128,11 @@ pub(crate) fn call_name<'a>(view: &'a crate::emit::bitcode::View<'_>, f: u32) ->
 /// Whether `op` is a call to a `dx.op` intrinsic (as opposed to the writer's
 /// own `main`). The emitter names every intrinsic `dx.op.<name>`
 /// (`shader.rs`'s `op()`), so the prefix is the whole test.
+///
+/// Not called yet: the writer currently dispatches on the exact name it is
+/// handed. Kept because it is the predicate that says what an intrinsic *is*,
+/// which is the thing a reader of this module wants stated.
+#[allow(dead_code)]
 pub(crate) fn is_intrinsic(view: &crate::emit::bitcode::View<'_>, op: &Op) -> bool {
     matches!(op, Op::Call(f, _) if call_name(view, *f).starts_with("dx.op."))
 }

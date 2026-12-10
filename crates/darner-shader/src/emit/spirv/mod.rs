@@ -118,6 +118,7 @@ pub(crate) fn translate_module(
 /// the "real lowered CFG" `MSG-...-1550` names as the untested residue, minus
 /// the lowering itself (which needs a container). The module is built through
 /// the same `shader::Shader` front end a real shader uses.
+#[cfg(test)]
 pub(crate) fn diamond_control_flow_compute(threads: [u32; 3]) -> Vec<u8> {
     use crate::emit::bitcode::{Attr, Module, Term};
     use crate::emit::spirv::writer::Stage;

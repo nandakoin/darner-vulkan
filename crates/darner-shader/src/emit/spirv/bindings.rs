@@ -39,12 +39,17 @@
 use std::collections::BTreeMap;
 
 use super::intrinsics::{decode_binding, Handle};
-use crate::emit::bitcode::{Op, V};
+use crate::emit::bitcode::Op;
 
 /// One declared resource variable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The value a `createHandleFromBinding` result is written as: the id of the
+/// variable it names. A handle is not a value in SPIR-V — it is the memory the
+/// following intrinsic reads through — so the intrinsic that consumes a handle
+/// uses the variable's id directly as its base pointer. That is why the callers
+/// below write `V::Inst(var.id)` rather than going through a helper.
 pub(crate) struct Variable {
-    /// The SPIR-V id of the `OpVariable`.
+    /// The SPIR-V id of the `OpVariable`. A handle names this id directly.
     pub(crate) id: u32,
     /// The id of its pointer type.
     pub(crate) ptr_ty: u32,
@@ -124,12 +129,4 @@ pub(crate) fn set_binding_image(handle: Handle) -> Option<(u32, u32)> {
         Handle::RootUav(i) => Some((SET_ROOTS, ROOT_UAV_IMAGE_BASE + i)),
         _ => set_binding(handle),
     }
-}
-
-/// The value a `createHandleFromBinding` result is written as: the id of the
-/// variable it names. A handle is not a value in SPIR-V — it is the memory the
-/// following intrinsic reads through — so this is the variable's id, and the
-/// intrinsic that consumes the handle uses it as the base pointer.
-pub(crate) fn handle_of(var: &Variable) -> V {
-    V::Inst(var.id)
 }

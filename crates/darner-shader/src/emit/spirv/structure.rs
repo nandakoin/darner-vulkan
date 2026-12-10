@@ -217,10 +217,10 @@ pub(crate) fn structure(program: &Program) -> Flow {
 fn check_order(order: &[usize], nodes: &[Node], _n: usize) -> Option<usize> {
     let placed: std::collections::HashSet<usize> = order.iter().copied().collect();
     for node in nodes.iter() {
-        if let Some(merge) = node.merge {
-            if !placed.contains(&merge) {
-                return Some(merge);
-            }
+        if let Some(merge) = node.merge
+            && !placed.contains(&merge)
+        {
+            return Some(merge);
         }
     }
     None
@@ -522,6 +522,12 @@ impl Analysis {
     }
 
     /// Whether `from` reaches `to` without passing through `avoid`.
+    ///
+    /// Not called by the current structuring pass, which asks the question the
+    /// other way round (`Flow` records merges and continue targets directly).
+    /// Kept because it states the dominance property the pass relies on, and a
+    /// reader checking "is this merge really a merge" wants exactly this.
+    #[allow(dead_code)]
     fn reaches_without_passing(&self, from: usize, to: usize, avoid: usize) -> bool {
         if from == to {
             return true;
