@@ -240,6 +240,17 @@ pub(crate) fn title_name(this: This) -> Option<String> {
 /// The object methods' name setter: names reach our log, and the host copy
 /// made after it where host objects are named.
 pub(crate) extern "system" fn set_name(this: This, name: *const u16) -> HRESULT {
+    // Nothing wants the name: skip the UTF-16 scan and the String (v10
+    // S2.10 #1765c — the title names its objects thousands of times per
+    // frame; a release build caps logging at info, so with host naming
+    // off the conversion was pure waste, 70.3x in the upstream bench).
+    // When either wants the name — host naming, or this trace line
+    // filtered in — the code below runs as before.
+    if !crate::host::names_on()
+        && !tracing::enabled!(target: module_path!(), tracing::Level::TRACE)
+    {
+        return S_OK;
+    }
     let name = if name.is_null() {
         String::new()
     } else {
