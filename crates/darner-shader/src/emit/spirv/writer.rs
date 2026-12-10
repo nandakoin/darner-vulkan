@@ -103,6 +103,14 @@ mod op {
     pub const IMAGE_GATHER: u32 = 96;
     /// `OpImageFetch`: one texel read at an integer coordinate (a `textureLoad`).
     pub const IMAGE_FETCH: u32 = 95;
+    /// `OpGroupNonUniformAny`: true if any active lane's predicate is true.
+    pub const GROUP_NON_UNIFORM_ANY: u32 = 334;
+    /// `OpGroupNonUniformAll`: true if every active lane's predicate is true.
+    pub const GROUP_NON_UNIFORM_ALL: u32 = 335;
+    /// `OpGroupNonUniformBroadcast`: the value one named lane holds.
+    pub const GROUP_NON_UNIFORM_BROADCAST: u32 = 337;
+    /// `OpGroupNonUniformBroadcastFirst`: the value the first active lane holds.
+    pub const GROUP_NON_UNIFORM_BROADCAST_FIRST: u32 = 338;
     pub const DECORATE: u32 = 71;
     pub const MEMBER_DECORATE: u32 = 72;
     pub const VARIABLE: u32 = 59;
@@ -202,6 +210,17 @@ const CAP_FLOAT16: u32 = 9;
 /// actually emitted, since declaring a capability the module does not use is a
 /// validation warning.
 const CAP_RUNTIME_DESCRIPTOR_ARRAY: u32 = 5302;
+/// `GroupNonUniform`: the base capability for the `OpGroupNonUniform*` wave
+/// intrinsics (a subgroup-wide operation).
+const CAP_GROUP_NON_UNIFORM: u32 = 61;
+/// `GroupNonUniformVote`: `OpGroupNonUniformAny` / `OpGroupNonUniformAll`.
+const CAP_GROUP_NON_UNIFORM_VOTE: u32 = 62;
+/// `GroupNonUniformBallot`: `OpGroupNonUniformBroadcast` /
+/// `OpGroupNonUniformBroadcastFirst` (a lane reading another lane's value).
+const CAP_GROUP_NON_UNIFORM_BALLOT: u32 = 64;
+/// The `Scope` operand value `Subgroup` (3), the scope every wave intrinsic
+/// operates at.
+const SCOPE_SUBGROUP: u32 = 3;
 
 // Decorations, from the SPIR-V specification's decoration table.
 mod dec {
@@ -521,6 +540,36 @@ pub(crate) fn write(
     if cap_float16 {
         w.inst(op::CAPABILITY, &[CAP_FLOAT16]);
     }
+    // The wave intrinsics (`OpGroupNonUniform*`) need `GroupNonUniform` plus a
+    // family capability: a vote (`Any`/`All`) needs `GroupNonUniformVote`, a
+    // broadcast needs `GroupNonUniformBallot`. Scanned from the calls the
+    // lowering emitted so a shader that never votes or broadcasts declares
+    // neither.
+    let mut wave_vote = false;
+    let mut wave_ballot = false;
+    for inst in module.insts {
+        if let crate::emit::bitcode::Op::Call(f, _) = &inst.op {
+            let name = super::intrinsics::short_name(super::intrinsics::call_name(module, *f));
+            if name.starts_with("waveAnyTrue") || name.starts_with("waveAllTrue") {
+                wave_vote = true;
+            }
+            if name.starts_with("waveReadLaneFirst")
+                || name.starts_with("waveReadLaneAt")
+                || name.starts_with("quadReadLaneAt")
+            {
+                wave_ballot = true;
+            }
+        }
+    }
+    if wave_vote || wave_ballot {
+        w.inst(op::CAPABILITY, &[CAP_GROUP_NON_UNIFORM]);
+    }
+    if wave_vote {
+        w.inst(op::CAPABILITY, &[CAP_GROUP_NON_UNIFORM_VOTE]);
+    }
+    if wave_ballot {
+        w.inst(op::CAPABILITY, &[CAP_GROUP_NON_UNIFORM_BALLOT]);
+    }
     // The image heap is a runtime array of descriptors, which needs
     // `RuntimeDescriptorArray` (a Vulkan 1.2 / `VK_EXT_descriptor_indexing`
     // capability). Declared only when the shader samples through the heap. The
@@ -685,6 +734,16 @@ pub(crate) fn write(
     // device.
     let mut res = Res::default();
     res.heap_kind_of = heap_kind_of;
+    // A wave intrinsic's `Scope` operand is the constant `Subgroup` (3). It is
+    // declared here, after every type and before the body, only when the shader
+    // votes or broadcasts: a constant inside a function body is invalid, and it
+    // reuses the module's `i32` type (a second `OpTypeInt 32` is a duplicate
+    // declaration, which SPIR-V forbids).
+    if wave_vote || wave_ballot {
+        let scope = ids.take();
+        w.result(op::CONSTANT, i32_ty, scope, &[SCOPE_SUBGROUP]);
+        res.wave_scope = Some(scope);
+    }
     // The module's boolean type, needed by any compare the body lowers (min/max
     // become a compare and a select). Set whether or not the shader has a
     // resource variable.
@@ -1444,6 +1503,49 @@ fn emit_intrinsic(
             Ok(())
         }
 
+        // A subgroup vote: `waveAnyTrue(bit)` / `waveAllTrue(bit)`. The argument
+        // and the result are both booleans, so each maps straight to
+        // `OpGroupNonUniformAny` / `OpGroupNonUniformAll` at `Subgroup` scope.
+        "waveAnyTrue" => {
+            let scope = res.wave_scope.ok_or(Unwritable::Intrinsic)?;
+            let bit = ops.first().copied().ok_or(Unwritable::Intrinsic)?;
+            w.result(op::GROUP_NON_UNIFORM_ANY, _ty, _id, &[scope, operand(bit)]);
+            Ok(())
+        }
+        "waveAllTrue" => {
+            let scope = res.wave_scope.ok_or(Unwritable::Intrinsic)?;
+            let bit = ops.first().copied().ok_or(Unwritable::Intrinsic)?;
+            w.result(op::GROUP_NON_UNIFORM_ALL, _ty, _id, &[scope, operand(bit)]);
+            Ok(())
+        }
+        // A lane reading another lane's value:
+        // `waveReadLaneFirst(v)` -> `OpGroupNonUniformBroadcastFirst`, and
+        // `waveReadLaneAt(v, lane)` -> `OpGroupNonUniformBroadcast`. The lane is
+        // an unsigned id, but the value it reads is the operand's own type.
+        "waveReadLaneFirst.i32" | "waveReadLaneFirst.f32" | "quadReadLaneAt.i32" => {
+            let scope = res.wave_scope.ok_or(Unwritable::Intrinsic)?;
+            let value = ops.first().copied().ok_or(Unwritable::Intrinsic)?;
+            w.result(
+                op::GROUP_NON_UNIFORM_BROADCAST_FIRST,
+                _ty,
+                _id,
+                &[scope, operand(value)],
+            );
+            Ok(())
+        }
+        "waveReadLaneAt.i32" => {
+            let scope = res.wave_scope.ok_or(Unwritable::Intrinsic)?;
+            let value = ops.first().copied().ok_or(Unwritable::Intrinsic)?;
+            let lane = ops.get(1).copied().ok_or(Unwritable::Intrinsic)?;
+            w.result(
+                op::GROUP_NON_UNIFORM_BROADCAST,
+                _ty,
+                _id,
+                &[scope, operand(value), operand(lane)],
+            );
+            Ok(())
+        }
+
         // A raw buffer load: `rawBufferLoad.f32(handle, at, undef, mask, align)`
         // reads the dwords at byte offset `at` and returns them as the 5-field
         // result struct (f32, f32, f32, f32, i32). Only element 0 is usually
@@ -1620,6 +1722,9 @@ struct Res {
     i32_vec3: Option<Id>,
     /// The `f32` constant `0`, the explicit LOD of a compute-stage sample.
     f32_zero: Option<Id>,
+    /// The `u32` constant `Subgroup` (3), the `Scope` operand of every wave
+    /// intrinsic.
+    wave_scope: Option<Id>,
     /// The resource kind of each descriptor-heap handle, keyed by its result
     /// id (see `intrinsics::heap_kinds`). `createHandleFromHeap` reads the image
     /// heap when the kind is a texture, the buffer heap otherwise.
@@ -2215,6 +2320,40 @@ mod tests {
         match validator.validate(&words, None) {
             Ok(()) => println!("spirv-val: the texture_load3d module is valid"),
             Err(e) => panic!("spirv-val rejected the texture_load3d module: {e}"),
+        }
+    }
+
+    /// The wave-vote module is valid SPIR-V: `OpGroupNonUniformAny` at
+    /// `Subgroup` scope with the `GroupNonUniformVote` capability.
+    #[test]
+    fn the_wave_vote_module_is_valid_spirv() {
+        let bytes = super::super::wave_vote_to_uav_compute([1, 1, 1]);
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let validator = spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_3));
+        use spirv_tools::val::Validator;
+        match validator.validate(&words, None) {
+            Ok(()) => println!("spirv-val: the wave-vote module is valid"),
+            Err(e) => panic!("spirv-val rejected the wave-vote module: {e}"),
+        }
+    }
+
+    /// The wave-broadcast module is valid SPIR-V:
+    /// `OpGroupNonUniformBroadcastFirst` with `GroupNonUniformBallot`.
+    #[test]
+    fn the_wave_read_first_module_is_valid_spirv() {
+        let bytes = super::super::wave_read_first_to_uav_compute([1, 1, 1]);
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let validator = spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_3));
+        use spirv_tools::val::Validator;
+        match validator.validate(&words, None) {
+            Ok(()) => println!("spirv-val: the wave-read-first module is valid"),
+            Err(e) => panic!("spirv-val rejected the wave-read-first module: {e}"),
         }
     }
 
