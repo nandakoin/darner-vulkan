@@ -50,6 +50,7 @@
 //! `super::barriers`; the actual contents come from copies the port records.
 
 use ash::vk;
+use ash::vk::Handle;
 
 use super::device::Runtime;
 use super::format;
@@ -440,6 +441,38 @@ pub(crate) fn address_of(resource: Resource) -> Option<u64> {
         Resource::Buffer { address, .. } if address != 0 => Some(address),
         _ => None,
     }
+}
+
+/// The guest address range a created buffer occupies, ready for
+/// [`Addresses::add`](super::addresses::Addresses::add).
+///
+/// This is the **one place** that decides what "the buffer's guest address" is,
+/// so the address a title is handed and the address the interval map resolves
+/// cannot disagree. A title asking for `GetGPUVirtualAddress` gets
+/// [`address_of`]; the map records the same number, and the size the buffer was
+/// made with.
+///
+/// `None` for an image (no address), for a buffer made without one, and for a
+/// zero-sized buffer — a zero-sized range cannot be resolved to anything and
+/// would be a hole in the map rather than an entry in it.
+pub(crate) fn guest_range(resource: Resource, desc: &Desc) -> Option<super::addresses::Entry> {
+    let host = address_of(resource)?;
+    let size = desc.width;
+    if size == 0 {
+        return None;
+    }
+    Some(super::addresses::Entry {
+        // The title's address and the map's key are the same number by
+        // construction: the host does not invent a guest address, it records
+        // the one it handed out.
+        guest: host,
+        host,
+        size,
+        buffer: match resource {
+            Resource::Buffer { buffer, .. } => buffer.as_raw(),
+            Resource::Image { .. } => return None,
+        },
+    })
 }
 
 /// Uploads `bytes` into `image`, transitioning it from `UNDEFINED` to
@@ -989,5 +1022,102 @@ mod tests {
             destroy(runtime, &allocator, resource, slot);
             allocator.destroy(runtime);
         }
+    }
+
+    /// A created buffer's guest range goes into the interval map and resolves
+    /// back to the same address — the round trip root descriptors depend on.
+    ///
+    /// No device: a `Resource` is a pair of numbers, so the mapping can be
+    /// proved without a card, which is the whole reason the map was built
+    /// separately from the resource path.
+    #[test]
+    fn a_buffers_guest_range_resolves_back_to_its_address() {
+        use super::super::addresses::Addresses;
+
+        let resource = Resource::Buffer {
+            buffer: vk::Buffer::from_raw(0x1234),
+            address: 0x7fff_0000_1000,
+        };
+        let desc = Desc {
+            dimension: super::super::resource::DIMENSION_BUFFER,
+            alignment: 0,
+            width: 4_096,
+            height: 1,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 0,
+            sample_count: 1,
+            flags: 0,
+        };
+        let entry = guest_range(resource, &desc).expect("a buffer with an address has a range");
+        // The title's address and the map's key are the same number.
+        assert_eq!(entry.guest, 0x7fff_0000_1000);
+        assert_eq!(entry.host, 0x7fff_0000_1000);
+        assert_eq!(entry.size, 4_096);
+        assert_eq!(entry.buffer, 0x1234);
+
+        let mut addresses = Addresses::new();
+        assert!(addresses.add(entry), "the range must go in");
+
+        // Every byte inside resolves, the first byte past the end does not.
+        assert_eq!(addresses.resolve(0x7fff_0000_1000), Ok(0x7fff_0000_1000));
+        assert_eq!(addresses.resolve(0x7fff_0000_1fff), Ok(0x7fff_0000_1fff));
+        assert!(
+            addresses.resolve(0x7fff_0000_2000).is_err(),
+            "one byte past the end is not in the buffer"
+        );
+        // A span that fits resolves; one that runs off the end is refused with
+        // a reason naming the address, rather than reading past the buffer.
+        assert!(addresses.resolve_span(0x7fff_0000_1fff, 1).is_ok());
+        let over = addresses
+            .resolve_span(0x7fff_0000_1fff, 2)
+            .expect_err("two bytes from the last one runs off the end");
+        assert!(over.reason().contains("0x7fff00001fff"), "{}", over.reason());
+    }
+
+    /// An image, a buffer with no address, and a zero-sized buffer all have no
+    /// guest range. Recording any of them would put a hole in the map that
+    /// resolves to nothing, which is worse than not recording it.
+    #[test]
+    fn what_has_no_guest_address_has_no_range() {
+        let image = Resource::Image {
+            image: vk::Image::from_raw(0x9),
+            format: vk::Format::R8G8B8A8_UNORM,
+        };
+        let buffer_without_address = Resource::Buffer {
+            buffer: vk::Buffer::from_raw(0x10),
+            address: 0,
+        };
+        let addressed = Resource::Buffer {
+            buffer: vk::Buffer::from_raw(0x11),
+            address: 0x5000,
+        };
+        let sized = Desc {
+            dimension: super::super::resource::DIMENSION_BUFFER,
+            alignment: 0,
+            width: 256,
+            height: 1,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 0,
+            sample_count: 1,
+            flags: 0,
+        };
+        let zero = Desc { width: 0, ..sized };
+
+        assert!(guest_range(image, &sized).is_none(), "an image has no address");
+        assert!(
+            guest_range(buffer_without_address, &sized).is_none(),
+            "a buffer made without an address has none to record"
+        );
+        assert!(
+            guest_range(addressed, &zero).is_none(),
+            "a zero-sized range is a hole, not an entry"
+        );
+        // And the one that should work does.
+        assert_eq!(
+            guest_range(addressed, &sized).map(|e| (e.guest, e.size)),
+            Some((0x5000, 256))
+        );
     }
 }
