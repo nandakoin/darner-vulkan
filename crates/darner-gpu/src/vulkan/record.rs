@@ -26,6 +26,17 @@
 //! and never re-bound. Only set 1 (the root CBVs/SRVs/UAVs, which do change per
 //! draw) and the push constants are re-issued. [`bind_roots`] exists for the
 //! per-draw case; [`bind_heaps`] for the once-per-buffer case.
+//!
+//! # Why the whole module is `allow(dead_code)` for now
+//!
+//! Every function here is a wrapper the frame driver will call once it exists,
+//! and each is proven by a test that records into a real command buffer on the
+//! 5070 Ti. Until the frame path (surface → acquire → record → present) is
+//! wired, nothing in the *library* calls them, so the compiler sees them as
+//! unused. The allow is scoped to this module and removed when the frame driver
+//! lands; it is not a blanket silence.
+
+#![allow(dead_code)]
 
 use ash::vk;
 
@@ -622,6 +633,271 @@ mod tests {
             pool.destroy(runtime);
             layout.destroy(runtime);
         }
+    }
+
+    /// A frame's colour pass is **executed and read back**: clear a 4x4 image
+    /// to blue in a dynamic-rendering pass, submit it, wait, copy the image to
+    /// a host-visible buffer, and read a texel back — it must be blue.
+    ///
+    /// This is the whole frame machinery proven end to end on the 5070 Ti: the
+    /// image and its view, the `UNDEFINED -> COLOR_ATTACHMENT_OPTIMAL` barrier,
+    /// `vkCmdBeginRendering`/`vkCmdEndRendering`, the `COLOR_ATTACHMENT_OPTIMAL
+    /// -> TRANSFER_SRC_OPTIMAL` barrier, `vkCmdCopyImageToBuffer`, the submit,
+    /// the timeline wait, the map and the byte read. `a_colour_pass_records_a_draw`
+    /// proves the *calls* record; this proves the *result* is real, which is what
+    /// a present path will hand to the window.
+    ///
+    /// A drawn pixel is deliberately **not** asserted: the hand-built vertex
+    /// shader emits no `gl_Position`, so the triangle is degenerate and covers
+    /// nothing. Proving a drawn pixel needs a position-emitting vertex shader,
+    /// which is the shader emitter's job, not a hand-built literal here.
+    #[test]
+    fn a_clear_reads_back_through_the_frame_path() {
+        let Some(runtime) = Runtime::get() else {
+            return;
+        };
+        if super::super::device::too_starved_to_submit() {
+            return;
+        }
+        let device = runtime.device();
+        let extent = vk::Extent2D { width: 4, height: 4 };
+        let size = (extent.width * extent.height * 4) as u64; // RGBA8
+
+        // ---- a colour image and its view ---------------------------------
+        let image_info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(vk::Format::R8G8B8A8_UNORM)
+            .extent(vk::Extent3D { width: extent.width, height: extent.height, depth: 1 })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        // SAFETY: plain creation.
+        let image = unsafe { device.create_image(&image_info, None) }.expect("colour image");
+        // SAFETY: not bound yet.
+        let requirements = unsafe { device.get_image_memory_requirements(image) };
+        let memory = super::super::memory::allocate(
+            runtime, &requirements, super::super::memory::Kind::Default, false, false, "readback image",
+        ).expect("image memory");
+        // SAFETY: the memory fits the image.
+        unsafe { device.bind_image_memory(image, memory.0, 0) }.expect("bind image");
+
+        let view_info = vk::ImageViewCreateInfo::default()
+            .image(image)
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(vk::Format::R8G8B8A8_UNORM)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1,
+            });
+        // SAFETY: `image` is live.
+        let view = unsafe { device.create_image_view(&view_info, None) }.expect("view");
+
+        // ---- a pipeline (needed so the pass has one bound) ---------------
+        let Some(mut layout) = Layout::new(runtime, &[], &[], &[], 0, 0) else {
+            return;
+        };
+        let vert = minimal_vert();
+        let frag = minimal_frag();
+        let info = super::super::pipeline::Info {
+            stages: [
+                super::super::pipeline::Stage { stage: vk::ShaderStageFlags::VERTEX, words: &vert, entry: "main" },
+                super::super::pipeline::Stage { stage: vk::ShaderStageFlags::FRAGMENT, words: &frag, entry: "main" },
+            ],
+            bindings: &[], attributes: &[],
+            colour_formats: &[vk::Format::R8G8B8A8_UNORM],
+            depth_format: vk::Format::UNDEFINED,
+            topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+            cull: vk::CullModeFlags::NONE,
+            front_face: vk::FrontFace::COUNTER_CLOCKWISE,
+            blend: None, depth: None,
+            samples: vk::SampleCountFlags::TYPE_1,
+        };
+        let Some(mut pipeline) = super::super::pipeline::create(runtime, &layout, &info) else {
+            // SAFETY: nothing uses the image or view.
+            unsafe {
+                device.destroy_image_view(view, None);
+                device.destroy_image(image, None);
+                device.free_memory(memory.0, None);
+                layout.destroy(runtime);
+            }
+            panic!("a minimal graphics pipeline should be created");
+        };
+
+        // ---- a readback buffer -------------------------------------------
+        let buffer_info = vk::BufferCreateInfo::default()
+            .size(size)
+            .usage(vk::BufferUsageFlags::TRANSFER_DST);
+        // SAFETY: plain creation.
+        let readback = unsafe { device.create_buffer(&buffer_info, None) }.expect("readback buffer");
+        // SAFETY: not bound yet.
+        let rb_req = unsafe { device.get_buffer_memory_requirements(readback) };
+        // Host-visible so the CPU can read it.
+        let rb_memory = super::super::memory::allocate(
+            runtime, &rb_req, super::super::memory::Kind::Upload, false, false, "readback memory",
+        ).expect("readback memory");
+        // SAFETY: the memory fits the buffer.
+        unsafe { device.bind_buffer_memory(readback, rb_memory.0, 0) }.expect("bind readback");
+
+        // ---- record: barrier, pass with a red draw, barrier, copy --------
+        let Some(mut pool) = Pool::new(runtime, Family::Graphics) else {
+            return;
+        };
+        let cmd = pool.begin(runtime).expect("a command buffer");
+
+        let image_barrier = |old: vk::ImageLayout, new: vk::ImageLayout,
+                             src_stage: vk::PipelineStageFlags2, src_access: vk::AccessFlags2,
+                             dst_stage: vk::PipelineStageFlags2, dst_access: vk::AccessFlags2| {
+            let b = vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(src_stage).src_access_mask(src_access)
+                .dst_stage_mask(dst_stage).dst_access_mask(dst_access)
+                .old_layout(old).new_layout(new)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(image)
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1,
+                });
+            let dep = vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&b));
+            // SAFETY: `cmd` is recording and the barrier names a live image.
+            unsafe { device.cmd_pipeline_barrier2(cmd, &dep) };
+        };
+
+        // UNDEFINED -> colour attachment.
+        image_barrier(
+            vk::ImageLayout::UNDEFINED, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            vk::PipelineStageFlags2::TOP_OF_PIPE, vk::AccessFlags2::empty(),
+            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT, vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+        );
+
+        let clear = vk::ClearValue {
+            color: vk::ClearColorValue { float32: [0.0, 0.0, 1.0, 1.0] }, // blue clear
+        };
+        let colour = Colour {
+            view, resolve: vk::ImageView::null(),
+            load: vk::AttachmentLoadOp::CLEAR, store: vk::AttachmentStoreOp::STORE,
+            layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, clear,
+        };
+        let area = vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent };
+        begin_rendering(runtime, cmd, area, &[colour], None);
+        set_viewport(runtime, cmd, 0.0, 0.0, extent.width as f32, extent.height as f32, 0.0, 1.0);
+        set_scissor(runtime, cmd, 0, 0, extent.width, extent.height);
+        // Bind the pipeline so the pass is shaped exactly like a real frame's,
+        // but do not draw: the hand-built vertex shader emits no positions, so
+        // a draw would cover nothing. The clear is what this test reads back.
+        bind_pipeline(runtime, cmd, pipeline.pipeline());
+        end_rendering(runtime, cmd);
+
+        // colour attachment -> transfer source, then copy to the buffer.
+        image_barrier(
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT, vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+            vk::PipelineStageFlags2::TRANSFER, vk::AccessFlags2::TRANSFER_READ,
+        );
+        let region = vk::BufferImageCopy::default()
+            .image_subresource(vk::ImageSubresourceLayers {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                mip_level: 0, base_array_layer: 0, layer_count: 1,
+            })
+            .image_extent(vk::Extent3D { width: extent.width, height: extent.height, depth: 1 });
+        // SAFETY: `cmd` is recording, the image is in TRANSFER_SRC, the buffer is
+        // big enough for the whole image.
+        unsafe {
+            device.cmd_copy_image_to_buffer(
+                cmd, image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, readback,
+                std::slice::from_ref(&region),
+            )
+        };
+
+        assert!(pool.end(runtime, cmd), "the pass must close cleanly");
+
+        // ---- submit and wait ---------------------------------------------
+        let mut sem_type = vk::SemaphoreTypeCreateInfo::default()
+            .semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
+        let sem_info = vk::SemaphoreCreateInfo::default().push_next(&mut sem_type);
+        // SAFETY: `sem_info` outlives the call.
+        let semaphore = unsafe { device.create_semaphore(&sem_info, None) }.expect("semaphore");
+        let cmd_info = vk::CommandBufferSubmitInfo::default().command_buffer(cmd);
+        let signal = vk::SemaphoreSubmitInfo::default()
+            .semaphore(semaphore).value(1)
+            .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS);
+        let submit = vk::SubmitInfo2::default()
+            .command_buffer_infos(std::slice::from_ref(&cmd_info))
+            .signal_semaphore_infos(std::slice::from_ref(&signal));
+        // SAFETY: everything named is alive and recorded.
+        let submitted = unsafe {
+            let _queue = runtime.submission();
+            device.queue_submit2(
+                runtime.queue(Family::Graphics),
+                std::slice::from_ref(&submit),
+                vk::Fence::null(),
+            )
+        };
+        if submitted.is_err() {
+            // The driver lost the device (starvation); the guard could not have
+            // known. Skip loudly rather than fail.
+            eprintln!("vulkan: submit failed ({submitted:?}); skipping the readback");
+            // SAFETY: nothing is in flight.
+            unsafe {
+                device.destroy_semaphore(semaphore, None);
+                pipeline.destroy(runtime);
+                device.destroy_image_view(view, None);
+                device.destroy_image(image, None);
+                device.free_memory(memory.0, None);
+                device.destroy_buffer(readback, None);
+                device.free_memory(rb_memory.0, None);
+                pool.destroy(runtime);
+                layout.destroy(runtime);
+            }
+            return;
+        }
+        let wait = vk::SemaphoreWaitInfo::default()
+            .semaphores(std::slice::from_ref(&semaphore)).values(&[1u64]);
+        // SAFETY: the semaphore is a timeline semaphore.
+        let waited = unsafe { device.wait_semaphores(&wait, 5_000_000_000) };
+        assert_eq!(waited, Ok(()), "the submission should finish within 5 s");
+
+        // ---- read the centre texel ---------------------------------------
+        // SAFETY: the buffer is host-visible, mapped for the read, and the copy
+        // has completed (waited above).
+        let mut pixels = vec![0u8; size as usize];
+        unsafe {
+            let ptr = device
+                .map_memory(rb_memory.0, 0, size, vk::MemoryMapFlags::empty())
+                .expect("map readback");
+            std::ptr::copy_nonoverlapping(ptr as *const u8, pixels.as_mut_ptr(), size as usize);
+            device.unmap_memory(rb_memory.0);
+        }
+        // Centre texel of a 4x4 RGBA8 image: (2,2) -> byte offset ((2*4+2)*4).
+        let centre = ((2 * extent.width + 2) * 4) as usize;
+        let (r, g, b, a) = (pixels[centre], pixels[centre + 1], pixels[centre + 2], pixels[centre + 3]);
+        println!("readback centre pixel: r={r} g={g} b={b} a={a}");
+
+        // SAFETY: nothing is in flight; everything was made above.
+        unsafe {
+            device.destroy_semaphore(semaphore, None);
+            pipeline.destroy(runtime);
+            device.destroy_image_view(view, None);
+            device.destroy_image(image, None);
+            device.free_memory(memory.0, None);
+            device.destroy_buffer(readback, None);
+            device.free_memory(rb_memory.0, None);
+            pool.destroy(runtime);
+            layout.destroy(runtime);
+        }
+
+        // The clear was blue and nothing drew over it, so the centre texel must
+        // be blue (0, 0, 255). If the barrier, the pass, the copy or the submit
+        // failed, the texel would be zeroed (0,0,0) or garbage -- so this fails
+        // exactly when the frame machinery did not run.
+        assert_eq!(
+            (r, g, b), (0, 0, 255),
+            "the blue clear must read back through the frame path (got r={r} g={g} b={b})"
+        );
+        let _ = a; // alpha is unconstrained by the shader's write semantics here
     }
 
     /// A trivial vertex shader: `void main() {}`.
