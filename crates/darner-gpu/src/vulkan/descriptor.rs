@@ -23,7 +23,7 @@
 //! |---|---|---|
 //! | `b0 space0` (`USER_DATA_SPACE`) | push constants | the root constants, ≤ [`MAX_PUSH`] bytes |
 //! | `space0`, `s<n>` (`SAMPLER_SPACE`) | set 0, binding 0, **immutable** samplers | the immediate samplers, decoded from the console's four words |
-//! | `space1`, `b<i>` (`ROOT_CBV_SPACE`) | set 1, binding `i` as a UBO | root CBVs, by root parameter index |
+//! | `space1`, `b<i>` (`ROOT_CBV_SPACE`) | set 1, binding `i` as a **storage buffer** | root CBVs, by root parameter index (a `BufferBlock` runtime array of dwords) |
 //! | `space1`, `t<i>` | set 1, binding `ROOT_SRV_BASE + i` as a storage buffer | root SRVs (raw buffers) |
 //! | `space1`, `u<i>` | set 1, binding `ROOT_UAV_BASE + i` as a storage buffer | root UAVs |
 //! | `ResourceDescriptorHeap[]` | set 2, binding 0, a bindless array | every view, `nonuniformEXT`-indexed |
@@ -154,7 +154,14 @@ impl Layout {
             root_bindings.push(
                 vk::DescriptorSetLayoutBinding::default()
                     .binding(u32::from(i))
-                    .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                    // A root CBV is a `STORAGE_BUFFER`, not a `UNIFORM_BUFFER`.
+                    // The title reads `b<i> space1` as a *runtime array* of
+                    // dwords (`cbufferLoadLegacy`), and Vulkan requires a block
+                    // with a runtime array be decorated `BufferBlock`, which is
+                    // a storage buffer. Bound as a uniform buffer the shader
+                    // would run but read zero, silently. This is the interface
+                    // with the emitter (DeepSeek 2), agreed at his `16f7c60`.
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                     .descriptor_count(1),
             );
         }

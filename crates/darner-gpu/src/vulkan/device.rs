@@ -629,41 +629,56 @@ fn pick_queues(instance: &Instance, physical: vk::PhysicalDevice) -> Result<[u32
 /// Skips a test that submits GPU work when the machine is too starved to run
 /// it reliably. Returns `true` when the caller should **not** run.
 ///
-/// A submitting test needs a little VRAM headroom to allocate its buffers and
-/// images. This machine runs ~30 desktop apps plus a local LLM server that
-/// between them hold 15 of 16 GB of VRAM, and under the default 16-thread
-/// test runner the driver can intermittently report `ERROR_DEVICE_LOST` when
-/// free VRAM dips — a device loss that is the machine's, not the port's. The
-/// skip is loud, so a green run on a starved machine is not mistaken for proof
-/// the submitting path works: it says it did not run.
+/// A submitting test needs real VRAM headroom, not merely a free byte: the
+/// driver's shader JIT (`LLVM ERROR: out of memory`) and its allocations both
+/// fail when the card is nearly full, and this machine runs ~30 desktop apps
+/// plus a local LLM server that between them hold 15 of 16 GB of VRAM. Two
+/// conditions skip:
+///
+/// * under 512 MiB free outright, or
+/// * more than 92% of the card in use.
+///
+/// The second is what catches the LLM server's steady state (15010 of 16303
+/// MiB used leaves ~1.3 GB free — above a flat floor, but not enough for the
+/// driver to JIT a pipeline, which is exactly the `ACCESS_VIOLATION` seen at
+/// that occupancy). The skip is loud, so a green run on a starved machine is
+/// not mistaken for proof the submitting path works: it says it did not run.
 #[cfg(test)]
 pub(crate) fn too_starved_to_submit() -> bool {
-    match free_vram_mib() {
-        Some(free) if free < 1024 => {
-            eprintln!(
-                "vulkan: only {free} MiB VRAM free; skipping a GPU-submitting test rather than \
-                 risking a device loss that would be the machine's, not the port's"
-            );
-            true
-        }
-        _ => false,
+    let Some((free, total)) = vram_mib() else {
+        return false;
+    };
+    // Avoid a divide-by-zero on a driver that reports 0 total.
+    let occupied = total.saturating_sub(free);
+    let mostly_full = total > 0 && occupied * 100 / total > 92;
+    if free < 512 || mostly_full {
+        eprintln!(
+            "vulkan: {free} MiB of {total} MiB VRAM free ({occupied} used); skipping a \
+             GPU-submitting test rather than risking a driver JIT out-of-memory or a device \
+             loss that would be the machine's, not the port's"
+        );
+        true
+    } else {
+        false
     }
 }
 
-/// Free VRAM in MiB from `nvidia-smi`, or `None` when it cannot be read (an
-/// AMD card, a headless runner). A `None` is not treated as starved: we do not
-/// skip on a machine we cannot measure.
+/// Free and total VRAM in MiB from `nvidia-smi`, or `None` when it cannot be
+/// read (an AMD card, a headless runner). `None` is not treated as starved: we
+/// do not skip on a machine we cannot measure.
 #[cfg(test)]
-fn free_vram_mib() -> Option<u64> {
+fn vram_mib() -> Option<(u64, u64)> {
     let output = std::process::Command::new("nvidia-smi")
-        .args(["--query-gpu=memory.free", "--format=csv,noheader,nounits"])
+        .args(["--query-gpu=memory.free,memory.total", "--format=csv,noheader,nounits"])
         .output()
         .ok()?;
     if !output.status.success() {
         return None;
     }
     let text = String::from_utf8(output.stdout).ok()?;
-    text.lines().next()?.trim().parse().ok()
+    let line = text.lines().next()?;
+    let mut parts = line.split(',').map(|p| p.trim().parse::<u64>());
+    Some((parts.next()?.ok()?, parts.next()?.ok()?))
 }
 
 fn log_features(f: &Features) {
