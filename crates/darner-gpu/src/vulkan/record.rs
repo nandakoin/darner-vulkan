@@ -856,6 +856,96 @@ pub(crate) fn present_clear_frame(
     }
 }
 
+/// Records and presents one frame whose picture is `source`, blitted into the
+/// swapchain's image.
+///
+/// [`present_clear_frame`]'s sibling for a caller that already has a picture:
+/// the title's composed frame, or a texture a test uploaded through
+/// [`resource::upload_image`](super::resource::upload_image). The acquire,
+/// submit and present are the same calls in the same order; only the recorded
+/// work differs -- [`blit_frame`] instead of [`draw_clear_frame`].
+///
+/// `source_from` is the layout `source` is in on entry. It is moved to
+/// `TRANSFER_SRC_OPTIMAL` and left there, so the caller does not barrier it
+/// first, and may call again with that layout.
+///
+/// The target is transitioned from `UNDEFINED`, which discards its contents:
+/// a present overwrites the whole image anyway, so there is nothing worth
+/// preserving and no reason to wait for the last reader of it.
+///
+/// Returns what [`present_clear_frame`] returns, for the same reasons.
+pub(crate) fn blit_frame_present(
+    runtime: &Runtime,
+    frame: &super::swapchain::Frame,
+    present: &mut super::swapchain::Present,
+    family: super::device::Family,
+    pool: &mut super::cmd::Pool,
+    source: vk::Image,
+    source_from: vk::ImageLayout,
+    source_extent: vk::Extent2D,
+    target: vk::Image,
+) -> Option<bool> {
+    let extent = present.extent;
+
+    let index = match frame.acquire(runtime, present) {
+        Ok(index) => index,
+        Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => return Some(false),
+        Err(e) => {
+            tracing::warn!("vulkan: acquiring a swapchain image failed ({e})");
+            return None;
+        }
+    };
+    // The image the acquire gave us must be the one the caller passed: the
+    // swapchain's images are indexed by the acquire, so a mismatch means the
+    // caller and this function disagree about which frame is being drawn.
+    if present.image(index) != target {
+        tracing::error!(
+            "vulkan: the acquired swapchain image is not the one to draw into: index {index} gave {:?}, the caller \
+             named {:?}",
+            present.image(index),
+            target
+        );
+        return None;
+    }
+
+    let cmd = pool.begin(runtime)?;
+    blit_frame(
+        runtime,
+        cmd,
+        source,
+        source_from,
+        source_extent,
+        target,
+        vk::ImageLayout::UNDEFINED,
+        extent,
+    );
+    if !pool.end(runtime, cmd) {
+        tracing::error!("vulkan: a frame's command buffer did not close");
+        return None;
+    }
+
+    let queued = super::sync::submit_frame(
+        runtime,
+        family,
+        cmd,
+        frame.wait_semaphore(),
+        frame.signal_semaphore(),
+    );
+    pool.give_back(cmd);
+    if !queued {
+        return None;
+    }
+
+    match frame.present(runtime, present, family) {
+        Ok(()) => Some(true),
+        Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => Some(false),
+        Err(e) => {
+            tracing::warn!("vulkan: presenting a frame failed ({e})");
+            None
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -190,6 +190,88 @@ impl Driver {
         }
     }
 
+    /// Records and presents one frame whose picture is `source`, blitted into
+    /// the swapchain's image.
+    ///
+    /// This is [`Self::present_clear`]'s sibling for a caller that already has
+    /// a picture: the title's composed frame, or a texture a test uploaded.
+    /// `source_from` is the layout the image is in on entry (it is moved to
+    /// `TRANSFER_SRC_OPTIMAL` and left there), so the caller does not have to
+    /// barrier it first.
+    ///
+    /// Returns `true` when a frame reached the screen, `false` when the
+    /// swapchain was rebuilt and the caller should try again, and `None` on a
+    /// real failure — the same contract as [`Self::present_clear`], because a
+    /// caller should not have to tell the two apart.
+    pub(crate) fn present_image(
+        &mut self,
+        runtime: &Runtime,
+        source: vk::Image,
+        source_from: vk::ImageLayout,
+        source_extent: vk::Extent2D,
+    ) -> Option<bool> {
+        let (Some(present), Some(frame), Some(pool)) =
+            (self.present.as_mut(), self.frame.as_ref(), self.pool.as_mut())
+        else {
+            return Some(false);
+        };
+        // A zero extent is a minimised window: nothing to present, and asking
+        // the swapchain for a zero-sized image is an error.
+        if present.extent.width == 0 || present.extent.height == 0 {
+            return Some(false);
+        }
+        // Acquire the next image index.
+        let index = match frame.acquire(runtime, present) {
+            Ok(index) => index,
+            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => return Some(false),
+            Err(e) => {
+                tracing::warn!("vulkan: acquiring a swapchain image failed ({e})");
+                return None;
+            }
+        };
+        let target = present.image(index);
+        // Record the blit.
+        let cmd = pool.begin(runtime)?;
+        record::blit_frame(
+            runtime,
+            cmd,
+            source,
+            source_from,
+            source_extent,
+            target,
+            vk::ImageLayout::PRESENT_SRC_KHR,
+            vk::Extent2D {
+                width: present.extent.width,
+                height: present.extent.height,
+            },
+        );
+        if !pool.end(runtime, cmd) {
+            tracing::error!("vulkan: a frame's command buffer did not close");
+            return None;
+        }
+        // Submit: wait for the image, signal that it is drawn.
+        let queued = super::sync::submit_frame(
+            runtime,
+            self.family,
+            cmd,
+            frame.wait_semaphore(),
+            frame.signal_semaphore(),
+        );
+        pool.give_back(cmd);
+        if !queued {
+            return None;
+        }
+        // Present, waiting on the signal the submit just made.
+        match frame.present(runtime, present, self.family) {
+            Ok(()) => Some(true),
+            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => Some(false),
+            Err(e) => {
+                tracing::warn!("vulkan: presenting a frame failed ({e})");
+                None
+            }
+        }
+    }
+
     /// Rebuilds the swapchain at the current size after a resize or a stale
     /// surface.
     ///
@@ -404,5 +486,118 @@ mod tests {
             "expected at least 3 presented frames on a live window, got {shown}"
         );
         driver.destroy(runtime);
+    }
+
+    /// **The first frame whose picture came through the texture path.**
+    ///
+    /// A texture is created the way a title's would be (a `Desc`), pixels are
+    /// staged into it by [`resource::upload_image`] — the same function the
+    /// resource bridge will call for every title texture — and the result is
+    /// blitted to a real window and presented.
+    ///
+    /// This is the whole chain in one test: `Desc` -> `VkImage` -> bytes ->
+    /// `VkImage` -> swapchain -> screen. What it is **not** is the game: no
+    /// guest shader ran and no draw from the title reached it. It proves the
+    /// path a title's texture will take, end to end, on this machine.
+    #[cfg(windows)]
+    #[test]
+    fn a_frame_whose_picture_came_through_the_texture_path_presents() {
+        use super::super::memory::Kind;
+        use super::super::resource::{
+            self, Desc, Resource, DIMENSION_TEXTURE2D, FLAG_ALLOW_RENDER_TARGET,
+        };
+        use super::super::suballoc::Allocator;
+
+        let Some(runtime) = Runtime::get() else {
+            eprintln!("skip: no Vulkan device (the card or the loader is not available)");
+            return;
+        };
+        if super::super::device::too_starved_to_submit() {
+            return;
+        }
+        let Some(window) = TestWindow::new(320, 240) else {
+            eprintln!("skip: a test window could not be made");
+            return;
+        };
+        // SAFETY: the window is live and outlives the driver (dropped after).
+        let Some(mut driver) = (unsafe { Driver::new(runtime, window.hwnd(), 320, 240, true) })
+        else {
+            panic!("the frame driver could not stand up on a real window");
+        };
+
+        let allocator = Allocator::new(runtime);
+        let (width, height, texel) = (16u32, 16u32, 4u64);
+        // 28 = R8G8B8A8_UNORM, as the title's colour targets arrive.
+        let (resource, slot) = resource::create(
+            runtime,
+            &allocator,
+            &Desc {
+                dimension: DIMENSION_TEXTURE2D,
+                alignment: 0,
+                width: u64::from(width),
+                height,
+                depth_or_array_size: 1,
+                mip_levels: 1,
+                format: 28,
+                sample_count: 1,
+                flags: FLAG_ALLOW_RENDER_TARGET,
+            },
+            Kind::Default,
+            false,
+        )
+        .expect("a texture the way a title's arrives");
+        let image = match resource {
+            Resource::Image { image, .. } => image,
+            Resource::Buffer { .. } => panic!("a texture desc must make an image"),
+        };
+
+        // Four quadrants, so the picture on screen is unmistakably this data
+        // and not a clear colour that happened to be there.
+        let mut source = Vec::with_capacity((width * height) as usize * texel as usize);
+        for y in 0..height {
+            for x in 0..width {
+                let (r, g, b) = match (x < width / 2, y < height / 2) {
+                    (true, true) => (0xff, 0x00, 0x00),   // top left red
+                    (false, true) => (0x00, 0xff, 0x00),  // top right green
+                    (true, false) => (0x00, 0x00, 0xff),  // bottom left blue
+                    (false, false) => (0xff, 0xff, 0x00), // bottom right yellow
+                };
+                source.extend_from_slice(&[r, g, b, 0xff]);
+            }
+        }
+        // SAFETY: the image was made for TRANSFER_DST and nothing else is
+        // using it.
+        let uploaded =
+            unsafe { resource::upload_image(runtime, &allocator, image, width, height, texel, &source) };
+        assert!(uploaded, "the upload should have run to completion");
+
+        let extent = vk::Extent2D { width, height };
+        let mut shown = 0u32;
+        for _ in 0..8 {
+            match driver.present_image(
+                runtime,
+                image,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                extent,
+            ) {
+                Some(true) => shown += 1,
+                Some(false) => continue,
+                None => panic!("a textured frame failed to submit or present"),
+            }
+            if shown >= 3 {
+                break;
+            }
+        }
+        println!(
+            "texture path: {shown} frames of an uploaded {width}x{height} texture presented on a live window"
+        );
+        assert!(
+            shown >= 3,
+            "expected at least 3 presented frames of an uploaded texture, got {shown}"
+        );
+
+        driver.destroy(runtime);
+        // SAFETY: the driver is destroyed, so nothing is reading the image.
+        unsafe { resource::destroy(runtime, &allocator, resource, slot) };
     }
 }
