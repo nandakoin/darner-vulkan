@@ -274,6 +274,39 @@ impl PipelineCache {
     }
 }
 
+/// The run's one pipeline cache, seeded on first use. Every pipeline the
+/// port makes takes [`run_handle`]'s handle, so all kinds share the driver's
+/// one cache — the module's one-blob-per-device rule, in the handle.
+static RUN: OnceLock<PipelineCache> = OnceLock::new();
+
+/// The cache handle for every pipeline creation of the run. Seeded once,
+/// from `use_pipeline_cache_dir`'s folder, on first call: the `OnceLock`
+/// serialises the seed, so no pipeline is made while the cache is being
+/// made, and the handle is then shared by concurrent creations (Longshot's
+/// program-cache pattern — makers share the cache, the data fetch alone is
+/// exclusive, and [`flush_run`] is the exit path, after creation stops).
+/// `null` when no folder is configured: pipelines are then made without a
+/// cache, exactly as before, so this is strictly additive until an app
+/// configures one.
+pub(crate) fn run_handle(runtime: &Runtime) -> vk::PipelineCache {
+    if dir().is_none() {
+        return vk::PipelineCache::null();
+    }
+    RUN.get_or_init(|| PipelineCache::seed(runtime)).handle()
+}
+
+/// Writes the run's pipelines back to disk. The exit path and the preload's
+/// end: one thread, and no list thread creating pipelines any more (the
+/// module's threading note). Nothing happens without a configured folder or
+/// a seeded cache. The call site is the app's shutdown/preload wiring, which
+/// has no exit hook yet; until it lands this stays deliberately unwired.
+#[allow(dead_code)]
+pub(crate) fn flush_run(runtime: &Runtime) {
+    if let Some(cache) = RUN.get() {
+        cache.flush(runtime);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

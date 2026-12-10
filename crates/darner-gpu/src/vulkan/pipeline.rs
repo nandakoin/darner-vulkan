@@ -341,11 +341,12 @@ pub(crate) fn create(
         .push_next(&mut rendering);
 
     // SAFETY: every structure `pipeline_info` points at outlives the call, the
-    // layout is alive, and the modules were just made. No `VkPipelineCache` is
-    // passed here; the caller may add one later through `cache.rs`.
+    // layout is alive, and the modules were just made. The cache handle is the
+    // run's shared one (`cache.rs::run_handle`): `null` until an app
+    // configures a cache folder, then the seeded driver cache.
     let pipelines = match unsafe {
         device.create_graphics_pipelines(
-            vk::PipelineCache::null(),
+            super::cache::run_handle(runtime),
             std::slice::from_ref(&pipeline_info),
             None,
         )
