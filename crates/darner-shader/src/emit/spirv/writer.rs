@@ -245,6 +245,9 @@ const CAP_GROUP_NON_UNIFORM_BALLOT: u32 = 64;
 const CAP_GROUP_NON_UNIFORM_ARITHMETIC: u32 = 63;
 /// The `GroupOperation` operand value `Reduce` (0): a wave-wide reduction.
 const GROUP_OPERATION_REDUCE: u32 = 0;
+/// The `GroupOperation` operand value `ExclusiveScan` (2): a wave-wide prefix
+/// that excludes the lane itself (`wavePrefixOp`).
+const GROUP_OPERATION_EXCLUSIVE_SCAN: u32 = 2;
 /// The `Scope` operand value `Subgroup` (3), the scope every wave intrinsic
 /// operates at.
 const SCOPE_SUBGROUP: u32 = 3;
@@ -588,6 +591,9 @@ pub(crate) fn write(
                 wave_ballot = true;
             }
             if name.starts_with("waveActiveOp") || name.starts_with("waveActiveBit") {
+                wave_arith = true;
+            }
+            if name.starts_with("wavePrefixOp") {
                 wave_arith = true;
             }
         }
@@ -1641,6 +1647,27 @@ fn emit_intrinsic(
             Ok(())
         }
 
+        // A wave-wide prefix sum: `wavePrefixOp.{sfx}(v, 0, 1)` is the sum of
+        // the lanes before this one (`ExclusiveScan`). The lowering only makes a
+        // prefix of a sum, so the opcode is IAdd/FAdd by the result type.
+        name if name.starts_with("wavePrefixOp") => {
+            let scope = res.wave_scope.ok_or(Unwritable::Intrinsic)?;
+            let value = ops.first().copied().ok_or(Unwritable::Intrinsic)?;
+            let is_float = res.f32_ty == Some(_ty);
+            let opcode = if is_float {
+                op::GROUP_NON_UNIFORM_FADD
+            } else {
+                op::GROUP_NON_UNIFORM_IADD
+            };
+            w.result(
+                opcode,
+                _ty,
+                _id,
+                &[scope, GROUP_OPERATION_EXCLUSIVE_SCAN, operand(value)],
+            );
+            Ok(())
+        }
+
         // A raw buffer load: `rawBufferLoad.f32(handle, at, undef, mask, align)`
         // reads the dwords at byte offset `at` and returns them as the 5-field
         // result struct (f32, f32, f32, f32, i32). Only element 0 is usually
@@ -2482,6 +2509,23 @@ mod tests {
         match validator.validate(&words, None) {
             Ok(()) => println!("spirv-val: the wave-active-bit module is valid"),
             Err(e) => panic!("spirv-val rejected the wave-active-bit module: {e}"),
+        }
+    }
+
+    /// The wave-prefix module is valid SPIR-V: `OpGroupNonUniformIAdd` with the
+    /// `ExclusiveScan` group operation.
+    #[test]
+    fn the_wave_prefix_module_is_valid_spirv() {
+        let bytes = super::super::wave_prefix_to_uav_compute([1, 1, 1]);
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let validator = spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_3));
+        use spirv_tools::val::Validator;
+        match validator.validate(&words, None) {
+            Ok(()) => println!("spirv-val: the wave-prefix module is valid"),
+            Err(e) => panic!("spirv-val rejected the wave-prefix module: {e}"),
         }
     }
 

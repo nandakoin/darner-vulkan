@@ -975,6 +975,62 @@ pub fn wave_active_bit_to_uav_compute(threads: [u32; 3]) -> Vec<u8> {
         .expect("a wave-bitwise compute shader always writes")
 }
 
+/// A compute module that takes a prefix sum across the wave and writes it to a
+/// root UAV: `u0[0] = wavePrefixOp.i32(1, 0, 1)`.
+///
+/// This proves `wavePrefixOp` lowers to `OpGroupNonUniformIAdd` with the
+/// `ExclusiveScan` group operation.
+pub fn wave_prefix_to_uav_compute(threads: [u32; 3]) -> Vec<u8> {
+    use crate::emit::bitcode::{Attr, Module, Term};
+    use crate::emit::spirv::writer::{write, Stage};
+    use crate::ir::{Block, Exit, Program};
+
+    let mut s = crate::emit::shader::Shader::new(false);
+    let b = s.entry;
+    let zero = s.m.i32(0);
+    let uav = s.root_uav_handle(0);
+    let one = s.m.i32(1);
+    let add = s.m.i8(0);
+    let inclusive = s.m.i8(1);
+    let prefix = s.op(
+        b,
+        "wavePrefixOp.i32",
+        Attr::NoUnwind,
+        s.t.i32,
+        121,
+        &[one, add, inclusive],
+    );
+    let undef2 = s.m.undef(s.t.i32);
+    let all = s.m.i8(3);
+    let align = s.m.i32(4);
+    s.op(
+        b,
+        "rawBufferStore.i32",
+        Attr::NoUnwind,
+        s.t.void,
+        140,
+        &[uav, zero, undef2, prefix, prefix, prefix, prefix, all, align],
+    );
+    s.m.terminate(b, Term::Ret);
+
+    let m: Module = s.m;
+    let program = Program {
+        wave64: false,
+        vgprs: 4,
+        blocks: vec![Block {
+            offset: 0,
+            preds: Vec::new(),
+            phis: Vec::new(),
+            insts: Vec::new(),
+            exit: Exit::End,
+        }],
+        inputs: Vec::new(),
+    };
+    let flow = structure::structure(&program);
+    write(&m.view(), &flow, Stage::Compute { threads })
+        .expect("a wave-prefix compute shader always writes")
+}
+
 /// The shared body of the three sample builders: sample heap slot 0 at (0, 0)
 /// with the given intrinsic (its own extra operands are the zero constants the
 /// gradient/level forms need), and store the red channel to `u0[0]`.
