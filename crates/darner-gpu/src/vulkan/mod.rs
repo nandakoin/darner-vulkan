@@ -1,0 +1,49 @@
+//! The Vulkan host back end: D3D12.X command streams run on host Vulkan.
+//!
+//! The title's code calls D3D12.X methods through function tables it builds
+//! into its own memory ([`crate::object`]). Those tables and their signatures
+//! are fixed by the title and by D3D12, so this back end keeps every one of
+//! them and changes only what the methods *do*: where the D3D12 host objects
+//! were made with `ID3D12Device::CreateCommittedResource` and friends, the
+//! Vulkan host makes `VkBuffer`s and `VkImage`s.
+//!
+//! * [`device`] — the instance, the physical device pick, the logical device
+//!   and its queues. The bottom of everything.
+//! * [`memory`] — `VkDeviceMemory` and the suballocation the title's heaps
+//!   need (the place of the D3D12 Memory Allocator).
+//! * [`cmd`] — `VkCommandPool` and the primary buffers a list thread records
+//!   into (the place of `ID3D12CommandAllocator` + `ID3D12GraphicsCommandList`).
+//! * [`sync`] — timeline semaphores and `vkQueueSubmit2` (the place of
+//!   `ID3D12Fence` and `ExecuteCommandLists`).
+//! * [`swapchain`] — the window's `VkSwapchainKHR` and `vkQueuePresentKHR`
+//!   (the place of DXGI's swap chain and `Present`).
+//! * [`barriers`] — `D3D12_BARRIER_GROUP` to `vkCmdPipelineBarrier2`. The
+//!   title records *enhanced* barriers, whose three enums are D3D12's mirror
+//!   of `VkPipelineStageFlags2`/`VkAccessFlags2`/`VkImageLayout`, so this is
+//!   a remap and not a state machine.
+//!
+//! Chosen at run time by `DARNER_BACKEND=vulkan`; without it the D3D12 host
+//! runs exactly as before. Compiled only with the `vulkan` feature, so a
+//! build without it carries no Vulkan code at all.
+
+pub(crate) mod barriers;
+pub(crate) mod cmd;
+pub(crate) mod device;
+pub(crate) mod memory;
+pub(crate) mod swapchain;
+pub(crate) mod sync;
+
+#[cfg(test)]
+mod tests;
+
+#[cfg(test)]
+mod barrier_tests;
+
+/// Reports a Vulkan-path failure the way the D3D12 path reports its own: one
+/// line in the log, then the process ends with the reason in the crash report.
+/// A back end cannot carry on without its device.
+pub(crate) fn fail(reason: std::fmt::Arguments<'_>) {
+    tracing::error!("vulkan: {reason}");
+    eprintln!("vulkan: {reason}");
+    std::process::exit(1);
+}

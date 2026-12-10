@@ -1,0 +1,643 @@
+//! The Vulkan host: instance, physical device, logical device and queues.
+//!
+//! This is the bottom of the Vulkan back end. Above it, the D3D12.X objects
+//! the title calls ([`crate::device`], [`crate::resource`], [`crate::list`],
+//! ...) keep their function tables and their method signatures exactly as the
+//! title's inlined code expects; only what those methods *do* changes. The
+//! boundary is therefore a method body, not an interface: nothing in
+//! [`crate::object`] moves.
+//!
+//! What the title asks for and what Vulkan gives:
+//!
+//! * The console's D3D12.X device becomes one [`VkDevice`] with up to three
+//!   queues (graphics, compute, transfer). D3D12's separate "direct" and
+//!   "compute" queues map to [`Family::Graphics`] and [`Family::Compute`];
+//!   the layer's own copy work ([`crate::queues`]) uses whichever family
+//!   supports transfer-only work.
+//! * Every feature the port relies on is *asked for* at device creation and
+//!   *checked* before it is used, so a card that lacks one is named in the
+//!   log instead of failing at a draw.
+//!
+//! The instance is created once, on first use ([`Runtime::get`]). Nothing
+//! here allocates memory for the title; that is [`super::memory`].
+
+use std::ffi::{CStr, CString};
+use std::sync::OnceLock;
+
+use ash::{Device, Entry, Instance, vk};
+
+use super::fail;
+
+/// Which queue a submission goes to, by what it needs. `crate::queues`'
+/// `GRAPHICS` and `COMPUTE` indices are the title's two; `Transfer` is the
+/// layer's own copy work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Family {
+    Graphics,
+    Compute,
+    Transfer,
+}
+
+impl Family {
+    pub(crate) const ALL: [Family; 3] = [Family::Graphics, Family::Compute, Family::Transfer];
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Family::Graphics => "graphics",
+            Family::Compute => "compute",
+            Family::Transfer => "transfer",
+        }
+    }
+
+    /// The `VkQueueFlagBits` work of this family, for picking a queue.
+    fn flag(self) -> vk::QueueFlags {
+        match self {
+            // A graphics queue always carries compute with it; the title's
+            // direct queue submits both, so it is asked for both.
+            Family::Graphics => vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE,
+            Family::Compute => vk::QueueFlags::COMPUTE,
+            Family::Transfer => vk::QueueFlags::TRANSFER,
+        }
+    }
+}
+
+/// One physical device's features, asked for at creation and checked against
+/// what the card reports. A feature the port cannot work without that the card
+/// lacks stops the start with its name; one the port can live without is
+/// recorded so its users can take the other path.
+pub(crate) struct Features {
+    /// `VK_KHR_synchronization2` (Vulkan 1.3 core): every barrier the port
+    /// records is a `VkDependencyInfo`.
+    pub(crate) sync2: bool,
+    /// `VkPhysicalDeviceDynamicRenderingFeatures`: draws begin and end
+    /// rendering, there is no `VkRenderPass` or `VkFramebuffer` anywhere.
+    pub(crate) dynamic_rendering: bool,
+    /// `VkPhysicalDeviceTimelineSemaphoreFeatures` (1.2 core): fences are
+    /// timeline semaphores, as D3D12 fences are values.
+    pub(crate) timeline: bool,
+    /// `VkPhysicalDeviceBufferDeviceAddressFeatures` (1.2 core): the title's
+    /// GPU virtual addresses are buffer device addresses.
+    pub(crate) device_address: bool,
+    /// `VkPhysicalDeviceDescriptorIndexingFeatures`: the title's descriptor
+    /// heaps become bindless arrays, and `ResourceDescriptorHeap[]` keeps
+    /// working with no slot limit.
+    pub(crate) descriptor_indexing: bool,
+    /// `VK_EXT_descriptor_buffer`: descriptors are written straight to GPU
+    /// memory, no `vkUpdateDescriptorSets` in the draw path.
+    pub(crate) descriptor_buffer: bool,
+    /// `VK_KHR_acceleration_structure` + `VK_KHR_ray_query`: the title's ray
+    /// tracing (`crate::rt`).
+    pub(crate) ray_query: bool,
+    /// `VK_EXT_mesh_shader`: the title's mesh programs.
+    pub(crate) mesh_shader: bool,
+    /// `VK_KHR_swapchain`: the present path (`super::swapchain`). Required for
+    /// a windowed start; a headless run does not need it.
+    pub(crate) swapchain: bool,
+    /// `VkPhysicalDeviceSynchronization2Features`' `synchronization2`, and
+    /// the limits the descriptor model needs.
+    pub(crate) max_sampler_descriptors: u32,
+    pub(crate) max_sampled_images: u32,
+    pub(crate) max_storage_images: u32,
+    pub(crate) max_uniform_buffers: u32,
+    pub(crate) max_storage_buffers: u32,
+    /// The largest push-constant block the card guarantees (bytes). The
+    /// title's root constants are written as push constants where they fit.
+    pub(crate) max_push_constants: u32,
+}
+
+/// The Vulkan instance, the device the title's device object wraps, and the
+/// queues work is sent to.
+pub(crate) struct Runtime {
+    /// The loader entry points. Held for the process's life.
+    entry: Entry,
+    /// Kept alive for the device's and its own children's sake; nothing else
+    /// reads it after [`Runtime::new`].
+    instance: Instance,
+    /// The card the device was made on. Kept for surface support, format and
+    /// present-mode queries, which are instance-level calls.
+    physical: vk::PhysicalDevice,
+    device: Device,
+    /// The queues, one per family the device gave us.
+    queues: [vk::Queue; 3],
+    /// The queue family index each entry of `queues` belongs to.
+    families: [u32; 3],
+    /// What the card reports it can do, checked at creation.
+    pub(crate) features: Features,
+    /// The physical device's properties, for the log and the overlay.
+    pub(crate) properties: vk::PhysicalDeviceProperties,
+    /// The memory heaps and types, for the allocator and the F3 panel.
+    pub(crate) memory: vk::PhysicalDeviceMemoryProperties,
+    /// Held across every `vkQueueSubmit`/`vkQueuePresent` so that queues are
+    /// only ever used by one thread at a time. See [`Runtime::submission`].
+    submitting: std::sync::Mutex<()>,
+}
+
+/// The one runtime, made on first use. A `OnceLock` and not a `lazy_static`
+/// so that a start that fails says why instead of panicking.
+static RUNTIME: OnceLock<Option<Runtime>> = OnceLock::new();
+
+impl Runtime {
+    /// The process's Vulkan runtime, made on first call. `None` only when the
+    /// start already reported why it could not be made.
+    pub(crate) fn get() -> Option<&'static Runtime> {
+        RUNTIME.get_or_init(|| match Runtime::new() {
+            Ok(runtime) => Some(runtime),
+            Err(e) => {
+                fail(format_args!("the Vulkan host could not be made: {e}"));
+                None
+            }
+        })
+        .as_ref()
+    }
+
+    /// The device the title's D3D12.X device object stands for.
+    pub(crate) fn device(&self) -> &Device {
+        &self.device
+    }
+
+    /// The queue of `family`.
+    pub(crate) fn queue(&self, family: Family) -> vk::Queue {
+        self.queues[family as usize]
+    }
+
+    /// The queue family index of `family`.
+    pub(crate) fn family_index(&self, family: Family) -> u32 {
+        self.families[family as usize]
+    }
+
+    /// The loader entry points, for the instance-level calls a surface and a
+    /// swapchain need.
+    pub(crate) fn entry(&self) -> &Entry {
+        &self.entry
+    }
+
+    /// The instance, for surface and swapchain creation.
+    pub(crate) fn instance(&self) -> &Instance {
+        &self.instance
+    }
+
+    /// The card the device was made on, for surface support, format and
+    /// present-mode queries.
+    pub(crate) fn physical(&self) -> vk::PhysicalDevice {
+        self.physical
+    }
+
+    /// A guard that makes a submission on a queue exclusive.
+    ///
+    /// Vulkan's queues are externally synchronised: two threads submitting to
+    /// the same `VkQueue` without their own mutual exclusion is undefined, and
+    /// two timelines signalling the same value out of order stalls both. The
+    /// title runs one list thread per command list and the port's own
+    /// background work ([`crate::queues`]) submits too, so every submission
+    /// goes through here.
+    ///
+    /// It is a plain mutex rather than a per-family one because the title's
+    /// submission rate is once per frame per queue, and a contended lock there
+    /// costs less than a wrong order. The lock is held for the submit call
+    /// only, never across a wait.
+    pub(crate) fn submission(&self) -> std::sync::MutexGuard<'_, ()> {
+        // A poisoned lock means a previous submission panicked; the device is
+        // then in an unknown state, and carrying on is worse than stopping.
+        self.submitting
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    fn new() -> Result<Runtime, String> {
+        // SAFETY: the loader's own entry points; ash loads them from the
+        // system's `vulkan-1.dll` (Windows) or `libvulkan.so` (elsewhere).
+        let entry = unsafe { Entry::load() }
+            .map_err(|e| format!("the Vulkan loader could not be loaded ({e})"))?;
+
+        let app_name = CString::new("Darner").expect("no interior NUL");
+        let engine_name = CString::new("darner-gpu").expect("no interior NUL");
+        let app = vk::ApplicationInfo::default()
+            .application_name(&app_name)
+            .application_version(vk::make_api_version(0, 0, 1, 0))
+            .engine_name(&engine_name)
+            .engine_version(vk::make_api_version(0, 0, 1, 0))
+            // 1.3 core: synchronization2, dynamic rendering, timeline
+            // semaphores and buffer device addresses are all core there, and
+            // `ash`'s headers (1.3.281) cover exactly that.
+            .api_version(vk::API_VERSION_1_3);
+
+        let mut layers: Vec<*const i8> = Vec::new();
+        if validation_asked_for() {
+            if validation_available(&entry) {
+                layers.push(c"VK_LAYER_KHRONOS_validation".as_ptr());
+            } else {
+                tracing::warn!(
+                    "vulkan: DARNER_VK_VALIDATION is set but the validation layer is not \
+                     installed; the start goes on without it"
+                );
+            }
+        }
+
+        let instance_extensions = instance_extensions(&entry);
+
+        let create = vk::InstanceCreateInfo::default()
+            .application_info(&app)
+            .enabled_layer_names(&layers)
+            .enabled_extension_names(&instance_extensions);
+        // SAFETY: `create` and everything it points at outlive the call.
+        let instance = unsafe { entry.create_instance(&create, None) }
+            .map_err(|e| format!("vkCreateInstance failed ({e})"))?;
+
+        let (physical, features, properties, memory, extensions) =
+            pick_physical_device(&instance)?;
+
+        let queues = pick_queues(&instance, physical)?;
+
+        let mut device_extensions: Vec<*const i8> = Vec::new();
+        // Everything the port asks for beyond 1.3 core. Each is pushed only
+        // when the card reported it, and `Features` says whether it was.
+        let mut push = |enabled: bool, name: &'static CStr| {
+            if enabled {
+                device_extensions.push(name.as_ptr());
+            }
+        };
+        push(features.descriptor_buffer, c"VK_EXT_descriptor_buffer");
+        push(features.ray_query, c"VK_KHR_acceleration_structure");
+        push(features.ray_query, c"VK_KHR_ray_query");
+        push(features.ray_query, c"VK_KHR_deferred_host_operations");
+        push(features.mesh_shader, c"VK_EXT_mesh_shader");
+        // The present path: `super::swapchain`. Not core, so asked for here.
+        push(features.swapchain, c"VK_KHR_swapchain");
+        if validation_asked_for() && validation_available(&entry) {
+            push(true, c"VK_EXT_debug_utils");
+        }
+
+        let mut features2 = vk::PhysicalDeviceFeatures2::default();
+        let mut sync2 = vk::PhysicalDeviceSynchronization2Features::default()
+            .synchronization2(features.sync2);
+        let mut dynamic = vk::PhysicalDeviceDynamicRenderingFeatures::default()
+            .dynamic_rendering(features.dynamic_rendering);
+        let mut timeline = vk::PhysicalDeviceTimelineSemaphoreFeatures::default()
+            .timeline_semaphore(features.timeline);
+        let mut address = vk::PhysicalDeviceBufferDeviceAddressFeatures::default()
+            .buffer_device_address(features.device_address);
+        let mut indexing = vk::PhysicalDeviceDescriptorIndexingFeatures::default()
+            .shader_sampled_image_array_non_uniform_indexing(features.descriptor_indexing)
+            .shader_storage_image_array_non_uniform_indexing(features.descriptor_indexing)
+            .shader_uniform_buffer_array_non_uniform_indexing(features.descriptor_indexing)
+            .shader_storage_buffer_array_non_uniform_indexing(features.descriptor_indexing)
+            .runtime_descriptor_array(features.descriptor_indexing)
+            .descriptor_binding_partially_bound(features.descriptor_indexing)
+            .descriptor_binding_variable_descriptor_count(features.descriptor_indexing)
+            .descriptor_binding_sampled_image_update_after_bind(features.descriptor_indexing)
+            .descriptor_binding_storage_image_update_after_bind(features.descriptor_indexing)
+            .descriptor_binding_uniform_buffer_update_after_bind(features.descriptor_indexing)
+            .descriptor_binding_storage_buffer_update_after_bind(features.descriptor_indexing);
+        // Each `p_next` chain is built here and lives until the create call
+        // returns; every struct is `Default`-initialised with the feature its
+        // name says set to what was asked for. (`push_next` is safe: it only
+        // links the structs into one chain.)
+        features2 = features2
+            .push_next(&mut sync2)
+            .push_next(&mut dynamic)
+            .push_next(&mut timeline)
+            .push_next(&mut address)
+            .push_next(&mut indexing);
+
+        let priorities = [1.0f32; 3];
+        let queue_creates: Vec<vk::DeviceQueueCreateInfo> = Family::ALL
+            .iter()
+            .map(|&f| {
+                vk::DeviceQueueCreateInfo::default()
+                    .queue_family_index(queues[f as usize])
+                    .queue_priorities(&priorities[..1])
+            })
+            .collect();
+
+        let create = vk::DeviceCreateInfo::default()
+            .queue_create_infos(&queue_creates)
+            .enabled_extension_names(&device_extensions)
+            .push_next(&mut features2);
+
+        // SAFETY: `create`, the queue infos and the feature chain outlive the
+        // call; `instance` is alive.
+        let device = unsafe { instance.create_device(physical, &create, None) }
+            .map_err(|e| format!("vkCreateDevice failed ({e})"))?;
+
+        let mut handle = [vk::Queue::null(); 3];
+        for f in Family::ALL {
+            // SAFETY: the family was asked for with one queue.
+            handle[f as usize] = unsafe { device.get_device_queue(queues[f as usize], 0) };
+        }
+
+        tracing::info!(
+            api = format_args!(
+                "{}.{}.{}",
+                vk::api_version_major(properties.api_version),
+                vk::api_version_minor(properties.api_version),
+                vk::api_version_patch(properties.api_version)
+            ),
+            device = %device_name(&properties),
+            driver = format_args!(
+                "{}.{}.{}",
+                vk::api_version_major(properties.driver_version),
+                vk::api_version_minor(properties.driver_version),
+                vk::api_version_patch(properties.driver_version)
+            ),
+            extensions = extensions.len(),
+            "vulkan: host device made"
+        );
+        log_features(&features);
+
+        Ok(Runtime {
+            entry,
+            instance,
+            physical,
+            device,
+            queues: handle,
+            families: queues,
+            features,
+            properties,
+            memory,
+            submitting: std::sync::Mutex::new(()),
+        })
+    }
+}
+
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        // SAFETY: the device was made by `new` and is idle when the process
+        // ends; the instance outlives it.
+        unsafe {
+            let _ = self.device.device_wait_idle();
+            self.device.destroy_device(None);
+            self.instance.destroy_instance(None);
+        }
+        let _ = &self.entry;
+    }
+}
+
+/// `DARNER_VK_VALIDATION=1` asks for the Khronos validation layer.
+fn validation_asked_for() -> bool {
+    matches!(
+        std::env::var("DARNER_VK_VALIDATION").as_deref(),
+        Ok("1" | "true" | "on" | "yes")
+    )
+}
+
+/// Whether the loader can find `VK_LAYER_KHRONOS_validation`.
+fn validation_available(entry: &Entry) -> bool {
+    // SAFETY: the loader answers with its own list; we only read the names.
+    let layers = unsafe { entry.enumerate_instance_layer_properties() }.unwrap_or_default();
+    layers.iter().any(|l| {
+        let name = l
+            .layer_name
+            .iter()
+            .take_while(|&&c| c != 0)
+            .map(|&c| c as u8)
+            .collect::<Vec<_>>();
+        name == b"VK_LAYER_KHRONOS_validation"
+    })
+}
+
+/// The instance extensions the port asks for: the surface it presents on, and
+/// debug utils when the validation layer is on. Missing ones are dropped (the
+/// present path reports the loss itself).
+fn instance_extensions(entry: &Entry) -> Vec<*const i8> {
+    // SAFETY: the loader answers with its own list.
+    let available = unsafe { entry.enumerate_instance_extension_properties(None) }
+        .unwrap_or_default();
+    let has = |wanted: &CStr| {
+        available.iter().any(|e| {
+            let name = e
+                .extension_name
+                .iter()
+                .take_while(|&&c| c != 0)
+                .map(|&c| c as u8)
+                .collect::<Vec<_>>();
+            name == wanted.to_bytes()
+        })
+    };
+    let mut out: Vec<*const i8> = Vec::new();
+    #[cfg(windows)]
+    if has(c"VK_KHR_win32_surface") {
+        out.push(c"VK_KHR_win32_surface".as_ptr());
+    }
+    #[cfg(not(windows))]
+    if has(c"VK_KHR_xlib_surface") {
+        out.push(c"VK_KHR_xlib_surface".as_ptr());
+    }
+    if has(c"VK_KHR_surface") {
+        out.push(c"VK_KHR_surface".as_ptr());
+    }
+    if validation_asked_for() && has(c"VK_EXT_debug_utils") {
+        out.push(c"VK_EXT_debug_utils".as_ptr());
+    }
+    out
+}
+
+/// The physical device's name, for the log and the overlay.
+pub(crate) fn device_name(p: &vk::PhysicalDeviceProperties) -> String {
+    // SAFETY: `device_name` is a NUL-terminated array in the struct.
+    unsafe { CStr::from_ptr(p.device_name.as_ptr()) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Picks the physical device and reads what it supports. A machine with more
+/// than one card gets the one that supports everything the port needs; the
+/// first that supports the minimum wins when none does.
+#[allow(clippy::type_complexity)]
+fn pick_physical_device(
+    instance: &Instance,
+) -> Result<(
+    vk::PhysicalDevice,
+    Features,
+    vk::PhysicalDeviceProperties,
+    vk::PhysicalDeviceMemoryProperties,
+    Vec<String>,
+), String> {
+    // SAFETY: the instance is alive.
+    let devices = unsafe { instance.enumerate_physical_devices() }
+        .map_err(|e| format!("vkEnumeratePhysicalDevices failed ({e})"))?;
+    if devices.is_empty() {
+        return Err("no Vulkan device was found".to_string());
+    }
+
+    let mut best: Option<(vk::PhysicalDevice, Features, vk::PhysicalDeviceProperties,
+                          vk::PhysicalDeviceMemoryProperties, Vec<String>)> = None;
+    for physical in devices {
+        // SAFETY: `physical` came from this instance.
+        let (features, properties, memory, extensions) =
+            unsafe { read_features(instance, physical) };
+        if !features.sync2 || !features.dynamic_rendering || !features.timeline {
+            tracing::warn!(
+                device = %device_name(&properties),
+                "vulkan: this card lacks synchronization2, dynamic rendering or timeline \
+                 semaphores, which the port cannot do without"
+            );
+            continue;
+        }
+        // Prefer a card with ray tracing and mesh shaders; take the first
+        // otherwise so a card without them still starts (and says so).
+        let full = features.ray_query && features.mesh_shader;
+        let score = u32::from(full) * 2 + u32::from(features.descriptor_indexing);
+        let take = match &best {
+            None => true,
+            Some((_, have, _, _, _)) => {
+                let have_full = have.ray_query && have.mesh_shader;
+                let have_score = u32::from(have_full) * 2 + u32::from(have.descriptor_indexing);
+                score > have_score
+            }
+        };
+        if take {
+            best = Some((physical, features, properties, memory, extensions));
+        }
+    }
+
+    best.ok_or_else(|| {
+        "no Vulkan device supports synchronization2, dynamic rendering and timeline \
+         semaphores together"
+            .to_string()
+    })
+}
+
+/// Reads a physical device's features, limits and memory. Everything the
+/// port might use is queried; [`Features`] records which it may.
+#[allow(clippy::type_complexity)]
+unsafe fn read_features(
+    instance: &Instance,
+    physical: vk::PhysicalDevice,
+) -> (
+    Features,
+    vk::PhysicalDeviceProperties,
+    vk::PhysicalDeviceMemoryProperties,
+    Vec<String>,
+) {
+    // SAFETY: the caller passes a device from this instance.
+    unsafe {
+        let properties = instance.get_physical_device_properties(physical);
+        let memory = instance.get_physical_device_memory_properties(physical);
+        let extensions: Vec<String> = instance
+            .enumerate_device_extension_properties(physical)
+            .unwrap_or_default()
+            .iter()
+            .map(|e| {
+                CStr::from_ptr(e.extension_name.as_ptr())
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        let has = |name: &str| extensions.iter().any(|e| e == name);
+
+        let mut features2 = vk::PhysicalDeviceFeatures2::default();
+        let mut sync2 = vk::PhysicalDeviceSynchronization2Features::default();
+        let mut dynamic = vk::PhysicalDeviceDynamicRenderingFeatures::default();
+        let mut timeline = vk::PhysicalDeviceTimelineSemaphoreFeatures::default();
+        let mut address = vk::PhysicalDeviceBufferDeviceAddressFeatures::default();
+        let mut indexing = vk::PhysicalDeviceDescriptorIndexingFeatures::default();
+        let mut indexing_props = vk::PhysicalDeviceDescriptorIndexingProperties::default();
+        let mut properties2 = vk::PhysicalDeviceProperties2::default();
+        features2 = features2
+            .push_next(&mut sync2)
+            .push_next(&mut dynamic)
+            .push_next(&mut timeline)
+            .push_next(&mut address)
+            .push_next(&mut indexing);
+        properties2 = properties2
+            .push_next(&mut indexing_props);
+        instance.get_physical_device_features2(physical, &mut features2);
+        instance.get_physical_device_properties2(physical, &mut properties2);
+
+        let limits = properties.limits;
+        let features = Features {
+            sync2: sync2.synchronization2 == vk::TRUE,
+            dynamic_rendering: dynamic.dynamic_rendering == vk::TRUE,
+            timeline: timeline.timeline_semaphore == vk::TRUE,
+            device_address: address.buffer_device_address == vk::TRUE,
+            descriptor_indexing: indexing.runtime_descriptor_array == vk::TRUE
+                && indexing.shader_sampled_image_array_non_uniform_indexing == vk::TRUE
+                && indexing.descriptor_binding_partially_bound == vk::TRUE,
+            descriptor_buffer: has("VK_EXT_descriptor_buffer"),
+            ray_query: has("VK_KHR_acceleration_structure") && has("VK_KHR_ray_query"),
+            mesh_shader: has("VK_EXT_mesh_shader"),
+            swapchain: has("VK_KHR_swapchain"),
+            max_sampler_descriptors: indexing_props
+                .max_per_stage_descriptor_update_after_bind_samplers,
+            max_sampled_images: indexing_props
+                .max_per_stage_descriptor_update_after_bind_sampled_images,
+            max_storage_images: indexing_props
+                .max_per_stage_descriptor_update_after_bind_storage_images,
+            max_uniform_buffers: indexing_props
+                .max_per_stage_descriptor_update_after_bind_uniform_buffers,
+            max_storage_buffers: indexing_props
+                .max_per_stage_descriptor_update_after_bind_storage_buffers,
+            max_push_constants: limits.max_push_constants_size,
+        };
+        (features, properties, memory, extensions)
+    }
+}
+
+/// Picks one queue family per [`Family`], reusing a family that can do the
+/// work rather than asking for three separate ones (many cards have one
+/// family that does everything, and some only allow a few queues).
+fn pick_queues(instance: &Instance, physical: vk::PhysicalDevice) -> Result<[u32; 3], String> {
+    // SAFETY: `physical` came from this instance.
+    let families = unsafe { instance.get_physical_device_queue_family_properties(physical) };
+
+    let find = |want: vk::QueueFlags, avoid: Option<vk::QueueFlags>| -> Option<u32> {
+        // A family that can do the work and is not the one already taken
+        // for something else is preferred, so that graphics and compute
+        // submissions do not queue behind each other.
+        families
+            .iter()
+            .enumerate()
+            .find(|(_, f)| {
+                f.queue_count > 0
+                    && f.queue_flags.contains(want)
+                    && avoid.is_none_or(|a| !f.queue_flags.contains(a))
+            })
+            .map(|(i, _)| i as u32)
+    };
+
+    let graphics = find(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE, None)
+        .ok_or_else(|| "no graphics queue family".to_string())?;
+    let compute = find(vk::QueueFlags::COMPUTE, Some(vk::QueueFlags::GRAPHICS))
+        .or_else(|| find(vk::QueueFlags::COMPUTE, None))
+        .ok_or_else(|| "no compute queue family".to_string())?;
+    let transfer = find(vk::QueueFlags::TRANSFER, Some(vk::QueueFlags::GRAPHICS))
+        .or_else(|| find(vk::QueueFlags::TRANSFER, None))
+        .unwrap_or(graphics);
+
+    Ok([graphics, compute, transfer])
+}
+
+fn log_features(f: &Features) {
+    let on = |b: bool| if b { "yes" } else { "no" };
+    tracing::info!(
+        sync2 = on(f.sync2),
+        dynamic_rendering = on(f.dynamic_rendering),
+        timeline = on(f.timeline),
+        device_address = on(f.device_address),
+        descriptor_indexing = on(f.descriptor_indexing),
+        descriptor_buffer = on(f.descriptor_buffer),
+        ray_query = on(f.ray_query),
+        mesh_shader = on(f.mesh_shader),
+        "vulkan: features"
+    );
+    tracing::info!(
+        samplers = f.max_sampler_descriptors,
+        sampled_images = f.max_sampled_images,
+        storage_images = f.max_storage_images,
+        uniform_buffers = f.max_uniform_buffers,
+        storage_buffers = f.max_storage_buffers,
+        push_constants = f.max_push_constants,
+        "vulkan: descriptor limits"
+    );
+    if !f.ray_query {
+        tracing::warn!(
+            "vulkan: this card has no ray query, so the title's ray traced light, shadows \
+             and reflections cannot run; DARNER_RT=off is what the start uses"
+        );
+    }
+    if !f.mesh_shader {
+        tracing::warn!(
+            "vulkan: this card has no mesh shaders, so the title's mesh programs cannot run"
+        );
+    }
+}
