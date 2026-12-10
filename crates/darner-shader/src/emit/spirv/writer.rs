@@ -1,16 +1,16 @@
-﻿//! The SPIR-V writer: a built [`Module`] turned into a Vulkan module.
+//! The SPIR-V writer: a built [`Module`] turned into a Vulkan module.
 //!
 //! # Where this sits
 //!
-//! [`super::shader`] builds a [`Module`] through one interface â€” `void`, `int`,
+//! [`super::shader`] builds a [`Module`] through one interface — `void`, `int`,
 //! `float`, `ptr`, `named_struct`, `function`, `new_block`, `bin`, `cast`,
-//! `cmp`, `load`, `store`, `phi`, `terminate` and the rest â€” and the interface
+//! `cmp`, `load`, `store`, `phi`, `terminate` and the rest — and the interface
 //! is a small, GPU-neutral instruction set ([`crate::emit::bitcode::Op`]). Two sinks
 //! consume it:
 //!
-//! * [`crate::emit::bitcode::Module::write`] â€” LLVM 3.7 bitcode for DXIL, the D3D12
+//! * [`crate::emit::bitcode::Module::write`] — LLVM 3.7 bitcode for DXIL, the D3D12
 //!   host's shaders;
-//! * this module â€” SPIR-V, the Vulkan host's.
+//! * this module — SPIR-V, the Vulkan host's.
 //!
 //! The front half is shared. Only the encoding differs, which is why the port
 //! is a writer and not a second translator.
@@ -18,8 +18,8 @@
 //! # The one thing the DXIL sink never needed
 //!
 //! LLVM accepts a raw CFG; SPIR-V does not. Before a single instruction is
-//! written, [`super::structure`] derives the nested regions â€” `OpSelectionMerge`
-//! at every two-way branch, `OpLoopMerge` at every loop header â€” and the order
+//! written, [`super::structure`] derives the nested regions — `OpSelectionMerge`
+//! at every two-way branch, `OpLoopMerge` at every loop header — and the order
 //! in which blocks are emitted so those regions are contiguous. A program the
 //! structurer refuses is refused here too: this writer returns
 //! `Err(Refusal)` rather than emitting a module the driver would reject.
@@ -28,7 +28,7 @@
 //!
 //! This writes the *instruction* half of a shader: a `main` whose body is the
 //! lowered console instructions, with structured control flow and phis. It does
-//! **not** yet write the resource interface â€” bindings, push constants, the
+//! **not** yet write the resource interface — bindings, push constants, the
 //! bindless descriptor arrays, the entry-point interface. Those depend on the
 //! host binding model (the other DeepSeek's descriptor work) and are the next
 //! step. A module from here has no descriptors, so it is a *compute kernel with
@@ -64,7 +64,7 @@ const MAGIC: u32 = 0x0723_0203;
 /// clean here; 1.6 would force a newer driver than the floor allows.
 const VERSION: u32 = (1 << 16) | (3 << 8);
 /// The generator word: the low 16 bits are a tool id, the high 16 a version.
-/// Zero is "unknown", which is honest â€” this is not a registered tool.
+/// Zero is "unknown", which is honest — this is not a registered tool.
 const GENERATOR: u32 = 0;
 
 // Opcodes, from the SPIR-V specification's instruction table.
@@ -159,6 +159,15 @@ mod op {
     pub const LOAD: u32 = 61;
     pub const STORE: u32 = 62;
     pub const ATOMIC_I_INCREMENT: u32 = 234;
+    pub const ATOMIC_EXCHANGE: u32 = 229;
+    pub const ATOMIC_I_ADD: u32 = 234;
+    pub const ATOMIC_S_MIN: u32 = 236;
+    pub const ATOMIC_U_MIN: u32 = 237;
+    pub const ATOMIC_S_MAX: u32 = 238;
+    pub const ATOMIC_U_MAX: u32 = 239;
+    pub const ATOMIC_AND: u32 = 240;
+    pub const ATOMIC_I_OR: u32 = 241;
+    pub const ATOMIC_XOR: u32 = 242;
 }
 
 // Execution models and modes.
@@ -226,7 +235,7 @@ impl Words {
     }
 
     /// Writes an instruction with a result type and result id: the layout every
-    /// value-producing instruction uses (`OpTypeX`, `OpConstant`, `OpIAdd`, â€¦).
+    /// value-producing instruction uses (`OpTypeX`, `OpConstant`, `OpIAdd`, …).
     fn result(&mut self, opcode: u32, ty: u32, id: u32, operands: &[u32]) {
         let count = (operands.len() + 3) as u32;
         self.out.push((count << 16) | opcode);
@@ -352,7 +361,7 @@ pub(crate) fn write(
     //
     // A `createHandleFromBinding` result is not a value: it is the memory the
     // following intrinsic reads through. So instead of giving it an id of its
-    // own, its id *is* the id of the variable it names â€” the instruction is
+    // own, its id *is* the id of the variable it names — the instruction is
     // rewritten to point at the variable. That is why this pass runs after the
     // instruction ids are allocated: it overwrites the handle instructions'
     // ids with the variable ids, and frees nothing, because a handle
@@ -392,7 +401,7 @@ pub(crate) fn write(
         // the resource, not a new one. Its result is therefore the same
         // variable as its operand's, so the store that consumes the annotated
         // handle reaches the variable. Without this the annotated handle would
-        // keep its own (undefined) id and the access chain would name garbage â€”
+        // keep its own (undefined) id and the access chain would name garbage —
         // the driver crashed on exactly that.
         for (i, inst) in module.insts.iter().enumerate() {
             let Op::Call(f, args) = &inst.op else { continue };
@@ -664,6 +673,10 @@ pub(crate) fn write(
         };
         res.four = Some(small(4));
         res.dword_offsets = (0..4).map(|k| small(k)).collect();
+        // The atomic scope `Device` is 1 and the semantics `Relaxed` is 0; the
+        // latter is the same constant an access chain starts with.
+        res.atomic_scope = Some(small(1));
+        res.atomic_relaxed = Some(zero);
 
         // Decorations go in the annotation section, which precedes every type
         // and global. They are collected here and spliced in before the type
@@ -1055,6 +1068,44 @@ fn emit_intrinsic(
             Ok(())
         }
 
+        // A raw buffer atomic: `atomicBinOp.i32(handle, code, byte, u, u, v)`
+        // where `code` is DXIL's atomic op (add 0, and 1, or 2, xor 3, smin 4,
+        // smax 5, umin 6, umax 7, exchange 8). The pointer is a `StorageBuffer`
+        // i32 at the dword offset; the scope is Device (1) and the semantics
+        // Relaxed (0), which is what a plain atomic means. The result is the
+        // value *before* the operation, which is what DXIL returns.
+        "atomicBinOp.i32" => {
+            let h = ops.first().copied().ok_or(Unwritable::Intrinsic)?;
+            let code = super::intrinsics::const_int(module, ops.get(1).copied().ok_or(Unwritable::Intrinsic)?)
+                .ok_or(Unwritable::Intrinsic)?;
+            let at = ops.get(2).copied().ok_or(Unwritable::Intrinsic)?;
+            let v = ops.get(5).copied().ok_or(Unwritable::Intrinsic)?;
+            let ptr = res.storage_i32_ptr.ok_or(Unwritable::Intrinsic)?;
+            let shift = res.shift_two.ok_or(Unwritable::Intrinsic)?;
+            let zero = res.zero.ok_or(Unwritable::Intrinsic)?;
+            let scope = res.atomic_scope.ok_or(Unwritable::Intrinsic)?;
+            let sem = res.atomic_relaxed.ok_or(Unwritable::Intrinsic)?;
+            let dword = ids.take();
+            w.result(op::SHIFT_RIGHT_ARITHMETIC, res.i32, dword, &[operand(at), shift]);
+            let chain = ids.take();
+            w.result(op::ACCESS_CHAIN, ptr, chain, &[operand(h), zero, dword]);
+            // Opcode 8 is exchange; everything else is a read-modify-write.
+            let spirv = match code {
+                0 => op::ATOMIC_I_ADD,
+                1 => op::ATOMIC_AND,
+                2 => op::ATOMIC_I_OR,
+                3 => op::ATOMIC_XOR,
+                4 => op::ATOMIC_S_MIN,
+                5 => op::ATOMIC_S_MAX,
+                6 => op::ATOMIC_U_MIN,
+                7 => op::ATOMIC_U_MAX,
+                8 => op::ATOMIC_EXCHANGE,
+                _ => return Err(Unwritable::Intrinsic),
+            };
+            w.result(spirv, res.i32, _id, &[chain, scope, sem, operand(v)]);
+            Ok(())
+        }
+
         _ => Err(Unwritable::Intrinsic),
     }
 }
@@ -1067,10 +1118,10 @@ struct Res {
     i32: Id,
     /// `OpTypePointer StorageBuffer i32`.
     storage_i32_ptr: Option<Id>,
-    /// The `i32` constant `2`, the shift amount for a byteâ†’dword index.
+    /// The `i32` constant `2`, the shift amount for a byte→dword index.
     shift_two: Option<Id>,
     /// The `i32` constant `0`, the struct-member index an access chain starts
-    /// with (an `OpAccessChain` index is an id, never a literal â€” writing `0`
+    /// with (an `OpAccessChain` index is an id, never a literal — writing `0`
     /// there is the "Id is 0" the validator rejects).
     zero: Option<Id>,
     /// The module's `OpTypeBool` id, the result type of a compare.
@@ -1090,6 +1141,10 @@ struct Res {
     dword_offsets: Vec<Id>,
     /// The module's `f32` type id, for the float components of a load result.
     f32_ty: Option<Id>,
+    /// The `i32` constant `1`, the `Device` memory scope of an atomic.
+    atomic_scope: Option<Id>,
+    /// The `i32` constant `0`, the `Relaxed` memory semantics of an atomic.
+    atomic_relaxed: Option<Id>,
 }
 
 impl Res {
@@ -1514,6 +1569,22 @@ mod tests {
         match validator.validate(&words, None) {
             Ok(()) => println!("spirv-val: the UAV module is valid"),
             Err(e) => panic!("spirv-val rejected the UAV module: {e}"),
+        }
+    }
+
+    /// The atomic module (atomic add to a UAV) is valid SPIR-V.
+    #[test]
+    fn the_atomic_module_is_valid_spirv() {
+        let bytes = super::super::atomic_add_compute([1, 1, 1]);
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let validator = spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_3));
+        use spirv_tools::val::Validator;
+        match validator.validate(&words, None) {
+            Ok(()) => println!("spirv-val: the atomic module is valid"),
+            Err(e) => panic!("spirv-val rejected the atomic module: {e}"),
         }
     }
 

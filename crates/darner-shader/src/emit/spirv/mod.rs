@@ -338,3 +338,51 @@ pub fn root_cbv_to_uav_compute(threads: [u32; 3]) -> Vec<u8> {
     write(&m.view(), &flow, Stage::Compute { threads })
         .expect("a root-CBV-reading compute shader always writes")
 }
+
+/// A compute module that atomically adds a constant to `u0[0]`: `u0[0] += 7`.
+///
+/// This proves the atomic path: the `atomicBinOp.i32` lowers to an
+/// `OpAccessChain` and an `OpAtomicIAdd` with the `Device` scope and `Relaxed`
+/// semantics. The host seeds the UAV with a known value and dispatches one
+/// thread, so the readback is the seed plus the constant — no race.
+pub fn atomic_add_compute(threads: [u32; 3]) -> Vec<u8> {
+    use crate::emit::bitcode::{Attr, Module, Term};
+    use crate::emit::spirv::writer::{write, Stage};
+    use crate::ir::{Block, Exit, Program};
+
+    let mut s = crate::emit::shader::Shader::new(false);
+    let b = s.entry;
+    let uav = s.root_uav_handle(0);
+    let zero = s.m.i32(0);
+    let code = s.m.i32(0); // DXIL atomic op 0 = add.
+    let seven = s.m.i32(7);
+    let undef = s.m.undef(s.t.i32);
+    // `atomicBinOp.i32(handle, code, byte, undef, undef, value)`; the result is
+    // the value before the add, which this shader discards.
+    let _old = s.op(
+        b,
+        "atomicBinOp.i32",
+        Attr::NoUnwind,
+        s.t.i32,
+        78,
+        &[uav, code, zero, undef, undef, seven],
+    );
+    s.m.terminate(b, Term::Ret);
+
+    let m: Module = s.m;
+    let program = Program {
+        wave64: false,
+        vgprs: 4,
+        blocks: vec![Block {
+            offset: 0,
+            preds: Vec::new(),
+            phis: Vec::new(),
+            insts: Vec::new(),
+            exit: Exit::End,
+        }],
+        inputs: Vec::new(),
+    };
+    let flow = structure::structure(&program);
+    write(&m.view(), &flow, Stage::Compute { threads })
+        .expect("an atomic compute shader always writes")
+}
