@@ -45,6 +45,7 @@ pub(crate) mod pipeline;
 pub(crate) mod record;
 pub(crate) mod resource;
 pub(crate) mod retire;
+pub(crate) mod shader;
 pub(crate) mod suballoc;
 pub(crate) mod swapchain;
 pub(crate) mod sync;
