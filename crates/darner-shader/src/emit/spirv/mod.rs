@@ -527,6 +527,125 @@ pub fn gather_to_uav_compute(threads: [u32; 3]) -> Vec<u8> {
         .expect("a gathering compute shader always writes")
 }
 
+/// A compute module that reads one texel of a 2D texture at an integer
+/// coordinate and writes it to a root UAV:
+/// `u0[0] = textureLoad(heap[0], 0, 0, 0).x`.
+///
+/// This proves `textureLoad.f32` lowers to `OpImage` + `OpImageFetch` with an
+/// integer coordinate vector and a `Lod` operand.
+pub fn texture_load_to_uav_compute(threads: [u32; 3]) -> Vec<u8> {
+    use crate::emit::bitcode::{Attr, Cast, Module, Term};
+    use crate::emit::spirv::writer::{write, Stage};
+    use crate::ir::{Block, Exit, Program};
+
+    let mut s = crate::emit::shader::Shader::new(false);
+    let b = s.entry;
+    let zero = s.m.i32(0);
+    let image = s.heap_handle(b, zero, false, false, (2, 0));
+    let uav = s.root_uav_handle(0);
+    let u = s.m.undef(s.t.i32);
+    // textureLoad.f32(h, mip, x, y, z, u, u, u): mip 0, texel (0, 0).
+    let loaded = s.op(
+        b,
+        "textureLoad.f32",
+        Attr::ReadOnly,
+        s.t.res_ret,
+        66,
+        &[image, zero, zero, zero, zero, u, u, u],
+    );
+    let red = s.m.extract(b, loaded, 0);
+    let bits = s.m.cast(b, Cast::Bitcast, red, s.t.i32);
+    let undef2 = s.m.undef(s.t.i32);
+    let all = s.m.i8(3);
+    let align = s.m.i32(4);
+    s.op(
+        b,
+        "rawBufferStore.i32",
+        Attr::NoUnwind,
+        s.t.void,
+        140,
+        &[uav, zero, undef2, bits, bits, bits, bits, all, align],
+    );
+    s.m.terminate(b, Term::Ret);
+
+    let m: Module = s.m;
+    let program = Program {
+        wave64: false,
+        vgprs: 4,
+        blocks: vec![Block {
+            offset: 0,
+            preds: Vec::new(),
+            phis: Vec::new(),
+            insts: Vec::new(),
+            exit: Exit::End,
+        }],
+        inputs: Vec::new(),
+    };
+    let flow = structure::structure(&program);
+    write(&m.view(), &flow, Stage::Compute { threads })
+        .expect("a texel-fetching compute shader always writes")
+}
+
+/// A compute module that depth-compares a 2D texture and writes the result to a
+/// root UAV: `u0[0] = sampleCmp(heap[0], s0, 0, 0, 0.5, 0).x`.
+///
+/// This proves `sampleCmp.f32` lowers to `OpImageSampleDrefExplicitLod` at Lod 0,
+/// which needs the heap image declared as a depth image (`depth = 1`).
+pub fn sample_cmp_to_uav_compute(threads: [u32; 3]) -> Vec<u8> {
+    use crate::emit::bitcode::{Attr, Cast, Module, Term};
+    use crate::emit::spirv::writer::{write, Stage};
+    use crate::ir::{Block, Exit, Program};
+
+    let mut s = crate::emit::shader::Shader::new(false);
+    let b = s.entry;
+    let zero = s.m.i32(0);
+    let image = s.heap_handle(b, zero, false, false, (2, 0));
+    let sampler = s.heap_handle(b, zero, true, false, (14, 0));
+    let uav = s.root_uav_handle(0);
+    let u = s.m.f32(0.0f32.to_bits());
+    let reference = s.m.f32(0.5f32.to_bits());
+    // sampleCmp.f32(h, s, x, y, reference, clamp): reference 0.5.
+    let compared = s.op(
+        b,
+        "sampleCmp.f32",
+        Attr::ReadOnly,
+        s.t.res_ret,
+        64,
+        &[image, sampler, u, u, reference, u],
+    );
+    let result = s.m.extract(b, compared, 0);
+    let bits = s.m.cast(b, Cast::Bitcast, result, s.t.i32);
+    let undef2 = s.m.undef(s.t.i32);
+    let all = s.m.i8(3);
+    let align = s.m.i32(4);
+    s.op(
+        b,
+        "rawBufferStore.i32",
+        Attr::NoUnwind,
+        s.t.void,
+        140,
+        &[uav, zero, undef2, bits, bits, bits, bits, all, align],
+    );
+    s.m.terminate(b, Term::Ret);
+
+    let m: Module = s.m;
+    let program = Program {
+        wave64: false,
+        vgprs: 4,
+        blocks: vec![Block {
+            offset: 0,
+            preds: Vec::new(),
+            phis: Vec::new(),
+            insts: Vec::new(),
+            exit: Exit::End,
+        }],
+        inputs: Vec::new(),
+    };
+    let flow = structure::structure(&program);
+    write(&m.view(), &flow, Stage::Compute { threads })
+        .expect("a compare-sampling compute shader always writes")
+}
+
 /// The shared body of the three sample builders: sample heap slot 0 at (0, 0)
 /// with the given intrinsic (its own extra operands are the zero constants the
 /// gradient/level forms need), and store the red channel to `u0[0]`.

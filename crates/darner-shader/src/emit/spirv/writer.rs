@@ -97,8 +97,12 @@ mod op {
     /// `OpImageSampleExplicitLod`: a sample at an explicit level. A compute
     /// stage has no derivatives, so it must use this with `Lod 0`.
     pub const IMAGE_SAMPLE_EXPLICIT_LOD: u32 = 88;
+    /// `OpImageSampleDrefExplicitLod`: a depth comparison at an explicit level.
+    pub const IMAGE_SAMPLE_DREF_EXPLICIT_LOD: u32 = 90;
     /// `OpImageGather`: four texels gathered around a coordinate.
     pub const IMAGE_GATHER: u32 = 96;
+    /// `OpImageFetch`: one texel read at an integer coordinate (a `textureLoad`).
+    pub const IMAGE_FETCH: u32 = 95;
     pub const DECORATE: u32 = 71;
     pub const MEMBER_DECORATE: u32 = 72;
     pub const VARIABLE: u32 = 59;
@@ -399,7 +403,9 @@ pub(crate) fn write(
             }
         }
     }
-
+    // Whether any heap sample is a depth comparison. If so the heap's image type
+    // must be a depth image (`OpImageSampleDref*` accepts only a depth image).
+    let depth_heap = super::intrinsics::samples_depth(module);
     // ---- pass 2b: the resource variables the handles name -----------------
     //
     // A `createHandleFromBinding` result is not a value: it is the memory the
@@ -858,11 +864,14 @@ pub(crate) fn write(
             }
             let (dim, arrayed) = image_dims[0];
             let f32_ty = res.f32_ty.ok_or(Unwritable::Unsupported("no f32 for the image heap"))?;
-            // `OpTypeImage sampled_type Dim depth arrayed ms sampled format`.
+            // `OpTypeImage sampled_type Dim depth arrayed ms sampled format`. A
+            // compare sample needs `depth = 1`; an ordinary sample keeps a
+            // colour image (`depth = 0`).
+            let depth = if depth_heap { 1 } else { 0 };
             let img = ids.take();
             w.inst(
                 op::TYPE_IMAGE,
-                &[img, f32_ty, dim, 0 /* not depth */, arrayed as u32, 0 /* not ms */, 1 /* sampled */, 0 /* Unknown format */],
+                &[img, f32_ty, dim, depth, arrayed as u32, 0 /* not ms */, 1 /* sampled */, 0 /* Unknown format */],
             );
             let si = ids.take();
             w.inst(op::TYPE_SAMPLED_IMAGE, &[si, img]);
@@ -871,6 +880,9 @@ pub(crate) fn write(
             w.inst(op::TYPE_VECTOR, &[v4, f32_ty, 4]);
             let v2 = ids.take();
             w.inst(op::TYPE_VECTOR, &[v2, f32_ty, 2]);
+            // The integer coordinate vector a texel fetch needs.
+            let i2 = ids.take();
+            w.inst(op::TYPE_VECTOR, &[i2, res.i32, 2]);
             // The `f32` constant 0.0 (bits 0), the explicit LOD of a compute
             // sample.
             let fzero = ids.take();
@@ -900,6 +912,7 @@ pub(crate) fn write(
             res.image_dim = Some((dim, arrayed));
             res.f32_vec4 = Some(v4);
             res.f32_vec2 = Some(v2);
+            res.i32_vec2 = Some(i2);
             res.f32_zero = Some(fzero);
         }
 
@@ -1242,6 +1255,51 @@ fn emit_intrinsic(
             Ok(())
         }
 
+        // A depth comparison: `sampleCmp.f32(handle, sampler, x, y, reference,
+        // clamp)` and `sampleCmpLevelZero.f32(handle, sampler, x, y,
+        // reference)`. Both are `OpImageSampleDrefExplicitLod` at Lod 0 (a
+        // compute stage has no derivatives). A depth sample returns a single
+        // scalar, which becomes the `ResRet` struct's first float; the other
+        // three are zero.
+        "sampleCmp.f32" | "sampleCmpLevelZero.f32" => {
+            let h = ops.first().copied().ok_or(Unwritable::Intrinsic)?;
+            let (dim, _arrayed) = res.image_dim.ok_or(Unwritable::Intrinsic)?;
+            let sampled_ty = res.sampled_ty.ok_or(Unwritable::Intrinsic)?;
+            let v2 = res.f32_vec2.ok_or(Unwritable::Intrinsic)?;
+            let f32_ty = res.f32_ty.ok_or(Unwritable::Intrinsic)?;
+            let zero_i32 = res.zero.ok_or(Unwritable::Intrinsic)?;
+            let fzero = res.f32_zero.ok_or(Unwritable::Intrinsic)?;
+            if dim != 1 {
+                return Err(Unwritable::Unsupported("a compare-sample of a non-2D image"));
+            }
+            let cx = ops.get(2).copied().ok_or(Unwritable::Intrinsic)?;
+            let cy = ops.get(3).copied().ok_or(Unwritable::Intrinsic)?;
+            // The reference value is the float after the coordinate; the clamp
+            // (sampleCmp only) follows it and is not needed for the explicit
+            // form.
+            let reference = ops.get(4).copied().ok_or(Unwritable::Intrinsic)?;
+            let coord = ids.take();
+            w.result(op::COMPOSITE_CONSTRUCT, v2, coord, &[operand(cx), operand(cy)]);
+            let si = ids.take();
+            w.result(op::LOAD, sampled_ty, si, &[operand(h)]);
+            let compared = ids.take();
+            w.result(
+                op::IMAGE_SAMPLE_DREF_EXPLICIT_LOD,
+                f32_ty,
+                compared,
+                &[si, coord, operand(reference), 2, fzero],
+            );
+            // The comparison is the struct's first float; the rest are zero.
+            let mut fields = Vec::with_capacity(5);
+            fields.push(compared);
+            for _ in 0..3 {
+                fields.push(fzero);
+            }
+            fields.push(zero_i32);
+            w.result(op::COMPOSITE_CONSTRUCT, _ty, _id, &fields);
+            Ok(())
+        }
+
         // A gather: `textureGather.f32(handle, sampler, x, y, component)` reads
         // four texels around the coordinate and returns them as a `ResRet`
         // struct. It is `OpImageGather` with a `Lod 0` operand (a compute stage
@@ -1274,6 +1332,52 @@ fn emit_intrinsic(
                 v4,
                 texel,
                 &[si, coord, operand(component)],
+            );
+            let mut fields = Vec::with_capacity(5);
+            for comp in 0..4u32 {
+                let f = ids.take();
+                w.result(op::COMPOSITE_EXTRACT, f32_ty, f, &[texel, comp]);
+                fields.push(f);
+            }
+            fields.push(zero_i32);
+            w.result(op::COMPOSITE_CONSTRUCT, _ty, _id, &fields);
+            Ok(())
+        }
+
+        // A texel fetch: `textureLoad.f32(handle, mip, x, y, …)` reads the texel
+        // at integer coordinate (x, y) at mip level `mip`. It is `OpImageFetch`,
+        // which takes an `OpImage` (not a sampled image), so the image is pulled
+        // out of the combined descriptor first. The coordinate is an integer
+        // vec2; the level is a `Lod` operand. The texel is unpacked into the
+        // `ResRet` struct.
+        "textureLoad.f32" => {
+            let h = ops.first().copied().ok_or(Unwritable::Intrinsic)?;
+            let mip = ops.get(1).copied().ok_or(Unwritable::Intrinsic)?;
+            let (dim, _arrayed) = res.image_dim.ok_or(Unwritable::Intrinsic)?;
+            let sampled_ty = res.sampled_ty.ok_or(Unwritable::Intrinsic)?;
+            let image_ty = res.image_ty.ok_or(Unwritable::Intrinsic)?;
+            let v4 = res.f32_vec4.ok_or(Unwritable::Intrinsic)?;
+            let i2 = res.i32_vec2.ok_or(Unwritable::Intrinsic)?;
+            let f32_ty = res.f32_ty.ok_or(Unwritable::Intrinsic)?;
+            let zero_i32 = res.zero.ok_or(Unwritable::Intrinsic)?;
+            if dim != 1 {
+                return Err(Unwritable::Unsupported("a texel fetch of a non-2D image"));
+            }
+            let cx = ops.get(2).copied().ok_or(Unwritable::Intrinsic)?;
+            let cy = ops.get(3).copied().ok_or(Unwritable::Intrinsic)?;
+            let coord = ids.take();
+            w.result(op::COMPOSITE_CONSTRUCT, i2, coord, &[operand(cx), operand(cy)]);
+            // Load the combined descriptor, then the image inside it.
+            let si = ids.take();
+            w.result(op::LOAD, sampled_ty, si, &[operand(h)]);
+            let img = ids.take();
+            w.result(op::IMAGE, image_ty, img, &[si]);
+            let texel = ids.take();
+            w.result(
+                op::IMAGE_FETCH,
+                v4,
+                texel,
+                &[img, coord, 2, operand(mip)],
             );
             let mut fields = Vec::with_capacity(5);
             for comp in 0..4u32 {
@@ -1454,6 +1558,8 @@ struct Res {
     f32_vec4: Option<Id>,
     /// `OpTypeVector f32 2`, the coordinate type of a 2D sample.
     f32_vec2: Option<Id>,
+    /// `OpTypeVector i32 2`, the coordinate type of a 2D texel fetch.
+    i32_vec2: Option<Id>,
     /// The `f32` constant `0`, the explicit LOD of a compute-stage sample.
     f32_zero: Option<Id>,
     /// The resource kind of each descriptor-heap handle, keyed by its result
@@ -1984,6 +2090,39 @@ mod tests {
         match validator.validate(&words, None) {
             Ok(()) => println!("spirv-val: the gather module is valid"),
             Err(e) => panic!("spirv-val rejected the gather module: {e}"),
+        }
+    }
+
+    /// The `textureLoad` module is valid SPIR-V: `OpImage` + `OpImageFetch`.
+    #[test]
+    fn the_texture_load_module_is_valid_spirv() {
+        let bytes = super::super::texture_load_to_uav_compute([1, 1, 1]);
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let validator = spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_3));
+        use spirv_tools::val::Validator;
+        match validator.validate(&words, None) {
+            Ok(()) => println!("spirv-val: the textureLoad module is valid"),
+            Err(e) => panic!("spirv-val rejected the textureLoad module: {e}"),
+        }
+    }
+
+    /// The `sampleCmp` module is valid SPIR-V: `OpImageSampleDrefExplicitLod`
+    /// with a depth heap image.
+    #[test]
+    fn the_sample_cmp_module_is_valid_spirv() {
+        let bytes = super::super::sample_cmp_to_uav_compute([1, 1, 1]);
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let validator = spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_3));
+        use spirv_tools::val::Validator;
+        match validator.validate(&words, None) {
+            Ok(()) => println!("spirv-val: the sampleCmp module is valid"),
+            Err(e) => panic!("spirv-val rejected the sampleCmp module: {e}"),
         }
     }
 

@@ -132,6 +132,22 @@ pub(crate) fn is_intrinsic(view: &crate::emit::bitcode::View<'_>, op: &Op) -> bo
     matches!(op, Op::Call(f, _) if call_name(view, *f).starts_with("dx.op."))
 }
 
+/// Whether the module makes any depth-comparison sample (`sampleCmp` /
+/// `sampleCmpLevelZero`). A compare sample needs the heap's `OpTypeImage` to be
+/// a **depth** image (`depth = 1`), because `OpImageSampleDref*` only accepts a
+/// depth image. The heap is one binding, so one image type: a shader that
+/// compares through the heap declares it depth. Returns `false` when no compare
+/// sample is present, so an ordinary `sample` keeps a colour image.
+pub(crate) fn samples_depth(view: &crate::emit::bitcode::View<'_>) -> bool {
+    view.insts.iter().any(|inst| match &inst.op {
+        Op::Call(f, _) => {
+            let name = short_name(call_name(view, *f));
+            name.starts_with("sampleCmp")
+        }
+        _ => false,
+    })
+}
+
 /// The SPIR-V image dimension (`Dim`) a DXIL resource kind names, or `None`
 /// when the kind is not a sampled image (a buffer, a structured buffer, a
 /// sampler). DXIL's `ResourceKind` low five bits (`props0 & 0x1F`) are:
