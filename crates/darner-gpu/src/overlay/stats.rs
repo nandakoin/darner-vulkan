@@ -819,7 +819,7 @@ impl Panel {
         }
         if parts.cpu {
             let busy = f.map_or(f32::NAN, |f| f[BUSY] as f32);
-            let (limit, tone) = super::perf::limits::limit(Some(fps as f32), busy, making[2]);
+            let (limit, tone) = super::perf::limits::limit(Some(fps as f32), busy, making[2], crate::frame::rate_cap());
             // Little free memory shows in the note's colour.
             let free_colour = if free < (3u64 << 30) { theme::AMBER } else { theme::TEXT };
             let percent = |v: Option<f64>| v.map_or_else(|| "-".to_owned(), |v| format!("{v:.0}%"));

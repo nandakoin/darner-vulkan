@@ -93,7 +93,13 @@ pub(in crate::overlay) fn pc_memory() -> (u64, u64) {
 }
 
 /// What limits the frame rate: the verdict and its tone.
-pub(in crate::overlay) fn limit(fps: Option<f32>, busy: f32, making: u64) -> (String, Tone) {
+/// Names what limits the frame rate.
+///
+/// `cap` is the frame-rate cap the title's settings hold (`frame::rate_cap`):
+/// 0 or 1000 mean "none known" / "no cap". It is a **parameter, not a global
+/// read**, so the verdict is a pure function of its inputs and can be tested
+/// without racing the process-wide rate atomic.
+pub(in crate::overlay) fn limit(fps: Option<f32>, busy: f32, making: u64, cap: u32) -> (String, Tone) {
     if making > 0 {
         return (format!("shaders ({making} compiling)"), Tone::Fixed);
     }
@@ -103,10 +109,27 @@ pub(in crate::overlay) fn limit(fps: Option<f32>, busy: f32, making: u64) -> (St
     if busy >= GPU_BUSY {
         return (format!("GPU (busy {busy:.0}%)"), Tone::Fixed);
     }
-    if let Some(fps) = fps
-        && let Some(cap) = [30.0f32, 40.0, 60.0].into_iter().find(|cap| (fps - cap).abs() <= cap * 0.02)
+    // The cap the title's settings actually hold, when it is known. This is
+    // authoritative: comparing the frame rate against the real cap tells a
+    // capped run apart from a slow one. A proximity test alone cannot -- a
+    // genuinely GPU-limited 29.4 fps sits within 2 % of 30 and would be read as
+    // "frame cap 30", which is the one misreading that would send a port in the
+    // wrong direction. A cap of 0 or 1000 is "none" and is not a cap.
+    let capped_by = if matches!(cap, 1..=999) { Some(cap as f32) } else { None };
+    if let Some(cap) = capped_by
+        && let Some(fps) = fps
+        && (fps - cap).abs() <= cap * 0.02
     {
         return (format!("frame cap {cap:.0}"), Tone::Value);
+    }
+    if capped_by.is_none()
+        && let Some(fps) = fps
+        && let Some(cap) = [30.0f32, 40.0, 60.0].into_iter().find(|cap| (fps - cap).abs() <= cap * 0.02)
+    {
+        // No cap is known yet (the title has not applied its settings): fall
+        // back to the rate itself, and say so, because a slow frame near 30 is
+        // indistinguishable from a 30 cap without the settings.
+        return (format!("~frame cap {cap:.0} (unconfirmed)"), Tone::Dim);
     }
     (format!("CPU (GPU {busy:.0}%)"), Tone::Fixed)
 }
@@ -115,9 +138,9 @@ pub(in crate::overlay) fn limit(fps: Option<f32>, busy: f32, making: u64) -> (St
 /// `busy` the card's busy share in percent (NaN before the frame line's
 /// first second), `vram` the card's memory in use and its budget, `making`
 /// the host pipelines being made now.
-pub(super) fn lines(fps: Option<f32>, busy: f32, vram: Option<(u64, u64)>, making: u64) -> Vec<(&'static str, String, Tone)> {
+pub(super) fn lines(fps: Option<f32>, busy: f32, vram: Option<(u64, u64)>, making: u64, cap: u32) -> Vec<(&'static str, String, Tone)> {
     let mut out = Vec::new();
-    let (verdict, tone) = limit(fps, busy, making);
+    let (verdict, tone) = limit(fps, busy, making, cap);
     out.push(("limit", verdict, tone));
     if let Some((used, budget)) = vram
         && budget > 0
@@ -135,4 +158,77 @@ pub(super) fn lines(fps: Option<f32>, busy: f32, vram: Option<(u64, u64)>, makin
     let tone = if free < 3 << 30 { Tone::Fixed } else { Tone::Value };
     out.push(("RAM free", format!("{:.1} / {:.0} GB", gb(free), gb(total)), tone));
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A compiling shader is named first: while pipelines are being made, the
+    /// frame rate is the compiler's, not the driver's.
+    #[test]
+    fn compiling_shaders_are_named_before_anything_else() {
+        let (what, _) = limit(Some(30.0), 99.0, 7, 30);
+        assert_eq!(what, "shaders (7 compiling)");
+    }
+
+    /// A busy card is the GPU, whatever the rate happens to be. This is the
+    /// reading that gives the port a case, so it must win over a cap guess.
+    #[test]
+    fn a_busy_card_is_the_gpu() {
+        let (what, _) = limit(Some(30.0), 97.0, 0, 30);
+        assert_eq!(what, "GPU (busy 97%)");
+    }
+
+    /// **The ambiguity that matters.** A genuinely GPU-limited run at 29.4 fps
+    /// is within 2 % of 30. With the real cap known to be 60, it must be read as
+    /// the CPU, not as a 30 cap -- misreading this is what would send the port
+    /// in the wrong direction.
+    #[test]
+    fn a_slow_frame_near_thirty_is_not_a_thirty_cap_when_the_cap_is_sixty() {
+        let (what, _) = limit(Some(29.4), 40.0, 0, 60);
+        assert_eq!(what, "CPU (GPU 40%)", "29.4 fps under a 60 cap is slow, not capped");
+    }
+
+    /// With no cap known yet, a rate near 30 is only a guess, and the row says
+    /// so rather than asserting a cap it cannot know.
+    #[test]
+    fn an_unknown_cap_makes_the_rate_a_guess() {
+        for cap in [0u32, 1000] {
+            // 29.8 is inside 2 % of 30 with margin; 29.4 sits exactly on the
+            // boundary and is a floating-point coin toss, not a test.
+            let (what, _) = limit(Some(29.8), 40.0, 0, cap);
+            assert!(
+                what.starts_with("~frame cap 30 (unconfirmed)"),
+                "cap {cap} is not known, so the rate is a guess and must say so: {what}"
+            );
+        }
+    }
+
+    /// With the cap genuinely at 30, a rate at 30 is the cap.
+    #[test]
+    fn a_rate_at_the_known_cap_is_the_cap() {
+        let (what, _) = limit(Some(30.0), 20.0, 0, 30);
+        assert_eq!(what, "frame cap 30");
+        let (what, _) = limit(Some(143.0), 60.0, 0, 144);
+        assert_eq!(what, "frame cap 144", "a cap other than 30/40/60 counts too");
+    }
+
+    /// A known cap of 1000 is the title's "no cap", and 0 is "not known yet":
+    /// neither may be reported as a cap.
+    #[test]
+    fn no_cap_is_not_a_cap() {
+        for cap in [0u32, 1000] {
+            let (what, _) = limit(Some(120.0), 50.0, 0, cap);
+            assert_eq!(what, "CPU (GPU 50%)", "cap {cap} is no cap");
+        }
+    }
+
+    /// Before the first second the card's busy share is unknown, and a verdict
+    /// must not be invented from a number that is not there.
+    #[test]
+    fn an_unknown_busy_share_says_nothing() {
+        let (what, _) = limit(Some(30.0), f32::NAN, 0, 30);
+        assert_eq!(what, "-");
+    }
 }

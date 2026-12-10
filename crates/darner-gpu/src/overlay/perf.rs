@@ -378,7 +378,7 @@ mod sampler {
                 let fps = (n > 0).then(|| n as f32 * 1000.0 / sum);
                 let vram = crate::host::host().and_then(|h| h.video_memory_groups()).map(|g| (g[0][1], g[0][0]));
                 let making = crate::pipeline::host_counts()[2];
-                for (label, value, tone) in super::limits::lines(fps, busy, vram, making) {
+                for (label, value, tone) in super::limits::lines(fps, busy, vram, making, crate::frame::rate_cap()) {
                     rows.push(line(label, value, tone));
                 }
             }
