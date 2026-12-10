@@ -59,6 +59,16 @@
 //! save a few thousand `vkUpdateDescriptorSets` calls at load time and nothing
 //! in the frame. It is recorded in [`Features::descriptor_buffer`] for a later
 //! round rather than being built now.
+//!
+//! # Why the module is `allow(dead_code)` for now
+//!
+//! The whole descriptor model is built and proven by tests that allocate real
+//! sets on the 5070 Ti, but `host()` does not wire the Vulkan backend yet, so
+//! nothing in the *library* constructs a `Layout` or a `Pool`. The allow is
+//! scoped to this module and removed when the backend is switched on; it is not
+//! a blanket silence.
+
+#![allow(dead_code)]
 
 use ash::vk;
 
@@ -84,8 +94,23 @@ pub(crate) const SET_HEAPS: u32 = 2;
 pub(crate) const SET_COUNT: u32 = 3;
 
 /// Binding numbers inside [`SET_HEAPS`].
+///
+/// `HEAP_VIEWS` is the bindless `ResourceDescriptorHeap[]` as **buffers**
+/// (`STORAGE_BUFFER`): the title reads raw buffers through it
+/// (`rawBufferStore` to the loop-report slot, structured loads). `HEAP_IMAGES`
+/// is the same heap as **sampled images** (`COMBINED_IMAGE_SAMPLER`): a texture
+/// read through `ResourceDescriptorHeap[index]` with `createHandleFromHeap`
+/// needs an `OpTypeImage`/`OpTypeSampledImage`, which only a
+/// `SAMPLED_IMAGE`/`COMBINED_IMAGE_SAMPLER` descriptor can be -- a
+/// `STORAGE_BUFFER` cannot be sampled. `COMBINED_IMAGE_SAMPLER` rather than
+/// `SAMPLED_IMAGE` + a separate sampler because the title's heap sampler
+/// travels with the view in the same heap index, so the shader gets a ready
+/// `OpTypeSampledImage` from one index and no separate sampler binding.
+/// `HEAP_SAMPLERS` remains for the cases the title samples with an explicit
+/// sampler index (a `SamplerDescriptorHeap[]` read).
 pub(crate) const HEAP_VIEWS: u32 = 0;
 pub(crate) const HEAP_SAMPLERS: u32 = 1;
+pub(crate) const HEAP_IMAGES: u32 = 2;
 
 /// How a signature's user data is reached.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -199,8 +224,15 @@ impl Layout {
                 .binding(HEAP_SAMPLERS)
                 .descriptor_type(vk::DescriptorType::SAMPLER)
                 .descriptor_count(runtime.features.max_sampler_descriptors.max(1)),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(HEAP_IMAGES)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .descriptor_count(runtime.features.max_sampled_images.max(1)),
         ];
         let heap_flags = [
+            vk::DescriptorBindingFlags::PARTIALLY_BOUND
+                | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND
+                | vk::DescriptorBindingFlags::VARIABLE_DESCRIPTOR_COUNT,
             vk::DescriptorBindingFlags::PARTIALLY_BOUND
                 | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND
                 | vk::DescriptorBindingFlags::VARIABLE_DESCRIPTOR_COUNT,
@@ -364,6 +396,11 @@ impl Pool {
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::STORAGE_BUFFER)
                 .descriptor_count(sets * views),
+            // The image heap (set 2, binding 2) is `COMBINED_IMAGE_SAMPLER`,
+            // one per `ResourceDescriptorHeap` slot the title may sample from.
+            vk::DescriptorPoolSize::default()
+                .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .descriptor_count(sets * views),
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::UNIFORM_BUFFER)
                 .descriptor_count(sets * 64),
@@ -511,8 +548,40 @@ pub(crate) fn write_image(
     unsafe { runtime.device().update_descriptor_sets(&[write], &[]) };
 }
 
-/// Writes one sampler into the bindless sampler heap (set 2, binding
-/// [`HEAP_SAMPLERS`]).
+/// Writes one sampled image **and its sampler** into the bindless image heap
+/// (set 2, binding [`HEAP_IMAGES`]).
+///
+/// The image heap is `COMBINED_IMAGE_SAMPLER`: one descriptor carries both the
+/// image view and the sampler, so the shader reads `ResourceDescriptorHeap[i]`
+/// and gets a ready `OpTypeSampledImage` with no separate sampler binding. This
+/// is the write the title's `createHandleFromHeap(index, sampler=false)` leads
+/// to when the heap slot holds a texture.
+///
+/// `layout` is the layout the image will be in when the shader samples it -- the
+/// port keeps in-use images in `GENERAL`, or `SHADER_READ_ONLY_OPTIMAL` for a
+/// sampled-only one.
+pub(crate) fn write_combined(
+    runtime: &Runtime,
+    set: vk::DescriptorSet,
+    array_element: u32,
+    view: vk::ImageView,
+    sampler: vk::Sampler,
+    layout: vk::ImageLayout,
+) {
+    let image_info = [vk::DescriptorImageInfo::default()
+        .image_view(view)
+        .sampler(sampler)
+        .image_layout(layout)];
+    let write = vk::WriteDescriptorSet::default()
+        .dst_set(set)
+        .dst_binding(HEAP_IMAGES)
+        .dst_array_element(array_element)
+        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+        .image_info(&image_info);
+    // SAFETY: the set, view and sampler outlive the call; the set is writable
+    // after binding.
+    unsafe { runtime.device().update_descriptor_sets(&[write], &[]) };
+}
 pub(crate) fn write_sampler(
     runtime: &Runtime,
     set: vk::DescriptorSet,
@@ -734,6 +803,91 @@ mod tests {
         unsafe {
             runtime.device().destroy_sampler(sampler, None);
             runtime.device().destroy_buffer(buffer, None);
+            runtime.device().free_memory(memory.0, None);
+            pool.free(runtime, &sets);
+            pool.destroy(runtime);
+            layout.destroy(runtime);
+        }
+    }
+
+    /// The image heap (set 2, binding [`HEAP_IMAGES`]) takes a
+    /// `COMBINED_IMAGE_SAMPLER`: a real image view plus a sampler written into
+    /// one heap slot, which is what the title's `ResourceDescriptorHeap[i]`
+    /// texture read needs. A `COMBINED_IMAGE_SAMPLER` descriptor with a missing
+    /// sampler or a `STORAGE_BUFFER`-typed binding would be a validation error,
+    /// so reaching the end without one is the proof the texture path's
+    /// descriptor is well-formed.
+    #[test]
+    fn the_image_heap_takes_a_combined_image_sampler() {
+        let Some(runtime) = Runtime::get() else {
+            return;
+        };
+        if super::super::device::too_starved_to_submit() {
+            return;
+        }
+        let (Some(mut layout), Some(mut pool)) = (
+            Layout::new(runtime, &[], &[], &[], 0, 0),
+            Pool::new(runtime, 2),
+        ) else {
+            panic!("a layout and a pool should be made");
+        };
+        let sets = pool.allocate(runtime, &layout).expect("three sets");
+        let [_set0, _set1, set2] = sets;
+
+        // A small sampled image and its view.
+        let image_info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(vk::Format::R8G8B8A8_UNORM)
+            .extent(vk::Extent3D { width: 4, height: 4, depth: 1 })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(vk::ImageUsageFlags::SAMPLED)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        // SAFETY: plain creation.
+        let image = unsafe { runtime.device().create_image(&image_info, None) }.expect("image");
+        // SAFETY: not bound yet.
+        let requirements = unsafe { runtime.device().get_image_memory_requirements(image) };
+        let memory = super::super::memory::allocate(
+            runtime, &requirements, super::super::memory::Kind::Default, false, false, "heap image",
+        ).expect("image memory");
+        // SAFETY: the memory fits.
+        unsafe { runtime.device().bind_image_memory(image, memory.0, 0) }.expect("bind");
+
+        let view_info = vk::ImageViewCreateInfo::default()
+            .image(image)
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(vk::Format::R8G8B8A8_UNORM)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1,
+            });
+        // SAFETY: `image` is live.
+        let view = unsafe { runtime.device().create_image_view(&view_info, None) }.expect("view");
+
+        let sampler_info = vk::SamplerCreateInfo::default()
+            .mag_filter(vk::Filter::LINEAR)
+            .min_filter(vk::Filter::LINEAR);
+        // SAFETY: plain creation.
+        let sampler = unsafe { runtime.device().create_sampler(&sampler_info, None) }.expect("sampler");
+
+        // Write the combined image sampler into heap slot 7.
+        write_combined(
+            runtime,
+            set2,
+            7,
+            view,
+            sampler,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        );
+
+        // Reaching here without a driver error is the assertion.
+        // SAFETY: nothing was bound or submitted.
+        unsafe {
+            runtime.device().destroy_sampler(sampler, None);
+            runtime.device().destroy_image_view(view, None);
+            runtime.device().destroy_image(image, None);
             runtime.device().free_memory(memory.0, None);
             pool.free(runtime, &sets);
             pool.destroy(runtime);
