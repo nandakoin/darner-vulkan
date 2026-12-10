@@ -245,6 +245,9 @@ const CAP_SHADER: u32 = 1;
 const CAP_INT8: u32 = 39;
 const CAP_INT16: u32 = 22;
 const CAP_INT64: u32 = 11;
+/// `Int64Atomics`: an atomic on a 64-bit integer, from `atomicBinOp.i64` /
+/// `atomicCompareExchange.i64`.
+const CAP_INT64_ATOMICS: u32 = 12;
 const CAP_FLOAT16: u32 = 9;
 /// `Float64`: a 64-bit float (`OpTypeFloat 64`), from `makeDouble`/`splitDouble`.
 const CAP_FLOAT64: u32 = 10;
@@ -577,6 +580,11 @@ pub(crate) fn write(
     let mut wave_lane_id = false;
     let mut want_group_id = false;
     let mut want_local_id = false;
+    // A `makeDouble`/`splitDouble`/`waveActiveOp.f64` needs the module's 64-bit
+    // float and a `uvec2` to bitcast between it and its two 32-bit words.
+    let mut f64_result = false;
+    // A 64-bit atomic needs `Int64Atomics` and an i64 storage-buffer pointer.
+    let mut i64_atomic = false;
     for inst in module.insts {
         if let crate::emit::bitcode::Op::Call(f, _) = &inst.op {
             let name = super::intrinsics::short_name(super::intrinsics::call_name(module, *f));
@@ -591,6 +599,16 @@ pub(crate) fn write(
             if name.starts_with("threadIdInGroup") || name.starts_with("flattenedThreadIdInGroup")
             {
                 want_local_id = true;
+            }
+            if name.starts_with("makeDouble")
+                || name.starts_with("splitDouble")
+                || name.starts_with("waveActiveOp.f64")
+            {
+                f64_result = true;
+            }
+            if name.starts_with("atomicBinOp.i64") || name.starts_with("atomicCompareExchange.i64")
+            {
+                i64_atomic = true;
             }
         }
     }
@@ -660,6 +678,9 @@ pub(crate) fn write(
     if cap_float64 {
         w.inst(op::CAPABILITY, &[CAP_FLOAT64]);
     }
+    if i64_atomic {
+        w.inst(op::CAPABILITY, &[CAP_INT64_ATOMICS]);
+    }
     // The wave intrinsics (`OpGroupNonUniform*`) need `GroupNonUniform` plus a
     // family capability: a vote (`Any`/`All`) needs `GroupNonUniformVote`, a
     // broadcast needs `GroupNonUniformBallot`. Scanned from the calls the
@@ -674,18 +695,9 @@ pub(crate) fn write(
     // A `waveActiveBallot` result is a `uvec4`; the others are scalars, so the
     // vector type is declared only when the ballot is used.
     let mut ballot_result = false;
-    // A `makeDouble`/`splitDouble`/`waveActiveOp.f64` needs the module's 64-bit
-    // float and a `uvec2` to bitcast between it and its two 32-bit words.
-    let mut f64_result = false;
     for inst in module.insts {
         if let crate::emit::bitcode::Op::Call(f, _) = &inst.op {
             let name = super::intrinsics::short_name(super::intrinsics::call_name(module, *f));
-            if name.starts_with("makeDouble")
-                || name.starts_with("splitDouble")
-                || name.starts_with("waveActiveOp.f64")
-            {
-                f64_result = true;
-            }
             if name.starts_with("waveAnyTrue") || name.starts_with("waveAllTrue") {
                 wave_vote = true;
             }
@@ -993,6 +1005,20 @@ pub(crate) fn write(
         let uvec2 = ids.take();
         w.inst(op::TYPE_VECTOR, &[uvec2, i32_ty, 2]);
         res.uvec2 = Some(uvec2);
+        res.i32 = i32_ty;
+    }
+    // A 64-bit atomic: the module's i64 type and an i64 storage pointer (the same
+    // memory as the i32 buffer, viewed as 64-bit words).
+    if i64_atomic {
+        res.i64_ty = module
+            .types
+            .iter()
+            .position(|t| matches!(t, TypeDef::Int(64)))
+            .map(|i| type_ids[i]);
+        let i64_id = res.i64_ty.ok_or(Unwritable::Unsupported("no i64 for an i64 atomic"))?;
+        let p = ids.take();
+        w.inst(op::TYPE_POINTER, &[p, SC_STORAGE_BUFFER, i64_id]);
+        res.storage_i64_ptr = Some(p);
         res.i32 = i32_ty;
     }
     // Decorations go in the annotation section, which precedes every type
@@ -2029,7 +2055,6 @@ fn emit_intrinsic(
             Ok(())
         }
         "splitDouble.f64" => {
-            let f64t = res.f64_ty.ok_or(Unwritable::Intrinsic)?;
             let uvec2 = res.uvec2.ok_or(Unwritable::Intrinsic)?;
             let d = ops.first().copied().ok_or(Unwritable::Intrinsic)?;
             let words = ids.take();
@@ -2453,6 +2478,75 @@ fn emit_intrinsic(
             Ok(())
         }
 
+        // A 64-bit buffer atomic: `atomicBinOp.i64(handle, code, at, u, u, v)`
+        // (or `atomicCompareExchange.i64(handle, at, u, u, compare, value)`).
+        // `at` is a byte address. The storage buffer is a runtime array of i32, so
+        // the access chain yields an i32 pointer at `at >> 2`; the atomic is on an
+        // i64 at that byte, so the pointer is `OpBitcast` to a pointer to i64 (the
+        // same memory, viewed as a 64-bit word -- what DXC emits for an
+        // `R32G32` 64-bit atomic). The value and the result are 64-bit. Scope is
+        // Device and the semantics Relaxed, as for i32.
+        "atomicBinOp.i64" => {
+            let h = ops.first().copied().ok_or(Unwritable::Intrinsic)?;
+            let code = super::intrinsics::const_int(module, ops.get(1).copied().ok_or(Unwritable::Intrinsic)?)
+                .ok_or(Unwritable::Intrinsic)?;
+            let at = ops.get(2).copied().ok_or(Unwritable::Intrinsic)?;
+            let v = ops.get(5).copied().ok_or(Unwritable::Intrinsic)?;
+            let i64_ptr = res.storage_i64_ptr.ok_or(Unwritable::Intrinsic)?;
+            let ptr = res.storage_i32_ptr.ok_or(Unwritable::Intrinsic)?;
+            let shift = res.shift_two.ok_or(Unwritable::Intrinsic)?;
+            let i64_ty = res.i64_ty.ok_or(Unwritable::Intrinsic)?;
+            let zero = res.zero.ok_or(Unwritable::Intrinsic)?;
+            let scope = res.atomic_scope.ok_or(Unwritable::Intrinsic)?;
+            let sem = res.atomic_relaxed.ok_or(Unwritable::Intrinsic)?;
+            let dword = ids.take();
+            w.result(op::SHIFT_RIGHT_ARITHMETIC, res.i32, dword, &[operand(at), shift]);
+            let chain = ids.take();
+            w.result(op::ACCESS_CHAIN, ptr, chain, &[operand(h), zero, dword]);
+            let wide = ids.take();
+            w.result(op::BITCAST, i64_ptr, wide, &[chain]);
+            let spirv = match code {
+                0 => op::ATOMIC_I_ADD,
+                1 => op::ATOMIC_AND,
+                2 => op::ATOMIC_I_OR,
+                3 => op::ATOMIC_XOR,
+                4 => op::ATOMIC_S_MIN,
+                5 => op::ATOMIC_S_MAX,
+                6 => op::ATOMIC_U_MIN,
+                7 => op::ATOMIC_U_MAX,
+                8 => op::ATOMIC_EXCHANGE,
+                _ => return Err(Unwritable::Intrinsic),
+            };
+            w.result(spirv, i64_ty, _id, &[wide, scope, sem, operand(v)]);
+            Ok(())
+        }
+        "atomicCompareExchange.i64" => {
+            let h = ops.first().copied().ok_or(Unwritable::Intrinsic)?;
+            let at = ops.get(1).copied().ok_or(Unwritable::Intrinsic)?;
+            let compare = ops.get(4).copied().ok_or(Unwritable::Intrinsic)?;
+            let value = ops.get(5).copied().ok_or(Unwritable::Intrinsic)?;
+            let i64_ptr = res.storage_i64_ptr.ok_or(Unwritable::Intrinsic)?;
+            let ptr = res.storage_i32_ptr.ok_or(Unwritable::Intrinsic)?;
+            let shift = res.shift_two.ok_or(Unwritable::Intrinsic)?;
+            let i64_ty = res.i64_ty.ok_or(Unwritable::Intrinsic)?;
+            let zero = res.zero.ok_or(Unwritable::Intrinsic)?;
+            let scope = res.atomic_scope.ok_or(Unwritable::Intrinsic)?;
+            let sem = res.atomic_relaxed.ok_or(Unwritable::Intrinsic)?;
+            let dword = ids.take();
+            w.result(op::SHIFT_RIGHT_ARITHMETIC, res.i32, dword, &[operand(at), shift]);
+            let chain = ids.take();
+            w.result(op::ACCESS_CHAIN, ptr, chain, &[operand(h), zero, dword]);
+            let wide = ids.take();
+            w.result(op::BITCAST, i64_ptr, wide, &[chain]);
+            w.result(
+                op::ATOMIC_COMPARE_EXCHANGE,
+                i64_ty,
+                _id,
+                &[wide, scope, sem, sem, operand(value), operand(compare)],
+            );
+            Ok(())
+        }
+
         _ => Err(Unwritable::Intrinsic),
     }
 }
@@ -2496,6 +2590,10 @@ struct Res {
     f64_ty: Option<Id>,
     /// The `uvec2` type, the two 32-bit words an f64 bitcasts to and from.
     uvec2: Option<Id>,
+    /// The module's `i64` type id (`OpTypeInt 64 0`), for a 64-bit atomic.
+    i64_ty: Option<Id>,
+    /// `OpTypePointer StorageBuffer i64`, the pointer a 64-bit atomic acts on.
+    storage_i64_ptr: Option<Id>,
     /// The `i32` constant `1`, the `Device` memory scope of an atomic.
     atomic_scope: Option<Id>,
     /// The `i32` constant `0`, the `Relaxed` memory semantics of an atomic.
@@ -3470,6 +3568,23 @@ mod tests {
         match validator.validate(&words, None) {
             Ok(()) => println!("spirv-val: the f64 module is valid"),
             Err(e) => panic!("spirv-val rejected the f64 module: {e}"),
+        }
+    }
+
+    /// The i64-atomic module is valid SPIR-V: `Int64Atomics`, an i64 storage
+    /// pointer, and the i64 result of `atomicBinOp.i64`.
+    #[test]
+    fn the_i64_atomic_module_is_valid_spirv() {
+        let bytes = super::super::i64_atomic_add_to_uav_compute([1, 1, 1]);
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let validator = spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_3));
+        use spirv_tools::val::Validator;
+        match validator.validate(&words, None) {
+            Ok(()) => println!("spirv-val: the i64-atomic module is valid"),
+            Err(e) => panic!("spirv-val rejected the i64-atomic module: {e}"),
         }
     }
 
