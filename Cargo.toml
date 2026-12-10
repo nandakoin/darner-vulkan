@@ -71,7 +71,10 @@ opt-level = 2
 debug = "line-tables-only"
 # Across crates: every title call enters `darner-hle` and crosses into
 # `darner-gpu`, and without this nothing is inlined over that line.
-lto = "thin"
+# Fat LTO + a single codegen unit (v10 S2.2a, larp #1657): whole-program
+# inlining across the hle/gpu boundary. Costs build time, not runtime.
+lto = "fat"
+codegen-units = 1
 
 # The development build: release code generation plus the `diagnostics`
 # feature (`cargo build --profile diag -p darner --features diagnostics`),
