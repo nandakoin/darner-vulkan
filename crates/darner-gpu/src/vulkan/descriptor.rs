@@ -25,9 +25,17 @@
 //! | `space0`, `s<n>` (`SAMPLER_SPACE`) | set 0, binding 0, **immutable** samplers | the immediate samplers, decoded from the console's four words |
 //! | `space1`, `b<i>` (`ROOT_CBV_SPACE`) | set 1, binding `i` as a **storage buffer** | root CBVs, by root parameter index (a `BufferBlock` runtime array of dwords) |
 //! | `space1`, `t<i>` | set 1, binding `ROOT_SRV_BASE + i` as a storage buffer | root SRVs (raw buffers) |
-//! | `space1`, `u<i>` | set 1, binding `ROOT_UAV_BASE + i` as a storage buffer | root UAVs |
+//! | `space1`, `u<i>` | set 1, binding `ROOT_UAV_BASE + i` as a storage buffer | root UAVs (buffer) |
+//! | `space1`, `u<i>` (texture) | set 1, binding `ROOT_UAV_IMAGE_BASE + i` as a **storage image** | typed texture UAVs (`textureStore`) |
 //! | `ResourceDescriptorHeap[]` | set 2, binding 0, a bindless array | every view, `nonuniformEXT`-indexed |
 //! | `SamplerDescriptorHeap[]` | set 2, binding 1, a bindless array | every sampler, same |
+//! | `ResourceDescriptorHeap[]` (sampled) | set 2, binding 2, `COMBINED_IMAGE_SAMPLER` | textures read with `sample` |
+//! | `ResourceDescriptorHeap[]` (storage) | set 2, binding 3, `STORAGE_IMAGE` | textures written with `textureStore` |
+//!
+//! A typed texture UAV gets its own base (`ROOT_UAV_IMAGE_BASE`) rather than
+//! sharing `ROOT_UAV_BASE`, because a `VkDescriptorSetLayoutBinding` has exactly
+//! one descriptor type: `ROOT_UAV_BASE + i` cannot be a `STORAGE_BUFFER` for one
+//! `i` and a `STORAGE_IMAGE` for another.
 //!
 //! The three "slot" buffers the emitter keeps for the host
 //! (`SLOT_TABLES`=252, `SLOT_SHIFTS`=253, `SLOT_STRIDES`=255 in
@@ -80,6 +88,17 @@ use super::device::Runtime;
 /// obvious.
 pub(crate) const ROOT_SRV_BASE: u32 = 1024;
 pub(crate) const ROOT_UAV_BASE: u32 = 2048;
+/// Root **typed texture** UAVs (a `u<i>` whose resource is a texture, written by
+/// `textureStore`) live in their own range, not `ROOT_UAV_BASE`.
+///
+/// A `VkDescriptorSetLayoutBinding` has exactly one descriptor type, so
+/// `ROOT_UAV_BASE + i` cannot be a `STORAGE_BUFFER` for one `i` and a
+/// `STORAGE_IMAGE` for another. A typed UAV therefore needs a distinct binding,
+/// and a distinct base is how this module already separates SRVs (1024) from
+/// UAVs (2048). The emitter maps `u<i>` with a texture resource to
+/// `ROOT_UAV_IMAGE_BASE + i`; a `u<i>` whose resource is a buffer stays at
+/// `ROOT_UAV_BASE + i`.
+pub(crate) const ROOT_UAV_IMAGE_BASE: u32 = 3072;
 
 /// The guaranteed `maxPushConstantsSize` floor. A signature that fits in this
 /// is portable to every Vulkan device; a larger one uses the card's own limit
@@ -108,9 +127,17 @@ pub(crate) const SET_COUNT: u32 = 3;
 /// `OpTypeSampledImage` from one index and no separate sampler binding.
 /// `HEAP_SAMPLERS` remains for the cases the title samples with an explicit
 /// sampler index (a `SamplerDescriptorHeap[]` read).
+///
+/// `HEAP_UAV_IMAGES` is the heap's **storage** images (`STORAGE_IMAGE`): a
+/// `textureStore` through `ResourceDescriptorHeap[index]` writes an
+/// `OpTypeImage` declared `sampled = 2`, which a `COMBINED_IMAGE_SAMPLER`
+/// (`sampled = 1`) cannot be. It is a separate array, not a reuse of
+/// `HEAP_IMAGES`, because the descriptor type differs -- one binding, one type.
+/// Same bindless shape as the other heaps.
 pub(crate) const HEAP_VIEWS: u32 = 0;
 pub(crate) const HEAP_SAMPLERS: u32 = 1;
 pub(crate) const HEAP_IMAGES: u32 = 2;
+pub(crate) const HEAP_UAV_IMAGES: u32 = 3;
 
 /// How a signature's user data is reached.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -228,8 +255,17 @@ impl Layout {
                 .binding(HEAP_IMAGES)
                 .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                 .descriptor_count(runtime.features.max_sampled_images.max(1)),
+            // Storage images for `textureStore`: an `OpTypeImage` declared
+            // `sampled = 2`, which a `COMBINED_IMAGE_SAMPLER` cannot be.
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(HEAP_UAV_IMAGES)
+                .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                .descriptor_count(runtime.features.max_storage_images.max(1)),
         ];
         let heap_flags = [
+            vk::DescriptorBindingFlags::PARTIALLY_BOUND
+                | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND
+                | vk::DescriptorBindingFlags::VARIABLE_DESCRIPTOR_COUNT,
             vk::DescriptorBindingFlags::PARTIALLY_BOUND
                 | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND
                 | vk::DescriptorBindingFlags::VARIABLE_DESCRIPTOR_COUNT,
@@ -401,6 +437,11 @@ impl Pool {
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                 .descriptor_count(sets * views),
+            // The storage-image heap (set 2, binding 3) for `textureStore`,
+            // sized by the card's own storage-image limit.
+            vk::DescriptorPoolSize::default()
+                .ty(vk::DescriptorType::STORAGE_IMAGE)
+                .descriptor_count(sets * runtime.features.max_storage_images.max(1)),
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::UNIFORM_BUFFER)
                 .descriptor_count(sets * 64),
@@ -708,6 +749,16 @@ mod tests {
         // them apart.
         assert!(ROOT_SRV_BASE > 255, "SRV bindings start past every root index");
         assert!(ROOT_UAV_BASE > ROOT_SRV_BASE, "UAV bindings are past the SRVs");
+        assert!(
+            ROOT_UAV_IMAGE_BASE > ROOT_UAV_BASE,
+            "typed texture UAVs are past the buffer UAVs, so the two kinds never share a binding \
+             (a binding has one descriptor type, so `u<i>` cannot be STORAGE_BUFFER for one i and \
+             STORAGE_IMAGE for another)"
+        );
+        assert!(
+            HEAP_UAV_IMAGES > HEAP_IMAGES,
+            "the storage-image heap is its own binding, not a reuse of the sampled-image one"
+        );
         // SAFETY: nothing uses it.
         unsafe { layout.destroy(runtime) };
     }
@@ -886,6 +937,86 @@ mod tests {
         // SAFETY: nothing was bound or submitted.
         unsafe {
             runtime.device().destroy_sampler(sampler, None);
+            runtime.device().destroy_image_view(view, None);
+            runtime.device().destroy_image(image, None);
+            runtime.device().free_memory(memory.0, None);
+            pool.free(runtime, &sets);
+            pool.destroy(runtime);
+            layout.destroy(runtime);
+        }
+    }
+
+    /// The storage-image heap (set 2, binding [`HEAP_UAV_IMAGES`]) takes a
+    /// `STORAGE_IMAGE`: a real writable image view written into one heap slot,
+    /// which is what the title's `textureStore` through
+    /// `ResourceDescriptorHeap[i]` needs. A `STORAGE_IMAGE` needs
+    /// `STORAGE` usage and `GENERAL` layout, and the descriptor type must be
+    /// `STORAGE_IMAGE` -- a `COMBINED_IMAGE_SAMPLER` there would be a
+    /// validation error, so reaching the end is the proof the write path for
+    /// typed UAVs is well-formed.
+    #[test]
+    fn the_storage_image_heap_takes_a_storage_image() {
+        let Some(runtime) = Runtime::get() else {
+            return;
+        };
+        if super::super::device::too_starved_to_submit() {
+            return;
+        }
+        let (Some(mut layout), Some(mut pool)) = (
+            Layout::new(runtime, &[], &[], &[], 0, 0),
+            Pool::new(runtime, 2),
+        ) else {
+            panic!("a layout and a pool should be made");
+        };
+        let sets = pool.allocate(runtime, &layout).expect("three sets");
+        let [_set0, _set1, set2] = sets;
+
+        // A small *writable* image: `STORAGE` usage, `GENERAL` layout.
+        let image_info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(vk::Format::R8G8B8A8_UNORM)
+            .extent(vk::Extent3D { width: 4, height: 4, depth: 1 })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(vk::ImageUsageFlags::STORAGE)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        // SAFETY: plain creation.
+        let image = unsafe { runtime.device().create_image(&image_info, None) }.expect("image");
+        // SAFETY: not bound yet.
+        let requirements = unsafe { runtime.device().get_image_memory_requirements(image) };
+        let memory = super::super::memory::allocate(
+            runtime, &requirements, super::super::memory::Kind::Default, false, false, "uav image",
+        ).expect("image memory");
+        // SAFETY: the memory fits.
+        unsafe { runtime.device().bind_image_memory(image, memory.0, 0) }.expect("bind");
+
+        let view_info = vk::ImageViewCreateInfo::default()
+            .image(image)
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(vk::Format::R8G8B8A8_UNORM)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1,
+            });
+        // SAFETY: `image` is live.
+        let view = unsafe { runtime.device().create_image_view(&view_info, None) }.expect("view");
+
+        // Write the storage image into heap slot 5.
+        write_image(
+            runtime,
+            set2,
+            HEAP_UAV_IMAGES,
+            5,
+            vk::DescriptorType::STORAGE_IMAGE,
+            view,
+            vk::ImageLayout::GENERAL,
+        );
+
+        // Reaching here without a driver error is the assertion.
+        // SAFETY: nothing was bound or submitted.
+        unsafe {
             runtime.device().destroy_image_view(view, None);
             runtime.device().destroy_image(image, None);
             runtime.device().free_memory(memory.0, None);
