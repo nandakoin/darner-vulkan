@@ -2081,13 +2081,41 @@ fn vkd3d_reports_faults() -> Option<String> {
 
 /// The host GPU, created on first use; `None` without one (a run then
 /// behaves as before: nothing executes).
+///
+/// Which back end runs is `DARNER_BACKEND` ([`crate::backend`]). A request the
+/// build or the machine cannot honour is **reported and refused** rather than
+/// quietly served by D3D12: a silent fallback would make a Vulkan measurement
+/// look like a Vulkan result when it was a D3D12 one.
 pub(crate) fn host() -> Option<&'static Host> {
     static HOST: OnceLock<Option<Host>> = OnceLock::new();
-    HOST.get_or_init(|| match create() {
-        Ok(host) => Some(host),
-        Err(e) => {
-            tracing::error!(error = %e, "host device: no D3D12 device; command lists will not run");
-            None
+    HOST.get_or_init(|| {
+        match crate::backend::active() {
+            Ok(crate::backend::Backend::D3d12) => {}
+            Ok(crate::backend::Backend::Vulkan) => {
+                // The Vulkan path cannot draw a frame yet (no pipeline, no
+                // shader, no draw). Saying so here is better than starting and
+                // failing at the first draw with no explanation.
+                tracing::error!(
+                    "DARNER_BACKEND=vulkan: the Vulkan host has no draw path yet (device, memory, \
+                     command buffers, sync, swapchain, barriers and descriptors are in place; \
+                     pipelines and shaders are not). Run with DARNER_BACKEND=d3d12."
+                );
+                return None;
+            }
+            Err(reason) => {
+                tracing::error!(
+                    reason,
+                    "DARNER_BACKEND=vulkan cannot be honoured by this build"
+                );
+                return None;
+            }
+        }
+        match create() {
+            Ok(host) => Some(host),
+            Err(e) => {
+                tracing::error!(error = %e, "host device: no D3D12 device; command lists will not run");
+                None
+            }
         }
     })
     .as_ref()

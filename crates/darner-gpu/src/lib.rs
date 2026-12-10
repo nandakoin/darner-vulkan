@@ -98,6 +98,13 @@ pub mod queue;
 mod queues;
 pub mod reflex;
 mod residency;
+/// Which host GPU back end runs this process (`DARNER_BACKEND`): the D3D12
+/// host or the Vulkan one. Always compiled, because it decides between them.
+pub mod backend;
+/// The Vulkan host back end (`DARNER_BACKEND=vulkan`): instance, device,
+/// queues and memory. Compiled only with the `vulkan` feature.
+#[cfg(feature = "vulkan")]
+pub mod vulkan;
 pub mod regions;
 pub mod resource;
 pub mod root;
