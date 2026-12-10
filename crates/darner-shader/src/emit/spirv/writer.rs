@@ -287,6 +287,10 @@ const CAP_FLOAT64: u32 = 10;
 /// actually emitted, since declaring a capability the module does not use is a
 /// validation warning.
 const CAP_RUNTIME_DESCRIPTOR_ARRAY: u32 = 5302;
+/// `ShaderNonUniform`: required by the `NonUniform` decoration (5300), which
+/// every descriptor-heap access chain carries. Same numeric family as the
+/// decoration -- both come from `VK_EXT_descriptor_indexing`.
+const CAP_SHADER_NON_UNIFORM: u32 = 5301;
 /// `GroupNonUniform`: the base capability for the `OpGroupNonUniform*` wave
 /// intrinsics (a subgroup-wide operation).
 const CAP_GROUP_NON_UNIFORM: u32 = 61;
@@ -789,6 +793,15 @@ pub(crate) fn write(
     if !image_dims.is_empty() {
         w.inst(op::CAPABILITY, &[CAP_RUNTIME_DESCRIPTOR_ARRAY]);
     }
+    // A descriptor-heap access chain is decorated `NonUniform` (see the
+    // decoration block below), and that decoration requires this capability.
+    // Declared only when such a chain is actually emitted: a capability the
+    // module does not use is a validation warning.
+    if heap_kinds.values().any(|&kind| {
+        super::intrinsics::image_dim(kind).is_some() || kind == super::intrinsics::KIND_SAMPLER
+    }) {
+        w.inst(op::CAPABILITY, &[CAP_SHADER_NON_UNIFORM]);
+    }
     // A typed texture UAV is a storage image with an `Unknown` format, so a
     // `textureStore` writing it needs this capability.
     if !texture_uavs.is_empty() {
@@ -1103,6 +1116,30 @@ pub(crate) fn write(
     // is unconditional so the built-in lane-id variable (below) can decorate a
     // shader that has no resources at all.
     let mut decos = Words::default();
+    // Every descriptor-heap access chain is `NonUniform`. The index is a
+    // runtime value (`lower.rs:12983` passes `shs[0]`), so two lanes of one
+    // subgroup may name different descriptors; without the decoration the
+    // compiler is entitled to treat the chain as subgroup-uniform and hoist or
+    // merge it, which is wrong and shows up as lanes reading each other's
+    // texture. Emitted here rather than beside the chain because SPIR-V's
+    // logical layout puts every annotation before the first type, and the chain
+    // is emitted later with the body -- the comment on `createHandleFromHeap`
+    // claimed this decoration existed long before it did.
+    //
+    // Only image (1..=9) and sampler (14) kinds become an access chain. A
+    // buffer kind emits nothing (pass 2b rewrote its id to the `OpVariable`),
+    // and `NonUniform` on a descriptor variable is not legal.
+    for (&inst, &kind) in &heap_kinds {
+        if super::intrinsics::image_dim(kind).is_none()
+            && kind != super::intrinsics::KIND_SAMPLER
+        {
+            continue;
+        }
+        let id = inst_ids[inst as usize];
+        if id != 0 {
+            decos.inst(op::DECORATE, &[id, dec::NON_UNIFORM]);
+        }
+    }
     // A shader that samples through the heap needs the same i32 scaffolding a
     // resource shader does, so the block below runs for either.
     if !bindings.variables.is_empty() || !image_dims.is_empty() {
@@ -1553,6 +1590,29 @@ pub(crate) fn write(
 
     w.inst(op::FUNCTION_END, &[]);
 
+    // Splice the deferred `NonUniform` decorations in at the same place the
+    // first block went -- the annotation section, before the first type. These
+    // are the ids created while the body was emitted (the loaded image, the
+    // loaded sampler, the combined sampled image), which could not be decorated
+    // earlier because they did not exist yet. Without them the module is valid
+    // and passes on this GPU, and miscompiles on one that hoists a uniform load
+    // out of a divergent branch.
+    let deferred = res.deferred_non_uniform.borrow();
+    if !deferred.is_empty() {
+        let mut more = Words::default();
+        for &id in deferred.iter() {
+            more.inst(op::DECORATE, &[id, dec::NON_UNIFORM]);
+        }
+        let more_words = more.out;
+        let at = types_at;
+        w.out.reserve(more_words.len());
+        let tail_len = w.out.len() - at;
+        w.out.resize(w.out.len() + more_words.len(), 0);
+        w.out.copy_within(at..at + tail_len, at + more_words.len());
+        w.out[at..at + more_words.len()].copy_from_slice(&more_words);
+    }
+    drop(deferred);
+
     // Patch the bound now that every id, including any allocated lazily for an
     // array length, has been taken.
     w.out[bound_at] = ids.bound();
@@ -1627,14 +1687,6 @@ fn emit_op(
     Ok(())
 }
 
-/// Emits one `dx.op` intrinsic call as SPIR-V.
-///
-/// The emitter declares every intrinsic as `dx.op.<name>` and calls it with the
-/// DXIL opcode as its first operand, so `args[0]` is the opcode and `args[1..]`
-/// are the intrinsic's own operands. A handle operand is already resolved to the
-/// id of the `OpVariable` it names (pass 2b rewrote the handle instruction's id),
-/// so `operand(h)` here is the variable to read or write through.
-#[allow(clippy::too_many_arguments)]
 /// Build the `OpSampledImage` value a sample reads: the image loaded from the
 /// image heap at `handle` combined with the sampler the shader names.
 ///
@@ -1646,6 +1698,11 @@ fn emit_op(
 /// `sampler_handle` is itself an access chain into the sampler heap (a
 /// `createHandleFromHeap` of resource kind 14), so it is a pointer to a
 /// sampler, not an index: it is loaded directly.
+// The parameters are the emitter state a sample needs (writer, ids, the
+// resource interface, the two handles, and the operand resolver); every call
+// site already holds them separately, so bundling them into a struct would add
+// a layer without making a call site clearer.
+#[allow(clippy::too_many_arguments)]
 fn sampled_image_value(
     w: &mut Words,
     ids: &mut Ids,
@@ -1671,9 +1728,24 @@ fn sampled_image_value(
     w.result(op::LOAD, sampler_ty, samp, &[operand(sampler_handle)]);
     let si = ids.take();
     w.result(op::SAMPLED_IMAGE, sampled_ty, si, &[img, samp]);
+    // The image, the sampler and the combined value are all derived from a
+    // non-uniform index, so each carries the decoration too. The chain they
+    // were loaded through is decorated up front; these ids only exist once the
+    // body is emitted, so they are deferred to the final splice.
+    res.deferred_non_uniform
+        .borrow_mut()
+        .extend([combined, img, samp, si]);
     Ok(si)
 }
 
+/// Emits one `dx.op` intrinsic call as SPIR-V.
+///
+/// The emitter declares every intrinsic as `dx.op.<name>` and calls it with the
+/// DXIL opcode as its first operand, so `args[0]` is the opcode and `args[1..]`
+/// are the intrinsic's own operands. A handle operand is already resolved to the
+/// id of the `OpVariable` it names (pass 2b rewrote the handle instruction's id),
+/// so `operand(h)` here is the variable to read or write through.
+#[allow(clippy::too_many_arguments)]
 fn emit_intrinsic(
     w: &mut Words,
     module: &crate::emit::bitcode::View<'_>,
@@ -2969,6 +3041,16 @@ struct Res {
     /// The constants a `legacyF16ToF32` widening needs, declared in the type
     /// section (a constant cannot appear in a function body).
     f16_widen: Option<F16Widen>,
+    /// Ids that must carry the `NonUniform` decoration but are created while
+    /// the *body* is emitted, after the annotation section has been written.
+    /// They are collected here and decorated by a second splice at the end.
+    ///
+    /// Claude's review was explicit that the decoration belongs on the index,
+    /// the access chain, the loaded image, the loaded sampler **and** the
+    /// `OpSampledImage` result: *"missing one is the classic works-on-my-GPU
+    /// bug."* The chain is decorated up front (its id is pre-assigned); these
+    /// four are not, hence the deferred list.
+    deferred_non_uniform: std::cell::RefCell<Vec<Id>>,
 }
 
 /// The i32 constants and the two f32 constants a `legacyF16ToF32` needs.
@@ -3523,6 +3605,81 @@ mod tests {
             Ok(()) => println!("spirv-val: the sample module is valid"),
             Err(e) => panic!("spirv-val rejected the sample module: {e}"),
         }
+    }
+
+    /// The dynamic-sampler fixture: a sample whose sampler index (heap slot 1)
+    /// differs from its image index (heap slot 0).
+    ///
+    /// This is the regression trap Claude asked for. An emitter that ignores the
+    /// sampler operand produces a valid module here too -- it just samples with
+    /// the wrong sampler -- so validity alone proves nothing. What this asserts
+    /// is the *shape*: the image is loaded through one access chain, the
+    /// sampler through a **different** one, and the two are combined by
+    /// `OpSampledImage`. If `sh` were ignored, the sampler chain would be the
+    /// image's (or absent) and this test fails.
+    #[test]
+    fn the_two_heap_sample_uses_the_samplers_own_index() {
+        let bytes = super::super::sample_two_heaps_compute([1, 1, 1]);
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let validator = spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_3));
+        use spirv_tools::val::Validator;
+        match validator.validate(&words, None) {
+            Ok(()) => {}
+            Err(e) => panic!("spirv-val rejected the two-heap sample module: {e}"),
+        }
+
+        // Walk the body, collecting (result id, base id, index id) for every
+        // access chain, plus whether an OpSampledImage combined two loaded
+        // values.
+        let mut chains: Vec<(u32, u32, u32)> = Vec::new();
+        let mut sampled_image = 0usize;
+        let mut i = 5usize;
+        while i < words.len() {
+            let w = words[i];
+            let opcode = w & 0xFFFF;
+            let wc = (w >> 16) as usize;
+            if wc == 0 {
+                break;
+            }
+            if opcode == super::op::ACCESS_CHAIN && wc >= 5 {
+                // [op, result type, result, base, index...]
+                chains.push((words[i + 2], words[i + 3], words[i + 4]));
+            }
+            if opcode == super::op::SAMPLED_IMAGE {
+                sampled_image += 1;
+            }
+            i += wc;
+        }
+        assert_eq!(
+            sampled_image, 1,
+            "the sample must combine image and sampler with one OpSampledImage"
+        );
+        // Two heap chains: the image at slot 0 and the sampler at slot 1. Their
+        // **index operands** must differ. Collecting (base variable, index) lets
+        // the assertion name the two chains rather than trusting a set size,
+        // which a third chain elsewhere in the module could satisfy by accident.
+        assert!(
+            chains.len() >= 2,
+            "expected at least the image and sampler heap chains, got {}",
+            chains.len()
+        );
+        // The sampler chain is the one whose base differs from the image
+        // chain's base: the image heap and the sampler heap are two distinct
+        // `OpVariable`s. Its index must be the sampler's own (slot 1), not the
+        // image's (slot 0). If the writer ignored `sh`, this chain would carry
+        // the image's index or not exist at all, and the test fails.
+        let first_base = chains[0].1;
+        let sampler_chain = chains
+            .iter()
+            .find(|c| c.1 != first_base)
+            .expect("a second heap chain on a different base (the sampler heap)");
+        assert_ne!(
+            sampler_chain.2, chains[0].2,
+            "the sampler chain must use its own index, not the image chain's"
+        );
     }
 
     /// The `sampleLevel` module is valid SPIR-V: `OpImageSampleExplicitLod`

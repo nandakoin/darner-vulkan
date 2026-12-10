@@ -1956,6 +1956,26 @@ pub fn typed_buffer_copy_compute(threads: [u32; 3]) -> Vec<u8> {
 /// with the given intrinsic (its own extra operands are the zero constants the
 /// gradient/level forms need), and store the red channel to `u0[0]`.
 fn sample_variant_compute(threads: [u32; 3], intrinsic: &'static str) -> Vec<u8> {
+    sample_variant_at(threads, intrinsic, 0)
+}
+
+/// A sample whose **sampler index differs from the image index**:
+/// `u0[0] = sample(heap[0], heap_sampler[1], 0, 0).x`.
+///
+/// This exists because every other sample fixture passes sampler slot 0, so an
+/// emitter that *ignores* the sampler operand produces a byte-identical module
+/// and the bug hides. That is not hypothetical: the writer ignored `sh` for
+/// weeks and every sample test stayed green, because the fixture could not tell
+/// the two apart. With the indices distinct, dropping `sh` changes the module,
+/// so the test below can assert the sampler chain does not use the image's
+/// index.
+pub fn sample_two_heaps_compute(threads: [u32; 3]) -> Vec<u8> {
+    sample_variant_at(threads, "sample.f32", 1)
+}
+
+/// The body of the sample builders, with the sampler's heap index as a
+/// parameter.
+fn sample_variant_at(threads: [u32; 3], intrinsic: &'static str, sampler_index: u32) -> Vec<u8> {
     use crate::emit::bitcode::{Attr, Cast, Module, Term};
     use crate::emit::spirv::writer::{write, Stage};
     use crate::ir::{Block, Exit, Program};
@@ -1965,9 +1985,11 @@ fn sample_variant_compute(threads: [u32; 3], intrinsic: &'static str) -> Vec<u8>
     let zero = s.m.i32(0);
     // The 2D texture at heap slot 0: resource kind 2, not a UAV.
     let image = s.heap_handle(b, zero, false, false, (2, 0));
-    // The sampler at heap slot 0 (combined into the descriptor; the lowering
-    // ignores this operand, but the emitter passes it as DXIL does).
-    let sampler = s.heap_handle(b, zero, true, false, (14, 0));
+    // The sampler, at its own heap index. The lowering passes it as a separate
+    // operand (`lower.rs:12983`, `args = vec![h, sh]`), and the writer must
+    // honour it: the two heaps are independent.
+    let sampler_at = s.m.i32(sampler_index);
+    let sampler = s.heap_handle(b, sampler_at, true, false, (14, 0));
     let uav = s.root_uav_handle(0);
     let u = s.m.f32(0.0f32.to_bits());
     let v = s.m.f32(0.0f32.to_bits());
