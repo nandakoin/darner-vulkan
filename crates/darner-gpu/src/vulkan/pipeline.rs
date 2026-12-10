@@ -66,6 +66,31 @@ impl Graphics {
     }
 }
 
+/// Converts SPIR-V **bytes** (what `darner-shader`'s emitter returns) into the
+/// **words** `vk::ShaderModuleCreateInfo::code` and [`Stage::words`] want.
+///
+/// SPIR-V is a stream of little-endian 32-bit words; `darner-shader` emits it
+/// as a `Vec<u8>` (so it can be written to a file or checked by `spirv-val`
+/// byte-for-byte), and Vulkan wants `&[u32]`. This is the one place the two
+/// meet. Returns `None` when the length is not a whole number of words or the
+/// leading magic is wrong — a malformed module is refused here rather than
+/// handed to the driver, where it would be an access violation.
+pub(crate) fn spirv_words(bytes: &[u8]) -> Option<Vec<u32>> {
+    if bytes.len() % 4 != 0 || bytes.len() < 4 {
+        return None;
+    }
+    let words: Vec<u32> = bytes
+        .chunks_exact(4)
+        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect();
+    // The first word is always the magic number; a module without it is not
+    // SPIR-V and the driver would fault on it.
+    if words.first() != Some(&0x0723_0203) {
+        return None;
+    }
+    Some(words)
+}
+
 /// One shader stage to compile in.
 #[derive(Clone, Copy)]
 pub(crate) struct Stage<'a> {
@@ -484,6 +509,32 @@ mod tests {
                 "{name}: bound {bound} must exceed the largest id {max_id}"
             );
         }
+    }
+
+    /// The bridge from `darner-shader`'s bytes to Vulkan's words: the emitter
+    /// returns a `Vec<u8>` and `vk::ShaderModuleCreateInfo::code` wants
+    /// `&[u32]`. This feeds the emitter's own `empty_compute` output through
+    /// [`spirv_words`] and checks the result is the SPIR-V header the writer emitted
+    /// — the first time the emitter's bytes reach the Vulkan pipeline path.
+    /// Runs with no GPU, so it is proof even on a starved machine.
+    #[test]
+    fn emitter_bytes_become_valid_spirv_words() {
+        let bytes = darner_shader::emit::spirv::empty_compute([1, 1, 1]);
+        let words = spirv_words(&bytes).expect("the emitter's output is whole words with the magic");
+        assert_eq!(words[0], 0x0723_0203, "magic survives the byte-to-word bridge");
+        // The emitter writes SPIR-V 1.3 (0x0001_0300), the version Vulkan 1.3
+        // cores require; the high 16 bits are the major version, which is 1.
+        assert_eq!(words[1] >> 16, 1, "version survives as SPIR-V 1.x");
+        // Round-trip: every word, written back little-endian, is the input.
+        let mut rebuilt = Vec::with_capacity(words.len() * 4);
+        for word in &words {
+            rebuilt.extend_from_slice(&word.to_le_bytes());
+        }
+        assert_eq!(rebuilt, bytes, "the bridge is lossless");
+
+        // Malformed inputs are refused, not handed to the driver.
+        assert!(spirv_words(&[0u8; 3]).is_none(), "a partial word is refused");
+        assert!(spirv_words(&[0, 0, 0, 0]).is_none(), "a wrong magic is refused");
     }
 
     /// A trivial vertex shader: `void main() {}`.
