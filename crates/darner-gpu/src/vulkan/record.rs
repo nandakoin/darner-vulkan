@@ -158,6 +158,245 @@ fn stage_flags() -> vk::ShaderStageFlags {
         | vk::ShaderStageFlags::MESH_EXT
 }
 
+/// One colour attachment for a dynamic-rendering pass.
+///
+/// `view` is the RTV (`OMSetRenderTargets`); `resolve` is the resolve target
+/// or [`vk::ImageView::null`]; `load`/`store` say what happens at the pass
+/// edges. `layout` is the layout the image is in when the pass begins — the
+/// port keeps colour targets in `COLOR_ATTACHMENT_OPTIMAL` during a pass.
+#[derive(Clone, Copy)]
+pub(crate) struct Colour {
+    /// The render target view.
+    pub(crate) view: vk::ImageView,
+    /// The resolve target, or null.
+    pub(crate) resolve: vk::ImageView,
+    /// What to do with the contents at pass start.
+    pub(crate) load: vk::AttachmentLoadOp,
+    /// What to do with the contents at pass end.
+    pub(crate) store: vk::AttachmentStoreOp,
+    /// The layout the attachment is in as the pass begins.
+    pub(crate) layout: vk::ImageLayout,
+    /// The value to clear to, when `load` is `CLEAR`.
+    pub(crate) clear: vk::ClearValue,
+}
+
+/// The depth attachment for a dynamic-rendering pass, or absent.
+#[derive(Clone, Copy)]
+pub(crate) struct DepthAttachment {
+    /// The DSV.
+    pub(crate) view: vk::ImageView,
+    /// What to do with the contents at pass start.
+    pub(crate) load: vk::AttachmentLoadOp,
+    /// What to do with the contents at pass end.
+    pub(crate) store: vk::AttachmentStoreOp,
+    /// The layout the attachment is in as the pass begins.
+    pub(crate) layout: vk::ImageLayout,
+    /// The value to clear to, when `load` is `CLEAR`.
+    pub(crate) clear: vk::ClearValue,
+}
+
+/// Begins a dynamic-rendering pass (`OMSetRenderTargets` + a clear).
+///
+/// A D3D12 title names its RTVs and DSV directly and the driver infers the
+/// pass; this is that, with no `VkRenderPass` object. `area` is the render
+/// area — the title's `D3D12_VIEWPORT`/scissor cover it. The colour and depth
+/// attachments are borrowed for the duration of the call; the driver copies
+/// what it needs, so they need not outlive it.
+pub(crate) fn begin_rendering(
+    runtime: &Runtime,
+    cmd: vk::CommandBuffer,
+    area: vk::Rect2D,
+    colours: &[Colour],
+    depth: Option<DepthAttachment>,
+) {
+    let colour_attachments: Vec<vk::RenderingAttachmentInfo> = colours
+        .iter()
+        .map(|c| {
+            vk::RenderingAttachmentInfo::default()
+                .image_view(c.view)
+                .image_layout(c.layout)
+                .load_op(c.load)
+                .store_op(c.store)
+                .clear_value(c.clear)
+                .resolve_image_view(c.resolve)
+                .resolve_image_layout(if c.resolve == vk::ImageView::null() {
+                    vk::ImageLayout::UNDEFINED
+                } else {
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+                })
+                .resolve_mode(if c.resolve == vk::ImageView::null() {
+                    vk::ResolveModeFlags::NONE
+                } else {
+                    vk::ResolveModeFlags::AVERAGE
+                })
+        })
+        .collect();
+
+    let depth_attachment = depth.map(|d| {
+        vk::RenderingAttachmentInfo::default()
+            .image_view(d.view)
+            .image_layout(d.layout)
+            .load_op(d.load)
+            .store_op(d.store)
+            .clear_value(d.clear)
+    });
+
+    let mut info = vk::RenderingInfo::default()
+        .render_area(area)
+        .layer_count(1)
+        .color_attachments(&colour_attachments);
+    if let Some(ref depth) = depth_attachment {
+        info = info.depth_attachment(depth);
+    }
+    // SAFETY: `cmd` is recording; every attachment info points at live views
+    // and the arrays outlive the call.
+    unsafe { runtime.device().cmd_begin_rendering(cmd, &info) };
+}
+
+/// Ends the dynamic-rendering pass begun by [`begin_rendering`].
+pub(crate) fn end_rendering(runtime: &Runtime, cmd: vk::CommandBuffer) {
+    // SAFETY: a pass is open on `cmd`.
+    unsafe { runtime.device().cmd_end_rendering(cmd) };
+}
+
+/// Sets the viewport (`RSSetViewports`). The pipeline declared it dynamic, so
+/// this must be issued before a draw.
+pub(crate) fn set_viewport(
+    runtime: &Runtime,
+    cmd: vk::CommandBuffer,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    min_depth: f32,
+    max_depth: f32,
+) {
+    let viewport = [vk::Viewport {
+        x,
+        y,
+        width,
+        height,
+        min_depth,
+        max_depth,
+    }];
+    // SAFETY: `cmd` is recording and the pipeline declared viewport dynamic.
+    unsafe { runtime.device().cmd_set_viewport(cmd, 0, &viewport) };
+}
+
+/// Sets the scissor (`RSSetScissorRects`). The pipeline declared it dynamic.
+pub(crate) fn set_scissor(
+    runtime: &Runtime,
+    cmd: vk::CommandBuffer,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+) {
+    let scissor = [vk::Rect2D {
+        offset: vk::Offset2D { x, y },
+        extent: vk::Extent2D { width, height },
+    }];
+    // SAFETY: `cmd` is recording and the pipeline declared scissor dynamic.
+    unsafe { runtime.device().cmd_set_scissor(cmd, 0, &scissor) };
+}
+
+/// Sets the blend constants (`OMSetBlendFactor`).
+pub(crate) fn set_blend_constants(runtime: &Runtime, cmd: vk::CommandBuffer, factor: [f32; 4]) {
+    // SAFETY: `cmd` is recording and the pipeline declared blend constants
+    // dynamic.
+    unsafe { runtime.device().cmd_set_blend_constants(cmd, &factor) };
+}
+
+/// Sets the stencil reference (`OMSetStencilRef`).
+pub(crate) fn set_stencil_reference(runtime: &Runtime, cmd: vk::CommandBuffer, reference: u32) {
+    // SAFETY: `cmd` is recording and the pipeline declared stencil reference
+    // dynamic.
+    unsafe { runtime.device().cmd_set_stencil_reference(cmd, vk::StencilFaceFlags::FRONT_AND_BACK, reference) };
+}
+
+/// Binds a graphics pipeline (`SetPipelineState`).
+pub(crate) fn bind_pipeline(runtime: &Runtime, cmd: vk::CommandBuffer, pipeline: vk::Pipeline) {
+    // SAFETY: `cmd` is recording and `pipeline` is a graphics pipeline.
+    unsafe {
+        runtime.device().cmd_bind_pipeline(
+            cmd,
+            vk::PipelineBindPoint::GRAPHICS,
+            pipeline,
+        )
+    };
+}
+
+/// `DrawInstanced` → `vkCmdDraw`.
+pub(crate) fn draw(
+    runtime: &Runtime,
+    cmd: vk::CommandBuffer,
+    vertex_count: u32,
+    instance_count: u32,
+    first_vertex: u32,
+    first_instance: u32,
+) {
+    // SAFETY: `cmd` is recording, a graphics pipeline is bound, and the
+    // vertex buffers the pipeline reads are bound.
+    unsafe {
+        runtime.device().cmd_draw(
+            cmd,
+            vertex_count,
+            instance_count,
+            first_vertex,
+            first_instance,
+        )
+    };
+}
+
+/// `DrawIndexedInstanced` → `vkCmdDrawIndexed`.
+pub(crate) fn draw_indexed(
+    runtime: &Runtime,
+    cmd: vk::CommandBuffer,
+    index_count: u32,
+    instance_count: u32,
+    first_index: u32,
+    vertex_offset: i32,
+    first_instance: u32,
+) {
+    // SAFETY: as [`draw`], plus an index buffer is bound.
+    unsafe {
+        runtime.device().cmd_draw_indexed(
+            cmd,
+            index_count,
+            instance_count,
+            first_index,
+            vertex_offset,
+            first_instance,
+        )
+    };
+}
+
+/// `Dispatch` → `vkCmdDispatch`.
+pub(crate) fn dispatch(
+    runtime: &Runtime,
+    cmd: vk::CommandBuffer,
+    x: u32,
+    y: u32,
+    z: u32,
+) {
+    // SAFETY: `cmd` is recording and a compute pipeline is bound.
+    unsafe { runtime.device().cmd_dispatch(cmd, x, y, z) };
+}
+
+/// Binds a compute pipeline (`SetPipelineState` on a compute list).
+pub(crate) fn bind_compute_pipeline(
+    runtime: &Runtime,
+    cmd: vk::CommandBuffer,
+    pipeline: vk::Pipeline,
+) {
+    // SAFETY: `cmd` is recording and `pipeline` is a compute pipeline.
+    unsafe {
+        runtime
+            .device()
+            .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline)
+    };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -224,5 +463,196 @@ mod tests {
             sets.destroy(runtime);
             layout.destroy(runtime);
         }
+    }
+
+    /// A full pass records end to end on the real device: create a colour
+    /// image and its view, a pipeline from a minimal SPIR-V pair, begin
+    /// dynamic rendering into the image, set viewport and scissor, bind the
+    /// pipeline and draw three vertices, end rendering. This is the first
+    /// time `vkCmdBeginRendering` / `vkCmdDraw` are recorded — the shape of a
+    /// frame's draw, proven to be accepted by the driver.
+    #[test]
+    fn a_colour_pass_records_a_draw() {
+        let Some(runtime) = Runtime::get() else {
+            return;
+        };
+        if super::super::device::too_starved_to_submit() {
+            return;
+        }
+        let device = runtime.device();
+        let extent = vk::Extent2D { width: 64, height: 64 };
+
+        // ---- a colour image and its view ---------------------------------
+        let image_info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(vk::Format::R8G8B8A8_UNORM)
+            .extent(vk::Extent3D { width: extent.width, height: extent.height, depth: 1 })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        // SAFETY: plain creation.
+        let image = unsafe { device.create_image(&image_info, None) }.expect("colour image");
+        // SAFETY: not bound yet.
+        let requirements = unsafe { device.get_image_memory_requirements(image) };
+        let memory = super::super::memory::allocate(
+            runtime,
+            &requirements,
+            super::super::memory::Kind::Default,
+            false,
+            false,
+            "record pass",
+        )
+        .expect("image memory");
+        // SAFETY: the memory fits the image.
+        unsafe { device.bind_image_memory(image, memory.0, 0) }.expect("bind image");
+
+        let view_info = vk::ImageViewCreateInfo::default()
+            .image(image)
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(vk::Format::R8G8B8A8_UNORM)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            });
+        // SAFETY: `image` is live and `view_info` outlives the call.
+        let view = unsafe { device.create_image_view(&view_info, None) }.expect("view");
+
+        // ---- a pipeline --------------------------------------------------
+        let Some(mut layout) = Layout::new(runtime, &[], &[], &[], 0, 0) else {
+            return;
+        };
+        let vert = minimal_vert();
+        let frag = minimal_frag();
+        let info = super::super::pipeline::Info {
+            stages: [
+                super::super::pipeline::Stage { stage: vk::ShaderStageFlags::VERTEX, words: &vert, entry: "main" },
+                super::super::pipeline::Stage { stage: vk::ShaderStageFlags::FRAGMENT, words: &frag, entry: "main" },
+            ],
+            bindings: &[],
+            attributes: &[],
+            colour_formats: &[vk::Format::R8G8B8A8_UNORM],
+            depth_format: vk::Format::UNDEFINED,
+            topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+            cull: vk::CullModeFlags::NONE,
+            front_face: vk::FrontFace::COUNTER_CLOCKWISE,
+            blend: None,
+            depth: None,
+            samples: vk::SampleCountFlags::TYPE_1,
+        };
+        let Some(mut pipeline) = super::super::pipeline::create(runtime, &layout, &info) else {
+            // The driver refused the pipeline; `create` logged why.
+            // SAFETY: nothing uses the image or view.
+            unsafe {
+                device.destroy_image_view(view, None);
+                device.destroy_image(image, None);
+                device.free_memory(memory.0, None);
+                layout.destroy(runtime);
+            }
+            panic!("a minimal graphics pipeline should be created");
+        };
+
+        // ---- the pass ----------------------------------------------------
+        let Some(mut pool) = Pool::new(runtime, Family::Graphics) else {
+            return;
+        };
+        let cmd = pool.begin(runtime).expect("a command buffer");
+
+        // Transition the image to a colour attachment: UNDEFINED -> the
+        // layout dynamic rendering expects. On first use a transition from
+        // UNDEFINED discards the contents, which is why load is CLEAR.
+        let barrier = vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
+            .src_access_mask(vk::AccessFlags2::empty())
+            .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+            .dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+            .old_layout(vk::ImageLayout::UNDEFINED)
+            .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(image)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            });
+        let dependency = vk::DependencyInfo::default()
+            .image_memory_barriers(std::slice::from_ref(&barrier));
+        // SAFETY: `cmd` is recording and the barrier names a live image.
+        unsafe { device.cmd_pipeline_barrier2(cmd, &dependency) };
+
+        let clear = vk::ClearValue {
+            color: vk::ClearColorValue { float32: [0.0, 0.0, 0.0, 1.0] },
+        };
+        let colour = Colour {
+            view,
+            resolve: vk::ImageView::null(),
+            load: vk::AttachmentLoadOp::CLEAR,
+            store: vk::AttachmentStoreOp::STORE,
+            layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            clear,
+        };
+        let area = vk::Rect2D {
+            offset: vk::Offset2D { x: 0, y: 0 },
+            extent,
+        };
+        begin_rendering(runtime, cmd, area, &[colour], None);
+        set_viewport(runtime, cmd, 0.0, 0.0, extent.width as f32, extent.height as f32, 0.0, 1.0);
+        set_scissor(runtime, cmd, 0, 0, extent.width, extent.height);
+        bind_pipeline(runtime, cmd, pipeline.pipeline());
+        draw(runtime, cmd, 3, 1, 0, 0);
+        end_rendering(runtime, cmd);
+
+        assert!(pool.end(runtime, cmd), "the pass must close cleanly");
+        let _ = pool.give_back(cmd);
+
+        // SAFETY: nothing was submitted.
+        unsafe {
+            pipeline.destroy(runtime);
+            device.destroy_image_view(view, None);
+            device.destroy_image(image, None);
+            device.free_memory(memory.0, None);
+            pool.destroy(runtime);
+            layout.destroy(runtime);
+        }
+    }
+
+    /// A trivial vertex shader: `void main() {}`.
+    fn minimal_vert() -> Vec<u32> {
+        vec![
+            0x0723_0203, 0x0001_0000, 0x0000_0000, 0x0000_0007, 0x0000_0000,
+            0x0002_0011, 0x0000_0001, // OpCapability Shader
+            0x0003_000e, 0x0000_0000, 0x0000_0001, // OpMemoryModel Logical GLSL450
+            0x0005_000f, 0x0000_0000, 0x0000_0005, 0x6e69_616d, 0x0000_0000,
+            0x0002_0013, 0x0000_0002, // %2 = OpTypeVoid
+            0x0003_0016, 0x0000_0001, 0x0000_0002, // %1 = OpTypeFunction %2
+            0x0005_001e, 0x0000_0002, 0x0000_0005, 0x0000_0000, 0x0000_0001,
+            0x0002_0030, 0x0000_0006, // %6 = OpLabel
+            0x0001_00fd, // OpReturn
+            0x0001_00f8, // OpFunctionEnd
+        ]
+    }
+
+    /// A trivial fragment shader: `void main() {}`.
+    fn minimal_frag() -> Vec<u32> {
+        vec![
+            0x0723_0203, 0x0001_0000, 0x0000_0000, 0x0000_0007, 0x0000_0000,
+            0x0002_0011, 0x0000_0001, // OpCapability Shader
+            0x0003_000e, 0x0000_0000, 0x0000_0001, // OpMemoryModel Logical GLSL450
+            0x0005_000f, 0x0000_0004, 0x0000_0005, 0x6e69_616d, 0x0000_0000,
+            0x0002_0013, 0x0000_0002, // %2 = OpTypeVoid
+            0x0003_0016, 0x0000_0001, 0x0000_0002, // %1 = OpTypeFunction %2
+            0x0005_001e, 0x0000_0002, 0x0000_0005, 0x0000_0000, 0x0000_0001,
+            0x0002_0030, 0x0000_0006, // %6 = OpLabel
+            0x0001_00fd, // OpReturn
+            0x0001_00f8, // OpFunctionEnd
+        ]
     }
 }
