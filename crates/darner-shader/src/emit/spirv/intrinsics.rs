@@ -223,3 +223,59 @@ pub(crate) fn heap_kinds(
 pub(crate) fn short_name(full: &str) -> &str {
     full.strip_prefix("dx.op.").unwrap_or(full)
 }
+
+/// The root-UAV slots a `textureStore.f32` writes, i.e. the `u<i>` resources
+/// that are **textures**, not buffers.
+///
+/// A root UAV handle is `RootUav(slot)` whether its resource is a buffer or a
+/// texture: the emitter does not record which, and `createHandleFromBinding`
+/// carries only the register, not the resource kind. But only a texture can be
+/// the target of a `textureStore`, so following each store's handle operand
+/// back to the binding it names is enough to tell the two apart. The writer
+/// declares these as storage images (`ROOT_UAV_IMAGE_BASE + slot`) rather than
+/// storage buffers (`ROOT_UAV_BASE + slot`), which a single
+/// `VkDescriptorSetLayoutBinding` could not be both of.
+pub(crate) fn texture_uav_slots(
+    view: &crate::emit::bitcode::View<'_>,
+) -> std::collections::BTreeSet<u32> {
+    let mut slots = std::collections::BTreeSet::new();
+    for inst in view.insts.iter() {
+        let Op::Call(f, args) = &inst.op else { continue };
+        if !short_name(call_name(view, *f)).starts_with("textureStore") {
+            continue;
+        }
+        // args[0] is the opcode; args[1] is the handle, a `V::Inst` naming the
+        // instruction that produced it.
+        let Some(V::Inst(h)) = args.get(1) else { continue };
+        // The handle is usually wrapped in an `annotateHandle`, so follow that
+        // back to the `createHandleFromBinding` it wraps before decoding.
+        let Some(handle_inst) = view.insts.get(*h as usize) else {
+            continue;
+        };
+        let Op::Call(hf, hargs) = &handle_inst.op else {
+            continue;
+        };
+        let (hf, hargs) = if short_name(call_name(view, *hf)) == "annotateHandle" {
+            // args[1] of the annotate is the wrapped handle.
+            let Some(V::Inst(inner)) = hargs.get(1) else {
+                continue;
+            };
+            let Some(inner_inst) = view.insts.get(*inner as usize) else {
+                continue;
+            };
+            let Op::Call(inf, inargs) = &inner_inst.op else {
+                continue;
+            };
+            (inf, inargs)
+        } else {
+            (hf, hargs)
+        };
+        if short_name(call_name(view, *hf)) != "createHandleFromBinding" {
+            continue;
+        }
+        if let Handle::RootUav(slot) = decode_binding(view, &hargs[1..]) {
+            slots.insert(slot);
+        }
+    }
+    slots
+}

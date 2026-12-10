@@ -103,6 +103,11 @@ mod op {
     pub const IMAGE_GATHER: u32 = 96;
     /// `OpImageFetch`: one texel read at an integer coordinate (a `textureLoad`).
     pub const IMAGE_FETCH: u32 = 95;
+    /// `OpImageWrite`: one texel written at an integer coordinate (a
+    /// `textureStore`).
+    pub const IMAGE_WRITE: u32 = 99;
+    /// `OpImage`'s `Dim` operand for a 2D image (`Dim::Dim2D` = 1).
+    pub const DIM_2D: u32 = 1;
     /// `OpGroupNonUniformAny`: true if any active lane's predicate is true.
     pub const GROUP_NON_UNIFORM_ANY: u32 = 334;
     /// `OpGroupNonUniformAll`: true if every active lane's predicate is true.
@@ -252,6 +257,9 @@ const CAP_GROUP_NON_UNIFORM_ARITHMETIC: u32 = 63;
 /// `GroupNonUniformQuad`: the quad operations `OpGroupNonUniformQuadBroadcast` /
 /// `QuadSwap` (`quadReadLaneAt`).
 const CAP_GROUP_NON_UNIFORM_QUAD: u32 = 68;
+/// `StorageImageWriteWithoutFormat`: writing a storage image whose format is
+/// `Unknown` (a typed texture UAV a `textureStore` writes).
+const CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT: u32 = 56;
 /// The `GroupOperation` operand value `Reduce` (0): a wave-wide reduction.
 const GROUP_OPERATION_REDUCE: u32 = 0;
 /// The `GroupOperation` operand value `ExclusiveScan` (2): a wave-wide prefix
@@ -449,6 +457,10 @@ pub(crate) fn write(
     // heap or the buffer heap. The kind comes from the `annotateHandle` that
     // wraps the handle (`intrinsics::heap_kinds`).
     let heap_kinds = super::intrinsics::heap_kinds(module);
+    // The root-UAV slots a `textureStore` writes are textures, not buffers, so
+    // their variable is a storage image at `ROOT_UAV_IMAGE_BASE + slot` rather
+    // than a storage buffer at `ROOT_UAV_BASE + slot`.
+    let texture_uavs = super::intrinsics::texture_uav_slots(module);
     let mut heap_kind_of: Vec<(Id, u32)> = Vec::new();
     for (&inst, &kind) in &heap_kinds {
         let id = inst_ids[inst as usize];
@@ -611,7 +623,8 @@ pub(crate) fn write(
     let mut wave_ballot = false;
     let mut wave_arith = false;
     let mut wave_quad = false;
-    let mut wave_lane = false;
+    // wave_lane_id is already declared above (line ~548) and scanned for
+    // waveGetLaneIndex; reuse it here instead of shadowing.
     // A `waveActiveBallot` result is a `uvec4`; the others are scalars, so the
     // vector type is declared only when the ballot is used.
     let mut ballot_result = false;
@@ -638,11 +651,11 @@ pub(crate) fn write(
                 ballot_result = true;
             }
             if name.starts_with("waveGetLaneIndex") {
-                wave_lane = true;
+                wave_lane_id = true;
             }
         }
     }
-    if wave_vote || wave_ballot || wave_arith || wave_quad || wave_lane {
+    if wave_vote || wave_ballot || wave_arith || wave_quad || wave_lane_id {
         w.inst(op::CAPABILITY, &[CAP_GROUP_NON_UNIFORM]);
     }
     if wave_vote {
@@ -663,6 +676,11 @@ pub(crate) fn write(
     // capability requires the extension to be named (SPV_EXT_descriptor_indexing).
     if !image_dims.is_empty() {
         w.inst(op::CAPABILITY, &[CAP_RUNTIME_DESCRIPTOR_ARRAY]);
+    }
+    // A typed texture UAV is a storage image with an `Unknown` format, so a
+    // `textureStore` writing it needs this capability.
+    if !texture_uavs.is_empty() {
+        w.inst(op::CAPABILITY, &[CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT]);
     }
     if !image_dims.is_empty() {
         let ext = string_words("SPV_EXT_descriptor_indexing");
@@ -920,6 +938,47 @@ pub(crate) fn write(
         // section below (SPIR-V's logical layout requires it; interleaving them
         // with types makes NVIDIA's compiler crash rather than reject).
         for var in &bindings.variables {
+            // A typed texture UAV (`textureStore`): a `STORAGE_IMAGE`, declared
+            // as an `OpTypeImage sampled=2` variable at its own binding. This
+            // must come before the buffer arm because the handle is still a
+            // `RootUav`, but the resource is a texture.
+            if let super::intrinsics::Handle::RootUav(slot) = var.handle {
+                if texture_uavs.contains(&slot) {
+                    // OpTypeImage <f32> 2D depth=0 arrayed=0 ms=0 sampled=2
+                    // format=Unknown(0) -- a storage image the shader writes. A
+                    // `textureStore.f32` shader has an f32 type; if it somehow
+                    // does not, fall back to the integer type rather than refuse.
+                    let sampled_ty = res.f32_ty.unwrap_or(i32_id);
+                    let img = ids.take();
+                    w.inst(op::TYPE_IMAGE, &[img, sampled_ty, op::DIM_2D, 0, 0, 0, 2, 0]);
+                    let ptr = ids.take();
+                    w.inst(op::TYPE_POINTER, &[ptr, SC_UNIFORM_CONSTANT, img]);
+                    w.inst(op::VARIABLE, &[ptr, var.id, SC_UNIFORM_CONSTANT]);
+                    if let Some((set, binding)) =
+                        super::bindings::set_binding_image(var.handle)
+                    {
+                        decos.inst(op::DECORATE, &[var.id, dec::DESCRIPTOR_SET, set]);
+                        decos.inst(op::DECORATE, &[var.id, dec::BINDING, binding]);
+                    }
+                    // The image type, so a later `textureStore` knows it.
+                    res.uav_image_ty = Some(img);
+                    res.uav_image_var.push((slot, var.id));
+                    // The coordinate (i32 vec2) and texel (f32 vec4) the store
+                    // constructs, if a sampler path has not already made them.
+                    if res.i32_vec2.is_none() {
+                        let i2 = ids.take();
+                        w.inst(op::TYPE_VECTOR, &[i2, i32_id, 2]);
+                        res.i32_vec2 = Some(i2);
+                    }
+                    if res.f32_vec4.is_none() {
+                        let fty = res.f32_ty.unwrap_or(i32_id);
+                        let v4 = ids.take();
+                        w.inst(op::TYPE_VECTOR, &[v4, fty, 4]);
+                        res.f32_vec4 = Some(v4);
+                    }
+                    continue;
+                }
+            }
             match var.handle {
                 super::intrinsics::Handle::RootUav(_) | super::intrinsics::Handle::RootSrv(_) => {
                     // OpTypeRuntimeArray of i32, then a Block struct wrapping
@@ -1808,6 +1867,37 @@ fn emit_intrinsic(
             Ok(())
         }
 
+        // A typed texture store: `textureStore.f32(h, x, y, z, v0, v1, v2, v3,
+        // mask)` writes one texel of a 2D storage image. The handle resolves to
+        // the image variable (declared at `ROOT_UAV_IMAGE_BASE + slot`); the
+        // store is `OpImageWrite` with an integer coordinate and an f32 vec4.
+        name if name.starts_with("textureStore") => {
+            let h = ops.first().copied().ok_or(Unwritable::Intrinsic)?;
+            let x = ops.get(1).copied().ok_or(Unwritable::Intrinsic)?;
+            let y = ops.get(2).copied().ok_or(Unwritable::Intrinsic)?;
+            let v = |k: usize| -> Result<Id, Unwritable> {
+                ops.get(k).map(|&v| operand(v)).ok_or(Unwritable::Intrinsic)
+            };
+            let i2 = res.i32_vec2.ok_or(Unwritable::Intrinsic)?;
+            let v4 = res.f32_vec4.ok_or(Unwritable::Intrinsic)?;
+            let img_ty = res.uav_image_ty.ok_or(Unwritable::Intrinsic)?;
+            // The handle names the image *variable*; `OpImageWrite` needs the
+            // image itself, so load it out first.
+            let image = ids.take();
+            w.result(op::LOAD, img_ty, image, &[operand(h)]);
+            let coord = ids.take();
+            w.result(op::COMPOSITE_CONSTRUCT, i2, coord, &[operand(x), operand(y)]);
+            let texel = ids.take();
+            w.result(
+                op::COMPOSITE_CONSTRUCT,
+                v4,
+                texel,
+                &[v(4)?, v(5)?, v(6)?, v(7)?],
+            );
+            w.inst(op::IMAGE_WRITE, &[image, coord, texel]);
+            Ok(())
+        }
+
         // A raw buffer load: `rawBufferLoad.f32(handle, at, undef, mask, align)`
         // reads the dwords at byte offset `at` and returns them as the 5-field
         // result struct (f32, f32, f32, f32, i32). Only element 0 is usually
@@ -1992,6 +2082,10 @@ struct Res {
     lane_var: Option<Id>,
     /// The `u32` type of the lane-id variable's load.
     lane_ty: Option<Id>,
+    /// The `OpTypeImage` of a typed texture UAV a `textureStore` writes.
+    uav_image_ty: Option<Id>,
+    /// The image variable id for a `textureStore`, keyed by the `RootUav` slot.
+    uav_image_var: Vec<(u32, Id)>,
     /// `OpTypeVector u32 4`, the result type of `OpGroupNonUniformBallot`
     /// (`waveActiveBallot`). The ballot is a uvec4 of lane bits; the lowering
     /// reads it as the `dx.types.fouri32` struct, whose members are the module's
@@ -2728,6 +2822,23 @@ mod tests {
         match validator.validate(&words, None) {
             Ok(()) => println!("spirv-val: the wave-lane-index module is valid"),
             Err(e) => panic!("spirv-val rejected the wave-lane-index module: {e}"),
+        }
+    }
+
+    /// The texture-store module is valid SPIR-V: a `STORAGE_IMAGE`
+    /// (`OpTypeImage sampled=2`) written with `OpImageWrite`.
+    #[test]
+    fn the_texture_store_module_is_valid_spirv() {
+        let bytes = super::super::texture_store_to_uav_compute([1, 1, 1]);
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let validator = spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_3));
+        use spirv_tools::val::Validator;
+        match validator.validate(&words, None) {
+            Ok(()) => println!("spirv-val: the texture-store module is valid"),
+            Err(e) => panic!("spirv-val rejected the texture-store module: {e}"),
         }
     }
 

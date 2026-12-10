@@ -1178,6 +1178,58 @@ pub fn wave_lane_index_to_uav_compute(threads: [u32; 3]) -> Vec<u8> {
         .expect("a lane-index compute shader always writes")
 }
 
+/// A compute module that writes one texel of a typed texture UAV:
+/// `textureStore.f32(u0, 0, 0, 0, 1, 2, 3, 4, 0xF)`.
+///
+/// This proves a `textureStore` target is declared as a `STORAGE_IMAGE`
+/// (`OpTypeImage sampled=2`) at `ROOT_UAV_IMAGE_BASE + slot` and lowered to
+/// `OpImageWrite`.
+pub fn texture_store_to_uav_compute(threads: [u32; 3]) -> Vec<u8> {
+    use crate::emit::bitcode::{Attr, Module, Term};
+    use crate::emit::spirv::writer::{write, Stage};
+    use crate::ir::{Block, Exit, Program};
+
+    let mut s = crate::emit::shader::Shader::new(false);
+    let b = s.entry;
+    let zero = s.m.i32(0);
+    let h = s.root_uav_handle(0);
+    let c0 = s.m.i32(0);
+    let c1 = s.m.i32(0);
+    let c2 = s.m.i32(0);
+    let v0 = s.m.f32(1.0f32.to_bits());
+    let v1 = s.m.f32(2.0f32.to_bits());
+    let v2 = s.m.f32(3.0f32.to_bits());
+    let v3 = s.m.f32(4.0f32.to_bits());
+    let mask = s.m.i8(0xF);
+    s.op(
+        b,
+        "textureStore.f32",
+        Attr::NoUnwind,
+        s.t.void,
+        67,
+        &[h, c0, c1, c2, v0, v1, v2, v3, mask],
+    );
+    let _ = zero;
+    s.m.terminate(b, Term::Ret);
+
+    let m: Module = s.m;
+    let program = Program {
+        wave64: false,
+        vgprs: 4,
+        blocks: vec![Block {
+            offset: 0,
+            preds: Vec::new(),
+            phis: Vec::new(),
+            insts: Vec::new(),
+            exit: Exit::End,
+        }],
+        inputs: Vec::new(),
+    };
+    let flow = structure::structure(&program);
+    write(&m.view(), &flow, Stage::Compute { threads })
+        .expect("a texture-store compute shader always writes")
+}
+
 /// The shared body of the three sample builders: sample heap slot 0 at (0, 0)
 /// with the given intrinsic (its own extra operands are the zero constants the
 /// gradient/level forms need), and store the red channel to `u0[0]`.

@@ -112,6 +112,20 @@ pub(crate) fn set_binding(handle: Handle) -> Option<(u32, u32)> {
     }
 }
 
+/// The set and binding a **texture** root UAV becomes: a typed `u<i>` whose
+/// resource is a texture is a `STORAGE_IMAGE` at `ROOT_UAV_IMAGE_BASE + i`, not
+/// a `STORAGE_BUFFER` at `ROOT_UAV_BASE + i`. The two do not share a binding
+/// because a `VkDescriptorSetLayoutBinding` has exactly one descriptor type.
+/// The number is `descriptor.rs`'s `ROOT_UAV_IMAGE_BASE` (`938b99f`).
+pub(crate) fn set_binding_image(handle: Handle) -> Option<(u32, u32)> {
+    const SET_ROOTS: u32 = 1;
+    const ROOT_UAV_IMAGE_BASE: u32 = 3072;
+    match handle {
+        Handle::RootUav(i) => Some((SET_ROOTS, ROOT_UAV_IMAGE_BASE + i)),
+        _ => set_binding(handle),
+    }
+}
+
 /// The value a `createHandleFromBinding` result is written as: the id of the
 /// variable it names. A handle is not a value in SPIR-V — it is the memory the
 /// following intrinsic reads through — so this is the variable's id, and the
