@@ -134,6 +134,10 @@ pub(crate) struct Runtime {
     /// Held across every `vkQueueSubmit`/`vkQueuePresent` so that queues are
     /// only ever used by one thread at a time. See [`Runtime::submission`].
     submitting: std::sync::Mutex<()>,
+    /// Deferred destruction: resources the GPU may still be reading. Every
+    /// per-resource destroy site parks its handle here instead of calling
+    /// `vkDestroy*` (guide §7, §16.10). See [`super::retire`].
+    pub(crate) retire: super::retire::Retire,
 }
 
 /// The one runtime, made on first use. A `OnceLock` and not a `lazy_static`
@@ -359,6 +363,7 @@ impl Runtime {
             properties,
             memory,
             submitting: std::sync::Mutex::new(()),
+            retire: super::retire::Retire::new(),
         })
     }
 }
@@ -369,6 +374,10 @@ impl Drop for Runtime {
         // ends; the instance outlives it.
         unsafe {
             let _ = self.device.device_wait_idle();
+            // Anything still parked is safe to destroy now that the device is
+            // idle, and destroying it before the device keeps the handle
+            // order right.
+            self.retire.destroy_all(self);
             self.device.destroy_device(None);
             self.instance.destroy_instance(None);
         }
