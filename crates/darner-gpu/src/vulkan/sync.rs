@@ -170,16 +170,16 @@ pub(crate) fn submit(
         .map(|&b| vk::CommandBufferSubmitInfo::default().command_buffer(b))
         .collect();
 
-    let mut signal_info = vk::SemaphoreSubmitInfo::default();
-    let signal_infos: &[vk::SemaphoreSubmitInfo] = match &signal {
-        Some((timeline, value)) => {
-            signal_info = vk::SemaphoreSubmitInfo::default()
-                .semaphore(timeline.semaphore())
-                .value(*value)
-                // The signal lands when everything the batch did is done.
-                .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS);
-            std::slice::from_ref(&signal_info)
-        }
+    // Built before the borrow so the slice below outlives `submit`.
+    let signal_info = signal.as_ref().map(|(timeline, value)| {
+        vk::SemaphoreSubmitInfo::default()
+            .semaphore(timeline.semaphore())
+            .value(*value)
+            // The signal lands when everything the batch did is done.
+            .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+    });
+    let signal_infos: &[vk::SemaphoreSubmitInfo] = match &signal_info {
+        Some(info) => std::slice::from_ref(info),
         None => &[],
     };
 
