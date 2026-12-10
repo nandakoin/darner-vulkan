@@ -111,6 +111,10 @@ mod own_bits;
 mod rect;
 mod sampler;
 mod shader;
+/// The Vulkan host's shader sink: SPIR-V. Compiled only with the `vulkan`
+/// feature; the DXIL sink beside it ([`bitcode`]) stays the default.
+#[cfg(feature = "vulkan")]
+pub(crate) mod spirv;
 mod threading;
 pub mod validator;
 mod wave;

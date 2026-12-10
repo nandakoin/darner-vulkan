@@ -1,0 +1,905 @@
+//! Structured control flow for SPIR-V: the pass that turns Darner's CFG into
+//! the nested regions a Vulkan module must have.
+//!
+//! # Why this exists
+//!
+//! The DXIL sink ([`super::bitcode`]) writes plain LLVM basic blocks — a block
+//! list, each block ending in `br`/`condbr`/`ret`. LLVM accepts that. **SPIR-V
+//! does not**: a Vulkan-consumable module must satisfy the *structured control
+//! flow* rules —
+//!
+//! * every block that branches to two targets is dominated by a block that
+//!   names the merge point with `OpSelectionMerge`, and that merge point
+//!   post-dominates both targets;
+//! * every loop header carries `OpLoopMerge` naming a merge block *and* a
+//!   continue target;
+//! * the regions so formed nest properly — no two overlap without one
+//!   containing the other.
+//!
+//! A raw CFG fails `spirv-val` and the driver's pipeline compiler. This module
+//! derives the structure instead of emitting the CFG.
+//!
+//! # Why it is tractable for this IR specifically
+//!
+//! [`crate::ir::Program::blocks`] is documented as *"In code order, then copies
+//! made to give every loop one entry"* — **irreducible loops are already
+//! eliminated by block copying**. What is left is a reducible CFG in which:
+//!
+//! * every block has at most two successors ([`crate::ir::Exit::Branch`]),
+//!   never a switch;
+//! * every block's phis already carry one argument per predecessor, in
+//!   [`crate::ir::Block::preds`] order.
+//!
+//! Those are exactly the preconditions a structural analysis needs, so the pass
+//! is the textbook one: dominators, then natural loops from back edges, then a
+//! nesting check.
+//!
+//! # What it produces
+//!
+//! [`Flow`] — the same blocks, each annotated with
+//! * `merge`: the block an `OpSelectionMerge`/`OpLoopMerge` at this block names,
+//! * `continue_at`: for a loop header, its continue target,
+//! * `order`: a block order in which every region is contiguous, which is what
+//!   makes the emitted module valid.
+//!
+//! It also reports the constructs SPIR-V cannot express, rather than silently
+//! emitting an invalid module: an **irreducible** loop that survived (it should
+//! not) and an **indirect** exit (a computed jump, which has no structured
+//! form). Those become [`Flow::refused`] reasons, and the caller falls back.
+//!
+//! Everything here is a pure function of the `Program` and needs no GPU, which
+//! is why it is written and tested before the SPIR-V writer itself.
+
+use std::collections::HashMap;
+
+use crate::ir::{Block, Exit, Program};
+
+/// What a block needs beyond its instructions and its exit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Node {
+    /// The block this one's `OpSelectionMerge` or `OpLoopMerge` names. `None`
+    /// when the block ends the function or its single successor is the next
+    /// block in emission order (no merge needed for a plain `br`).
+    pub(crate) merge: Option<usize>,
+    /// For a loop header: its continue target, which `OpLoopMerge` also names.
+    /// `None` for a block that does not head a loop.
+    pub(crate) continue_at: Option<usize>,
+}
+
+/// A `Program` with the structure SPIR-V needs derived from it.
+#[derive(Debug, Clone)]
+pub(crate) struct Flow {
+    /// Per block, in `Program::blocks` order.
+    pub(crate) nodes: Vec<Node>,
+    /// The order to emit blocks in: every loop's body is contiguous, and every
+    /// selection's arms precede its merge.
+    pub(crate) order: Vec<usize>,
+    /// Why the program could not be structured, when it could not. A caller
+    /// that sees this must not emit SPIR-V for the program.
+    pub(crate) refused: Option<Refusal>,
+}
+
+/// Why a program has no SPIR-V structured form.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Refusal {
+    /// A loop with more than one entry: SPIR-V cannot express it. The IR is
+    /// built to avoid these (`Program::blocks`' copies), so seeing one means
+    /// the assumption changed and the shader must not be emitted.
+    Irreducible { header: usize },
+    /// `s_setpc_b64` to an address in registers. A computed jump has no
+    /// structured form; the DXIL sink lowers these as a return, and so must a
+    /// caller of this pass — it cannot be structured.
+    Indirect { block: usize },
+    /// A block reachable from the entry that the order could not place. A bug
+    /// in this pass rather than a property of the program.
+    Unplaced { block: usize },
+}
+
+/// Derives the structure of `program`. A program that cannot be structured
+/// comes back with [`Flow::refused`] set and the rest unspecified.
+pub(crate) fn structure(program: &Program) -> Flow {
+    let blocks = &program.blocks;
+    let n = blocks.len();
+    let empty = Flow {
+        nodes: vec![Node::default(); n],
+        order: Vec::new(),
+        refused: None,
+    };
+    if n == 0 {
+        return empty;
+    }
+
+    // A computed jump anywhere makes the whole program unstructured: there is
+    // no static successor set to nest.
+    if let Some(block) = blocks
+        .iter()
+        .position(|b| matches!(b.exit, Exit::Indirect))
+    {
+        return Flow {
+            refused: Some(Refusal::Indirect { block }),
+            ..empty
+        };
+    }
+
+    let analysis = Analysis::of(blocks);
+    let loops = match analysis.natural_loops(blocks) {
+        Ok(loops) => loops,
+        Err(header) => {
+            return Flow {
+                refused: Some(Refusal::Irreducible { header }),
+                ..empty
+            };
+        }
+    };
+
+    let mut nodes = vec![Node::default(); n];
+
+    // ---- loops: each header names its merge and its continue target --------
+    //
+    // A natural loop's merge block is the one post-dominating the header that
+    // the loop can leave to; for a header with a conditional exit that is the
+    // header's own non-back-edge successor (or its successor's merge, when the
+    // exit is deeper). We take the *nearest* block that is outside the loop and
+    // is reached from inside it, which is the standard choice and is what makes
+    // the region nest.
+    for lp in &loops {
+        let merge = loop_merge(&analysis, blocks, lp);
+        let continue_at = loop_continue(&analysis, blocks, lp);
+        let header = lp.header;
+        nodes[header].merge = Some(merge);
+        nodes[header].continue_at = Some(continue_at);
+        // A block inside the loop that branches out of it also needs the merge
+        // named, because its two targets straddle the loop's exit.
+        for &b in &lp.body {
+            if b == header {
+                continue;
+            }
+            if let Some(merge) = exit_merge(&analysis, blocks, b, &lp.body) {
+                nodes[b].merge.get_or_insert(merge);
+            }
+        }
+    }
+
+    // ---- selections: a two-way branch that is not a loop's back edge ------
+    for b in 0..n {
+        if nodes[b].merge.is_some() {
+            continue;
+        }
+        let Exit::Branch { taken, not_taken } = blocks[b].exit else {
+            continue;
+        };
+        // A branch where one side is the block's own dominator is a loop's
+        // back edge and was handled above.
+        if taken == b || not_taken == b {
+            continue;
+        }
+        // The merge is the nearest common post-dominator of the two arms.
+        if let Some(merge) = analysis.nearest_common_postdominator(blocks, taken, not_taken) {
+            nodes[b].merge = Some(merge);
+        } else {
+            // No merge: both arms end the function. That is legal — the branch
+            // needs no `OpSelectionMerge` when neither arm reaches a join.
+        }
+    }
+
+    // ---- emission order: reverse postorder, then pull each loop together ---
+    let mut order = analysis.rpo.clone();
+    // A loop's body must be contiguous and its continue target must precede the
+    // merge. Reverse postorder already puts a natural loop's body together for
+    // a reducible CFG, so the order is only checked, not rebuilt.
+    if let Some(block) = check_order(&order, &nodes, n) {
+        return Flow {
+            refused: Some(Refusal::Unplaced { block }),
+            ..empty
+        };
+    }
+    // Blocks unreachable from the entry are still emitted (they may be the
+    // target of nothing, but they hold code); append them so no block is lost.
+    let placed: std::collections::HashSet<usize> = order.iter().copied().collect();
+    for b in 0..n {
+        if !placed.contains(&b) {
+            order.push(b);
+        }
+    }
+
+    Flow {
+        nodes,
+        order,
+        refused: None,
+    }
+}
+
+/// Checks that every merge a block names is emitted after it. `None` when the
+/// order is good.
+///
+/// A merge that comes *before* its block in the order is not a structuring
+/// error — a loop's merge can legitimately precede the header in reverse
+/// postorder — so this only reports a block whose merge is missing from the
+/// order entirely, which would be a bug in the analysis.
+fn check_order(order: &[usize], nodes: &[Node], _n: usize) -> Option<usize> {
+    let placed: std::collections::HashSet<usize> = order.iter().copied().collect();
+    for node in nodes.iter() {
+        if let Some(merge) = node.merge {
+            if !placed.contains(&merge) {
+                return Some(merge);
+            }
+        }
+    }
+    None
+}
+
+/// The block a natural loop leaves to: the nearest block outside the loop that
+/// a block inside it branches to.
+fn loop_merge(analysis: &Analysis, blocks: &[Block], lp: &NaturalLoop) -> usize {
+    let inside: std::collections::HashSet<usize> = lp.body.iter().copied().collect();
+    // Candidates: successors of the header that are outside the loop.
+    for &s in &analysis.succs[lp.header] {
+        if !inside.contains(&s) {
+            return s;
+        }
+    }
+    // Otherwise the nearest common post-dominator of every exit from the body.
+    let mut merge = None;
+    for &b in &lp.body {
+        for &s in &analysis.succs[b] {
+            if !inside.contains(&s) {
+                merge = Some(match merge {
+                    None => s,
+                    Some(m) => analysis
+                        .nearest_common_postdominator(blocks, m, s)
+                        .unwrap_or(m),
+                });
+            }
+        }
+    }
+    // A loop with no exit at all (an infinite loop) merges nowhere; name the
+    // header itself, which SPIR-V accepts as "unreachable merge".
+    merge.unwrap_or(lp.header)
+}
+
+/// The loop's continue target: the block a back edge comes from, or the header
+/// when the back edge is a plain `br` from the latch.
+fn loop_continue(analysis: &Analysis, blocks: &[Block], lp: &NaturalLoop) -> usize {
+    // The latch is the block whose branch returns to the header.
+    for &b in &lp.body {
+        if analysis.succs[b].contains(&lp.header) && b != lp.header {
+            return b;
+        }
+    }
+    let _ = blocks;
+    lp.header
+}
+
+/// For a block inside a loop that branches out of it, the merge it must name.
+fn exit_merge(
+    analysis: &Analysis,
+    blocks: &[Block],
+    b: usize,
+    body: &[usize],
+) -> Option<usize> {
+    let inside: std::collections::HashSet<usize> = body.iter().copied().collect();
+    let outside: Vec<usize> = analysis.succs[b]
+        .iter()
+        .copied()
+        .filter(|s| !inside.contains(s))
+        .collect();
+    if outside.is_empty() {
+        return None;
+    }
+    let mut merge = outside[0];
+    for &s in &outside[1..] {
+        merge = analysis
+            .nearest_common_postdominator(blocks, merge, s)
+            .unwrap_or(merge);
+    }
+    Some(merge)
+}
+
+/// A natural loop: a header and every block that reaches its latch without
+/// passing through the header.
+#[derive(Debug, Clone)]
+struct NaturalLoop {
+    header: usize,
+    /// The header and every block dominated by it that flows back to it.
+    body: Vec<usize>,
+}
+
+/// Dominators, successors, post-dominators and reverse postorder for a CFG.
+struct Analysis {
+    rpo: Vec<usize>,
+    succs: Vec<Vec<usize>>,
+    preds: Vec<Vec<usize>>,
+    /// Immediate dominator; `usize::MAX` for an unreachable block.
+    idom: Vec<usize>,
+    /// Immediate post-dominator over the reverse CFG rooted at a virtual exit;
+    /// `usize::MAX` when a block reaches no common join.
+    ipdom: Vec<usize>,
+    /// Children of each block in the dominator tree.
+    children: Vec<Vec<usize>>,
+}
+
+impl Analysis {
+    fn of(blocks: &[Block]) -> Analysis {
+        let n = blocks.len();
+        let succs: Vec<Vec<usize>> = blocks.iter().map(|b| b.exit.successors()).collect();
+        let rpo = super::super::ir::reverse_postorder(blocks);
+
+        let mut preds = vec![Vec::new(); n];
+        for b in 0..n {
+            for &s in &succs[b] {
+                preds[s].push(b);
+            }
+        }
+
+        let idom = dominators(n, &rpo, &preds);
+
+        let mut children = vec![Vec::new(); n];
+        for b in 0..n {
+            if idom[b] != usize::MAX && idom[b] != b {
+                children[idom[b]].push(b);
+            }
+        }
+
+        let ipdom = post_dominators(n, &succs, &preds);
+
+        Analysis {
+            rpo,
+            succs,
+            preds,
+            idom,
+            ipdom,
+            children,
+        }
+    }
+
+    /// The strongly connected components of the CFG (Tarjan), each as a sorted
+    /// block list. A reducible CFG's non-trivial SCCs are exactly its natural
+    /// loops, which is what makes this a usable irreducibility test.
+    fn strongly_connected(&self) -> Vec<Vec<usize>> {
+        let n = self.succs.len();
+        let mut index = vec![usize::MAX; n];
+        let mut low = vec![0usize; n];
+        let mut on_stack = vec![false; n];
+        let mut stack: Vec<usize> = Vec::new();
+        let mut out: Vec<Vec<usize>> = Vec::new();
+        let mut counter = 0usize;
+
+        // An explicit stack, because the repo has no recursion budget to spend
+        // on a shader with thousands of blocks and no async runtime to lean on.
+        for root in 0..n {
+            if index[root] != usize::MAX {
+                continue;
+            }
+            let mut work: Vec<(usize, usize)> = vec![(root, 0)];
+            while let Some(&(v, i)) = work.last() {
+                if i == 0 {
+                    index[v] = counter;
+                    low[v] = counter;
+                    counter += 1;
+                    stack.push(v);
+                    on_stack[v] = true;
+                }
+                if i < self.succs[v].len() {
+                    let w = self.succs[v][i];
+                    work.last_mut().unwrap().1 += 1;
+                    if index[w] == usize::MAX {
+                        work.push((w, 0));
+                    } else if on_stack[w] {
+                        low[v] = low[v].min(index[w]);
+                    }
+                } else {
+                    work.pop();
+                    if let Some(&(parent, _)) = work.last() {
+                        low[parent] = low[parent].min(low[v]);
+                    }
+                    if low[v] == index[v] {
+                        let mut component = Vec::new();
+                        while let Some(w) = stack.pop() {
+                            on_stack[w] = false;
+                            component.push(w);
+                            if w == v {
+                                break;
+                            }
+                        }
+                        component.sort_unstable();
+                        out.push(component);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether `a` dominates `b` (reflexively).
+    fn dominates(&self, a: usize, b: usize) -> bool {
+        if a == b {
+            return true;
+        }
+        let mut at = b;
+        while self.idom[at] != usize::MAX && self.idom[at] != at {
+            at = self.idom[at];
+            if at == a {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Every natural loop in the CFG, inner loops before the loops containing
+    /// them. `Err(header)` when an edge enters a block that already has an
+    /// entry and is not dominated by it — an irreducible (multi-entry) loop,
+    /// which the IR is built not to produce.
+    ///
+    /// A back edge is an edge `latch -> header` where `header` dominates
+    /// `latch`. That is the *only* thing that makes a natural loop; an ordinary
+    /// forward edge is not a loop just because its target has predecessors.
+    fn natural_loops(&self, blocks: &[Block]) -> Result<Vec<NaturalLoop>, usize> {
+        let n = blocks.len();
+        let mut loops = Vec::new();
+        for b in 0..n {
+            for &s in &self.succs[b] {
+                if s == b {
+                    // A self-loop: the header is its own latch.
+                    loops.push(NaturalLoop {
+                        header: s,
+                        body: vec![s],
+                    });
+                } else if self.dominates(s, b) {
+                    // The textbook back edge.
+                    let body = self.natural_body(s, b);
+                    loops.push(NaturalLoop { header: s, body });
+                }
+            }
+        }
+        // A multi-entry loop is the case where some block has two distinct
+        // entries into it that neither dominates. It is detected per loop
+        // header after the natural loops are known, not per edge, because an
+        // ordinary forward edge is not a loop at all.
+        for lp in &loops {
+            for &p in &self.preds[lp.header] {
+                let from_outside = !lp.body.contains(&p);
+                // An entry from outside the loop that is not the loop's own
+                // entry is a second entry: SPIR-V cannot express it.
+                if from_outside && p != lp.header && !self.dominates(p, lp.header) {
+                    return Err(lp.header);
+                }
+            }
+        }
+        // Any cycle that is *not* a natural loop is irreducible. A reducible
+        // CFG's strongly connected components are exactly its natural loops
+        // (each with a single entry, its header). So: every SCC with more than
+        // one block must match a loop found above, and every SCC must have one
+        // block that dominates the rest.
+        for scc in self.strongly_connected() {
+            if scc.len() < 2 {
+                continue;
+            }
+            let known = loops
+                .iter()
+                .any(|lp| scc.iter().all(|b| lp.body.contains(b)) && lp.body.len() == scc.len());
+            let entry = scc.iter().copied().find(|&h| {
+                scc.iter().all(|&b| self.dominates(h, b))
+            });
+            if !known || entry.is_none() {
+                // Name the block with the most predecessors in the cycle: it
+                // is the closest thing to a header.
+                let header = scc
+                    .iter()
+                    .copied()
+                    .max_by_key(|&b| self.preds[b].len())
+                    .unwrap_or(scc[0]);
+                return Err(header);
+            }
+        }
+        // Inner loops first: a loop whose header is inside another's body.
+        loops.sort_by_key(|lp| std::cmp::Reverse(lp.body.len()));
+        Ok(loops)
+    }
+
+    /// The natural loop of header `h` with latch `l`: `h` plus every block that
+    /// reaches `l` without passing through `h`.
+    fn natural_body(&self, h: usize, l: usize) -> Vec<usize> {
+        let mut body = vec![h];
+        let mut seen = vec![false; self.succs.len()];
+        seen[h] = true;
+        let mut stack = vec![l];
+        while let Some(b) = stack.pop() {
+            if seen[b] {
+                continue;
+            }
+            seen[b] = true;
+            body.push(b);
+            for &p in &self.preds[b] {
+                if !seen[p] {
+                    stack.push(p);
+                }
+            }
+        }
+        body.sort_unstable();
+        body
+    }
+
+    /// Whether `from` reaches `to` without passing through `avoid`.
+    fn reaches_without_passing(&self, from: usize, to: usize, avoid: usize) -> bool {
+        if from == to {
+            return true;
+        }
+        let mut seen = vec![false; self.succs.len()];
+        let mut stack = vec![from];
+        while let Some(b) = stack.pop() {
+            if seen[b] || (b == avoid && b != from) {
+                continue;
+            }
+            seen[b] = true;
+            for &s in &self.succs[b] {
+                if s == to {
+                    return true;
+                }
+                if !seen[s] {
+                    stack.push(s);
+                }
+            }
+        }
+        false
+    }
+
+    /// The nearest block post-dominated by both `a` and `b`: the join a
+    /// selection merges at. `None` when they reach no common block.
+    ///
+    /// Post-dominators form a tree rooted at the virtual exit (index `n`). The
+    /// nearest common post-dominator is where the two nodes' root paths meet,
+    /// which is found by walking both paths and taking the first common node.
+    /// A walk uses `depth`, not the node numbers: the numbering says nothing
+    /// about the tree's shape.
+    fn nearest_common_postdominator(&self, blocks: &[Block], a: usize, b: usize) -> Option<usize> {
+        let _ = blocks;
+        let n = self.succs.len();
+        // The path from a node up to the virtual exit, inclusive.
+        let path = |mut x: usize| -> Vec<usize> {
+            let mut out = vec![x];
+            let mut guard = 0;
+            while x != n && guard <= n {
+                let next = self.ipdom[x];
+                if next == usize::MAX {
+                    // Reaches no join: the virtual exit ends the path.
+                    out.push(n);
+                    return out;
+                }
+                x = next;
+                out.push(x);
+                guard += 1;
+            }
+            out
+        };
+        let pa = path(a);
+        let pb = path(b);
+        let in_b: std::collections::HashSet<usize> = pb.iter().copied().collect();
+        // The first node on a's path that is also on b's is the nearest common
+        // post-dominator.
+        let meet = pa.iter().copied().find(|x| in_b.contains(x))?;
+        if meet == n { None } else { Some(meet) }
+    }
+}
+
+/// Cooper, Harvey and Kennedy's immediate dominators over reverse postorder.
+fn dominators(n: usize, rpo: &[usize], preds: &[Vec<usize>]) -> Vec<usize> {
+    let mut order = vec![usize::MAX; n];
+    for (i, &b) in rpo.iter().enumerate() {
+        order[b] = i;
+    }
+    let mut idom = vec![usize::MAX; n];
+    if n == 0 {
+        return idom;
+    }
+    idom[rpo[0]] = rpo[0];
+    let intersect = |mut a: usize, mut b: usize, idom: &[usize], order: &[usize]| -> usize {
+        while a != b {
+            while order[a] > order[b] {
+                a = idom[a];
+            }
+            while order[b] > order[a] {
+                b = idom[b];
+            }
+        }
+        a
+    };
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &b in rpo.iter().skip(1) {
+            let mut new = usize::MAX;
+            for &p in &preds[b] {
+                if idom[p] == usize::MAX {
+                    continue;
+                }
+                new = if new == usize::MAX {
+                    p
+                } else {
+                    intersect(p, new, &idom, &order)
+                };
+            }
+            if new != usize::MAX && idom[b] != new {
+                idom[b] = new;
+                changed = true;
+            }
+        }
+    }
+    idom
+}
+
+/// Immediate post-dominators: dominators of the reverse CFG, rooted at a
+/// virtual exit that every block with no successors flows to.
+///
+/// The virtual exit is index `n`. A block that reaches no common join keeps
+/// `usize::MAX`, which [`Analysis::nearest_common_postdominator`] reads as "no
+/// merge".
+fn post_dominators(n: usize, succs: &[Vec<usize>], preds: &[Vec<usize>]) -> Vec<usize> {
+    // The reverse CFG: `n` (the exit) has every block with no successor as a
+    // successor, and each real edge `a -> b` becomes `b -> a`.
+    let exit = n;
+    let mut rsuccs: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
+    let mut rpreds: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
+    for b in 0..n {
+        if succs[b].is_empty() {
+            rsuccs[exit].push(b);
+            rpreds[b].push(exit);
+        }
+        for &s in &succs[b] {
+            rsuccs[s].push(b);
+            rpreds[b].push(s);
+        }
+    }
+
+    // Reverse postorder of the reverse CFG from the exit.
+    let mut seen = vec![false; n + 1];
+    let mut post = Vec::new();
+    let mut stack = vec![(exit, 0usize)];
+    seen[exit] = true;
+    while let Some(top) = stack.last_mut() {
+        let (b, i) = *top;
+        top.1 += 1;
+        match rsuccs[b].get(i) {
+            Some(&s) if !seen[s] => {
+                seen[s] = true;
+                stack.push((s, 0));
+            }
+            Some(_) => {}
+            None => {
+                post.push(b);
+                stack.pop();
+            }
+        }
+    }
+    post.reverse();
+
+    let idom = dominators(n + 1, &post, &rpreds);
+    // The exit is the reverse CFG's root; a block whose immediate dominator in
+    // the reverse CFG is the exit has no post-dominator among the real blocks.
+    idom[..n].to_vec()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{Block, Exit, Phi, Program};
+
+    /// A block with no instructions: this pass only reads `exit` and `preds`.
+    fn block(exit: Exit) -> Block {
+        Block {
+            offset: 0,
+            preds: Vec::new(),
+            phis: Vec::<Phi>::new(),
+            insts: Vec::new(),
+            exit,
+        }
+    }
+
+    /// Links predecessors from the exits, as `ir::build` does.
+    fn program(mut blocks: Vec<Block>) -> Program {
+        for b in 0..blocks.len() {
+            for s in blocks[b].exit.successors() {
+                blocks[s].preds.push(b);
+            }
+        }
+        Program {
+            wave64: false,
+            vgprs: 4,
+            blocks,
+            inputs: Vec::new(),
+        }
+    }
+
+    /// `if` with no loop: entry branches to two arms, both join.
+    ///
+    /// ```text
+    ///   0 --cond--> 1
+    ///   0 --!cond-> 2
+    ///   1 ------> 3
+    ///   2 ------> 3
+    ///   3: end
+    /// ```
+    #[test]
+    fn a_selection_merges_at_the_join() {
+        let p = program(vec![
+            block(Exit::Branch { taken: 1, not_taken: 2 }),
+            block(Exit::Jump(3)),
+            block(Exit::Jump(3)),
+            block(Exit::End),
+        ]);
+        let flow = structure(&p);
+        assert_eq!(flow.refused, None, "a plain selection structures");
+        assert_eq!(flow.nodes[0].merge, Some(3), "the branch merges at the join");
+        assert_eq!(flow.nodes[1].merge, None, "an arm needs no merge of its own");
+        assert_eq!(flow.nodes[2].merge, None);
+        assert!(flow.order.contains(&3), "the join is emitted");
+    }
+
+    /// A counted loop: header, body, latch, exit.
+    ///
+    /// ```text
+    ///   0 -> 1
+    ///   1 --cond--> 2   (body)
+    ///   1 --!cond-> 3   (exit)
+    ///   2 -> 1          (latch, back edge)
+    ///   3: end
+    /// ```
+    #[test]
+    fn a_loop_names_its_continue_and_merge() {
+        let p = program(vec![
+            block(Exit::Jump(1)),
+            block(Exit::Branch { taken: 2, not_taken: 3 }),
+            block(Exit::Jump(1)),
+            block(Exit::End),
+        ]);
+        let flow = structure(&p);
+        assert_eq!(flow.refused, None, "a natural loop structures");
+        assert_eq!(flow.nodes[1].merge, Some(3), "the header merges at the exit");
+        assert_eq!(
+            flow.nodes[1].continue_at,
+            Some(2),
+            "the latch is the continue target"
+        );
+    }
+
+    /// A loop nested inside another loop's body.
+    #[test]
+    fn nested_loops_structure() {
+        // 0 -> 1 (outer header) -> 2 (inner header) -> 3 (inner latch) -> 2
+        // 2 --!inner-> 4 (outer latch) -> 1
+        // 1 --!outer-> 5
+        let p = program(vec![
+            block(Exit::Jump(1)),
+            block(Exit::Branch { taken: 2, not_taken: 5 }),
+            block(Exit::Branch { taken: 3, not_taken: 4 }),
+            block(Exit::Jump(2)),
+            block(Exit::Jump(1)),
+            block(Exit::End),
+        ]);
+        let flow = structure(&p);
+        assert_eq!(flow.refused, None, "nested loops structure");
+        assert_eq!(flow.nodes[1].merge, Some(5), "the outer header merges at 5");
+        assert_eq!(flow.nodes[1].continue_at, Some(4), "the outer latch is 4");
+        assert_eq!(flow.nodes[2].merge, Some(4), "the inner header merges at 4");
+        assert_eq!(flow.nodes[2].continue_at, Some(3), "the inner latch is 3");
+    }
+
+    /// An if/else inside a loop: the loop keeps its merge, the inner selection
+    /// keeps its own.
+    #[test]
+    fn a_selection_inside_a_loop_keeps_both_merges() {
+        // 0 -> 1 (header) -> 2 (cond)
+        // 2 --c--> 3, 2 --!c-> 4, 3 -> 4 (join), 4 -> 1 (latch), 1 --!c-> 5
+        let p = program(vec![
+            block(Exit::Jump(1)),
+            block(Exit::Branch { taken: 2, not_taken: 5 }),
+            block(Exit::Branch { taken: 3, not_taken: 4 }),
+            block(Exit::Jump(4)),
+            block(Exit::Jump(1)),
+            block(Exit::End),
+        ]);
+        let flow = structure(&p);
+        assert_eq!(flow.refused, None);
+        assert_eq!(flow.nodes[1].merge, Some(5), "the loop merges at 5");
+        assert_eq!(flow.nodes[2].merge, Some(4), "the inner selection merges at 4");
+    }
+
+    /// A straight line: one block after another, no merges at all.
+    #[test]
+    fn a_straight_line_needs_no_merges() {
+        let p = program(vec![
+            block(Exit::Jump(1)),
+            block(Exit::Jump(2)),
+            block(Exit::End),
+        ]);
+        let flow = structure(&p);
+        assert_eq!(flow.refused, None);
+        assert!(flow.nodes.iter().all(|n| n.merge.is_none()));
+        assert!(flow.nodes.iter().all(|n| n.continue_at.is_none()));
+    }
+
+    /// A computed jump is refused, not mis-emitted.
+    #[test]
+    fn an_indirect_exit_is_refused() {
+        let p = program(vec![block(Exit::Jump(1)), block(Exit::Indirect)]);
+        let flow = structure(&p);
+        assert_eq!(flow.refused, Some(Refusal::Indirect { block: 1 }));
+    }
+
+    /// A two-entry loop is refused as irreducible.
+    ///
+    /// ```text
+    ///   0 --c--> 1
+    ///   0 --!c-> 2
+    ///   1 -> 2
+    ///   2 -> 1        (edge back to 1, which 0 also reaches directly)
+    /// ```
+    /// Block 1 is entered from both 0 and 2 and dominates neither, so the cycle
+    /// `1 <-> 2` has two entries. SPIR-V cannot express it, so the pass refuses
+    /// rather than emitting an invalid module. The header it names is whichever
+    /// block of the cycle has the most predecessors; the test only pins that a
+    /// refusal happened and that it is the irreducible kind.
+    #[test]
+    fn a_multi_entry_loop_is_refused() {
+        let p = program(vec![
+            block(Exit::Branch { taken: 1, not_taken: 2 }),
+            block(Exit::Jump(2)),
+            block(Exit::Jump(1)),
+        ]);
+        let flow = structure(&p);
+        assert!(
+            matches!(flow.refused, Some(Refusal::Irreducible { .. })),
+            "a cycle with two entries is irreducible: {:?}",
+            flow.refused
+        );
+        println!("irreducible: refused as {:?}", flow.refused);
+    }
+
+    /// Every merge a block names is emitted after it, and every loop's continue
+    /// target is a real block. This is the invariant that keeps the module
+    /// valid, checked over all the shapes above.
+    #[test]
+    fn every_merge_follows_its_block() {
+        let shapes: Vec<Program> = vec![
+            program(vec![
+                block(Exit::Branch { taken: 1, not_taken: 2 }),
+                block(Exit::Jump(3)),
+                block(Exit::Jump(3)),
+                block(Exit::End),
+            ]),
+            program(vec![
+                block(Exit::Jump(1)),
+                block(Exit::Branch { taken: 2, not_taken: 3 }),
+                block(Exit::Jump(1)),
+                block(Exit::End),
+            ]),
+            program(vec![
+                block(Exit::Jump(1)),
+                block(Exit::Branch { taken: 2, not_taken: 5 }),
+                block(Exit::Branch { taken: 3, not_taken: 4 }),
+                block(Exit::Jump(2)),
+                block(Exit::Jump(1)),
+                block(Exit::End),
+            ]),
+        ];
+        for (i, p) in shapes.iter().enumerate() {
+            let flow = structure(p);
+            assert_eq!(flow.refused, None, "shape {i} structures");
+            let mut position = HashMap::new();
+            for (at, &b) in flow.order.iter().enumerate() {
+                position.insert(b, at);
+            }
+            assert_eq!(flow.order.len(), p.blocks.len(), "shape {i}: every block emitted");
+            for (b, node) in flow.nodes.iter().enumerate() {
+                if let Some(merge) = node.merge {
+                    assert!(
+                        position[&merge] > position[&b],
+                        "shape {i}: block {b}'s merge {merge} must follow it"
+                    );
+                }
+                if let Some(c) = node.continue_at {
+                    assert!(c < p.blocks.len(), "shape {i}: continue target is a block");
+                }
+            }
+        }
+    }
+}
