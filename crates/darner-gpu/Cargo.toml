@@ -16,6 +16,10 @@ anyhow.workspace = true
 darner-formats.workspace = true
 darner-pipeline.workspace = true
 darner-shader.workspace = true
+# Vulkan bindings for the Vulkan back end (`crate::vulkan`), MIT OR Apache-2.0.
+# `loaded` resolves vkGetInstanceProcAddr through the Vulkan loader at run
+# time, so no Vulkan SDK is needed to build or run.
+ash = { workspace = true, optional = true }
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Performance", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 windows = { workspace = true, features = [
     "Win32_Graphics_Direct3D",
@@ -39,6 +43,11 @@ cc = "1"
 diagnostics = []
 # NVIDIA's Aftermath (`aftermath.rs`): off in every build unless asked for.
 aftermath = []
+# The Vulkan host back end (`crate::vulkan`): D3D12.X command streams run on
+# host Vulkan instead of host D3D12. Chosen at run time by `DARNER_BACKEND`;
+# this feature only decides whether the code is compiled in at all. Off by
+# default, so the D3D12 back end and every gate stay exactly as they are.
+vulkan = ["dep:ash", "darner-shader/vulkan"]
 
 [lints]
 workspace = true

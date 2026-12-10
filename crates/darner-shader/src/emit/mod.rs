@@ -113,8 +113,11 @@ mod sampler;
 mod shader;
 /// The Vulkan host's shader sink: SPIR-V. Compiled only with the `vulkan`
 /// feature; the DXIL sink beside it ([`bitcode`]) stays the default.
+///
+/// `pub` only so a GPU test can hand the writer's output to a real device
+/// (`spirv::empty_compute`); the internals stay `pub(crate)`.
 #[cfg(feature = "vulkan")]
-pub(crate) mod spirv;
+pub mod spirv;
 mod threading;
 pub mod validator;
 mod wave;

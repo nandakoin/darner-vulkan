@@ -11,10 +11,10 @@ pub mod opt;
 mod pairs;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub(crate) struct Ty(u32);
+pub(crate) struct Ty(pub(crate) u32);
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum TypeDef {
+pub(crate) enum TypeDef {
     Void,
     Int(u32),
     Half,
@@ -38,18 +38,18 @@ pub(crate) enum V {
 }
 
 /// A global variable declaration (thread-group shared memory).
-struct Global {
-    name: String,
-    ty: Ty,
+pub(crate) struct Global {
+    pub(crate) name: String,
+    pub(crate) ty: Ty,
     /// Its pointer type.
-    ptr: Ty,
-    space: u32,
+    pub(crate) ptr: Ty,
+    pub(crate) space: u32,
     /// An internal constant with this initialiser (a constant table).
-    init: Option<u32>,
+    pub(crate) init: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum Const {
+pub(crate) enum Const {
     Int(i64),
     Half(u16),
     Float(u32),
@@ -141,7 +141,7 @@ pub(crate) mod pred {
 }
 
 #[derive(Debug, Clone)]
-enum Op {
+pub(crate) enum Op {
     Bin(Bin, V, V),
     Cast(Cast, V),
     Cmp(u8, V, V),
@@ -161,9 +161,9 @@ enum Op {
 }
 
 #[derive(Debug, Clone)]
-struct Inst {
-    ty: Ty,
-    op: Op,
+pub(crate) struct Inst {
+    pub(crate) ty: Ty,
+    pub(crate) op: Op,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -174,10 +174,10 @@ pub(crate) enum Term {
 }
 
 #[derive(Debug, Clone, Default)]
-struct Block {
-    phis: Vec<u32>,
-    body: Vec<u32>,
-    term: Option<Term>,
+pub(crate) struct Block {
+    pub(crate) phis: Vec<u32>,
+    pub(crate) body: Vec<u32>,
+    pub(crate) term: Option<Term>,
 }
 
 /// Function attributes of a `dx.op` declaration.
@@ -190,11 +190,11 @@ pub(crate) enum Attr {
     NoDuplicate = 4,
 }
 
-struct Func {
-    name: String,
-    ty: Ty,
-    attr: Option<Attr>,
-    body: bool,
+pub(crate) struct Func {
+    pub(crate) name: String,
+    pub(crate) ty: Ty,
+    pub(crate) attr: Option<Attr>,
+    pub(crate) body: bool,
 }
 
 /// A metadata node operand.
@@ -221,6 +221,44 @@ pub(crate) struct Module {
     mds: Vec<MdDef>,
     named: Vec<(String, Vec<Md>)>,
 }
+
+/// A read-only view of a [`Module`] for a sink other than the bitcode writer.
+///
+/// The module is built once by [`super::shader`] through the same interface
+/// whichever sink consumes it, so the only thing a sink needs is to *read* the
+/// built module. These accessors are that read: they expose the pieces the
+/// SPIR-V writer ([`super::spirv`]) needs without making the fields public to
+/// the whole crate.
+pub(crate) struct View<'a> {
+    pub(crate) types: &'a [TypeDef],
+    pub(crate) consts: &'a [(Ty, Const)],
+    pub(crate) funcs: &'a [Func],
+    pub(crate) insts: &'a [Inst],
+    pub(crate) blocks: &'a [Block],
+    pub(crate) globals: &'a [Global],
+}
+
+impl Module {
+    /// Borrows the built module for a sink other than the bitcode writer.
+    pub(crate) fn view(&self) -> View<'_> {
+        View {
+            types: &self.types,
+            consts: &self.consts,
+            funcs: &self.funcs,
+            insts: &self.insts,
+            blocks: &self.blocks,
+            globals: &self.globals,
+        }
+    }
+}
+
+impl View<'_> {
+    /// Whether `t` is `void`, which has no value and so no id.
+    pub(crate) fn is_void(&self, t: Ty) -> bool {
+        self.types.get(t.0 as usize) == Some(&TypeDef::Void)
+    }
+}
+
 
 impl Module {
     fn ty(&mut self, def: TypeDef) -> Ty {
@@ -264,7 +302,7 @@ impl Module {
         self.ty(TypeDef::Func(ret, params))
     }
 
-    fn is_void(&self, t: Ty) -> bool {
+    pub(crate) fn is_void(&self, t: Ty) -> bool {
         self.types[t.0 as usize] == TypeDef::Void
     }
 

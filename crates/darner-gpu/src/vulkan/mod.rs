@@ -43,6 +43,9 @@ mod tests;
 #[cfg(test)]
 mod barrier_tests;
 
+#[cfg(test)]
+mod shader_tests;
+
 /// Reports a Vulkan-path failure the way the D3D12 path reports its own: one
 /// line in the log, then the process ends with the reason in the crash report.
 /// A back end cannot carry on without its device.
