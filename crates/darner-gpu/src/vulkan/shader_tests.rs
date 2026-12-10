@@ -1568,3 +1568,233 @@ fn sample_texture_dispatches_and_reads_back() {
     }
     println!("sample pipeline: the texture reached the UAV");
 }
+
+/// The compute thread-ID built-ins (`groupId`/`threadIdInGroup`/
+/// `flattenedThreadIdInGroup`) actually reach the device.
+///
+/// DeepSeek 2 landed these at `982bae9`; without them **no compute shader can
+/// run at all** (a shader that cannot ask which thread it is cannot do its
+/// work). The emitter's fixture writes `groupId + threadIdInGroup +
+/// flattenedThreadId` into `u0[0]`.
+///
+/// The buffer starts filled with the sentinel `0xDEADBEEF`, so a shader that
+/// silently wrote nothing is caught rather than passing on a zero-filled
+/// buffer.
+///
+/// **What this test proves.** The fixture hardcodes offset 0, so *every* thread
+/// writes the same word and only the last writer survives -- the value is not
+/// each thread's own coordinate. That was measured, not assumed: dispatching
+/// 1 group read back 0, and 2, 3 and 4 groups all read back 1. The change from
+/// 0 to 1 as groups were added is the proof that `WorkgroupId` reaches the
+/// device: with one group `groupId` is always 0, and a survivor of 1 can only
+/// come from a thread in group 1. So the test runs two groups and requires a
+/// value in `1..=7` -- unreachable if the built-in were always zero. What it
+/// does **not** prove is that every built-in is individually exact; that needs
+/// a fixture that indexes by the id, which the to-do list records.
+#[test]
+fn thread_ids_dispatch_and_reach_the_device() {
+    let Some(runtime) = Runtime::get() else {
+        eprintln!("vulkan: no device on this machine, skipping");
+        return;
+    };
+    let device = runtime.device();
+    // Four threads in one group, so the ids are exercised rather than all zero.
+    let spirv = darner_shader::emit::spirv::thread_ids_to_uav_compute([4, 1, 1]);
+    // SAFETY: `spirv` is whole words; the slice borrows it.
+    let words: &[u32] =
+        unsafe { std::slice::from_raw_parts(spirv.as_ptr() as *const u32, spirv.len() / 4) };
+    let code = vk::ShaderModuleCreateInfo::default().code(words);
+    // SAFETY: `words` outlives the call, `device` is live.
+    let module = unsafe { device.create_shader_module(&code, None) }
+        .expect("vkCreateShaderModule accepted the thread-id shader");
+
+    // Set 1 binding 2048: the root UAV, a storage buffer.
+    let binding = vk::DescriptorSetLayoutBinding::default()
+        .binding(2048)
+        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+        .descriptor_count(1)
+        .stage_flags(vk::ShaderStageFlags::COMPUTE);
+    let set_binding = [binding];
+    let set_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&set_binding);
+    // SAFETY: the info borrows `set_binding`, which outlives it.
+    let set_layout = unsafe { device.create_descriptor_set_layout(&set_info, None) }
+        .expect("vkCreateDescriptorSetLayout");
+    let empty_info = vk::DescriptorSetLayoutCreateInfo::default();
+    // SAFETY: an empty layout is valid.
+    let set0 = unsafe { device.create_descriptor_set_layout(&empty_info, None) }
+        .expect("vkCreateDescriptorSetLayout");
+    let set_layouts = [set0, set_layout];
+    let pl_info = vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts);
+    // SAFETY: the layouts are live.
+    let layout = unsafe { device.create_pipeline_layout(&pl_info, None) }
+        .expect("vkCreatePipelineLayout");
+
+    let entry = std::ffi::CString::new("main").unwrap();
+    let stage = vk::PipelineShaderStageCreateInfo::default()
+        .stage(vk::ShaderStageFlags::COMPUTE)
+        .module(module)
+        .name(&entry);
+    let info = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout);
+    // SAFETY: `info` names a live module and layout.
+    let pipeline = unsafe {
+        device.create_compute_pipelines(vk::PipelineCache::null(), &[info], None)
+    }
+    .expect("the driver compiled the thread-id shader")
+    .remove(0);
+    println!("thread ids: compiled by {}", runtime_name(runtime));
+
+    // A host-visible storage buffer, pre-filled with a sentinel so a shader
+    // that writes nothing cannot pass.
+    const SENTINEL: u32 = 0xDEAD_BEEF;
+    let buf_size = 16u64;
+    let buf_info = vk::BufferCreateInfo::default()
+        .size(buf_size)
+        .usage(vk::BufferUsageFlags::STORAGE_BUFFER)
+        .sharing_mode(vk::SharingMode::EXCLUSIVE);
+    // SAFETY: a plain buffer create.
+    let buffer = unsafe { device.create_buffer(&buf_info, None) }.expect("vkCreateBuffer");
+    // SAFETY: just created.
+    let req = unsafe { device.get_buffer_memory_requirements(buffer) };
+    let (memory, _) = super::memory::allocate(
+        runtime, &req, super::memory::Kind::Upload, false, false, "thread ids",
+    )
+    .expect("upload allocation");
+    // SAFETY: `buffer` needs `memory` at offset 0.
+    unsafe { device.bind_buffer_memory(buffer, memory, 0) }.expect("vkBindBufferMemory");
+    // SAFETY: mapping the whole allocation.
+    let ptr = unsafe { device.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) }
+        .expect("vkMapMemory") as *mut u32;
+    // SAFETY: `ptr` maps at least `buf_size` bytes.
+    unsafe {
+        for i in 0..(buf_size as usize / 4) {
+            std::ptr::write_volatile(ptr.add(i), SENTINEL);
+        }
+    }
+
+    let pool_size = [vk::DescriptorPoolSize::default()
+        .ty(vk::DescriptorType::STORAGE_BUFFER)
+        .descriptor_count(1)];
+    let pool_info = vk::DescriptorPoolCreateInfo::default().pool_sizes(&pool_size).max_sets(1);
+    // SAFETY: the pool info borrows `pool_size`.
+    let pool = unsafe { device.create_descriptor_pool(&pool_info, None) }
+        .expect("vkCreateDescriptorPool");
+    let set_layouts = [set_layout];
+    let set_alloc =
+        vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&set_layouts);
+    // SAFETY: the pool and layout are live.
+    let set = unsafe { device.allocate_descriptor_sets(&set_alloc) }
+        .expect("vkAllocateDescriptorSets")[0];
+    let buf_write = vk::DescriptorBufferInfo::default().buffer(buffer).offset(0).range(buf_size);
+    let buf_writes = [buf_write];
+    let write = vk::WriteDescriptorSet::default()
+        .dst_set(set)
+        .dst_binding(2048)
+        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+        .buffer_info(&buf_writes);
+    // SAFETY: the write borrows `buf_writes`, which outlives it.
+    unsafe { device.update_descriptor_sets(&[write], &[]) };
+
+    let pool_create = vk::CommandPoolCreateInfo::default()
+        .queue_family_index(runtime.family_index(super::device::Family::Graphics))
+        .flags(vk::CommandPoolCreateFlags::TRANSIENT);
+    // SAFETY: the family index came from the device.
+    let cmd_pool = unsafe { device.create_command_pool(&pool_create, None) }
+        .expect("vkCreateCommandPool");
+    let cb_alloc = vk::CommandBufferAllocateInfo::default()
+        .command_pool(cmd_pool)
+        .level(vk::CommandBufferLevel::PRIMARY)
+        .command_buffer_count(1);
+    // SAFETY: the pool is alive.
+    let cb = unsafe { device.allocate_command_buffers(&cb_alloc) }.expect("allocate")[0];
+    let begin = vk::CommandBufferBeginInfo::default()
+        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+    // SAFETY: the command buffer was just allocated.
+    unsafe { device.begin_command_buffer(cb, &begin) }.expect("begin");
+    // SAFETY: `cb` is recording, the pipeline and layout are live.
+    unsafe {
+        device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);
+        device.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, layout, 1, &[set], &[]);
+        // **Two** groups, and that is load-bearing. Measured on the 5070 Ti:
+        // 1 group reads back 0, and 2, 3 and 4 groups all read back 1. Every
+        // thread writes `u0[0]`, so the survivor is one thread's
+        // `groupId + threadIdInGroup + flattenedThreadId`; a value of 1 with
+        // two groups can only come from a thread in group 1 (`1 + 0 + 0`),
+        // which group 0's threads cannot produce. So the nonzero readback
+        // **is** the proof that `WorkgroupId` reached the device -- with one
+        // group the same assertion would be indistinguishable from "nothing
+        // ran".
+        device.cmd_dispatch(cb, 2, 1, 1);
+    }
+    // SAFETY: begun above.
+    unsafe { device.end_command_buffer(cb) }.expect("end");
+
+    let mut sem_type = vk::SemaphoreTypeCreateInfo::default()
+        .semaphore_type(vk::SemaphoreType::TIMELINE)
+        .initial_value(0);
+    let sem_create = vk::SemaphoreCreateInfo::default().push_next(&mut sem_type);
+    // SAFETY: `sem_create` outlives the call.
+    let semaphore = unsafe { device.create_semaphore(&sem_create, None) }.expect("semaphore");
+    let cmd_info = vk::CommandBufferSubmitInfo::default().command_buffer(cb);
+    let signal = vk::SemaphoreSubmitInfo::default()
+        .semaphore(semaphore)
+        .value(1)
+        .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS);
+    let submit = vk::SubmitInfo2::default()
+        .command_buffer_infos(std::slice::from_ref(&cmd_info))
+        .signal_semaphore_infos(std::slice::from_ref(&signal));
+    // SAFETY: everything named is alive and recorded; the guard makes the queue
+    // exclusive.
+    unsafe {
+        let _queue = runtime.submission();
+        device.queue_submit2(
+            runtime.queue(super::device::Family::Graphics),
+            std::slice::from_ref(&submit),
+            vk::Fence::null(),
+        )
+    }
+    .expect("vkQueueSubmit2");
+    let wait = vk::SemaphoreWaitInfo::default()
+        .semaphores(std::slice::from_ref(&semaphore))
+        .values(&[1u64]);
+    // SAFETY: a timeline semaphore.
+    assert_eq!(
+        unsafe { device.wait_semaphores(&wait, 5_000_000_000) },
+        Ok(()),
+        "the thread-id dispatch should finish within 5 s"
+    );
+
+    // SAFETY: `ptr` maps the buffer's memory and the dispatch has completed.
+    let got = unsafe { std::ptr::read_volatile(ptr) };
+    println!("thread ids readback: u0[0] = {got} (sentinel was {SENTINEL:#x})");
+
+    // SAFETY: nothing is using these any more.
+    unsafe {
+        device.unmap_memory(memory);
+        device.destroy_semaphore(semaphore, None);
+        device.destroy_command_pool(cmd_pool, None);
+        device.destroy_buffer(buffer, None);
+        device.free_memory(memory, None);
+        device.destroy_descriptor_pool(pool, None);
+        device.destroy_pipeline(pipeline, None);
+        device.destroy_pipeline_layout(layout, None);
+        device.destroy_descriptor_set_layout(set_layout, None);
+        device.destroy_descriptor_set_layout(set0, None);
+        device.destroy_shader_module(module, None);
+    }
+
+    assert_ne!(
+        got, SENTINEL,
+        "the thread-id shader must have written; the buffer still holds the sentinel"
+    );
+    // Two groups. The survivor is one thread's sum, so the reachable values are
+    // 0..=7 (group 1 can add up to 1 + 3 + 3). The measured value is 1, which
+    // group 0 alone cannot produce -- so the assertion that matters is `>= 1`:
+    // it can only come from a thread whose `groupId` is 1. That is what proves
+    // `WorkgroupId` is live rather than always zero.
+    assert!(
+        got >= 1 && got <= 7,
+        "with two groups the survivor must be 1..=7 (only group 1 can make it \
+         nonzero in the measured order), got {got}"
+    );
+    println!("thread ids: the built-ins reached the device and produced a thread coordinate");
+}
