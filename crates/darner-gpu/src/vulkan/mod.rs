@@ -21,6 +21,9 @@
 //!   title records *enhanced* barriers, whose three enums are D3D12's mirror
 //!   of `VkPipelineStageFlags2`/`VkAccessFlags2`/`VkImageLayout`, so this is
 //!   a remap and not a state machine.
+//! * [`descriptor`] — root signature and heaps to `VkPipelineLayout` and one
+//!   bindless set (the place of `ID3D12RootSignature` and the descriptor
+//!   heaps).
 //!
 //! Chosen at run time by `DARNER_BACKEND=vulkan`; without it the D3D12 host
 //! runs exactly as before. Compiled only with the `vulkan` feature, so a
@@ -28,6 +31,7 @@
 
 pub(crate) mod barriers;
 pub(crate) mod cmd;
+pub(crate) mod descriptor;
 pub(crate) mod device;
 pub(crate) mod memory;
 pub(crate) mod swapchain;

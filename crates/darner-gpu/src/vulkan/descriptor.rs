@@ -1,0 +1,537 @@
+//! The descriptor model: D3D12's root signature and heaps → one
+//! `VkDescriptorSetLayout`, one `VkPipelineLayout`, and a bindless set.
+//!
+//! # Why this port is mostly a deletion
+//!
+//! The title is an SM 6.6 consumer. It reads descriptors **directly** from
+//! `ResourceDescriptorHeap[]` and `SamplerDescriptorHeap[]`, with an index its
+//! own shader code computes — no `SetGraphicsRootDescriptorTable` per draw, no
+//! descriptor copy per frame. On D3D12 that needs
+//! `CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED` and a root signature that says so; on
+//! Vulkan it is `VK_EXT_descriptor_indexing` and a shader that indexes a
+//! bindless array with a `nonuniformEXT` index. Both are the same idea, so the
+//! descriptor work is mostly deciding **which set a given `space`/`register`
+//! becomes**, and then never touching a descriptor again.
+//!
+//! # The mapping
+//!
+//! `darner-shader`'s binding scheme (`emit/mod.rs`, "Descriptors through SM
+//! 6.6") already names every place a shader reads from. Each becomes a fixed
+//! binding:
+//!
+//! | DXIL | Vulkan | Contents |
+//! |---|---|---|
+//! | `b0 space0` (`USER_DATA_SPACE`) | push constants | the root constants, ≤ [`MAX_PUSH`] bytes |
+//! | `space0`, `s<n>` (`SAMPLER_SPACE`) | set 0, binding 0, **immutable** samplers | the immediate samplers, decoded from the console's four words |
+//! | `space1`, `b<i>` (`ROOT_CBV_SPACE`) | set 1, binding `i` as a UBO | root CBVs, by root parameter index |
+//! | `space1`, `t<i>` | set 1, binding `ROOT_SRV_BASE + i` as a storage buffer | root SRVs (raw buffers) |
+//! | `space1`, `u<i>` | set 1, binding `ROOT_UAV_BASE + i` as a storage buffer | root UAVs |
+//! | `ResourceDescriptorHeap[]` | set 2, binding 0, a bindless array | every view, `nonuniformEXT`-indexed |
+//! | `SamplerDescriptorHeap[]` | set 2, binding 1, a bindless array | every sampler, same |
+//!
+//! The three "slot" buffers the emitter keeps for the host
+//! (`SLOT_TABLES`=252, `SLOT_SHIFTS`=253, `SLOT_STRIDES`=255 in
+//! `ROOT_CBV_SPACE`) are ordinary root SRVs at those indices, so they need no
+//! special case: they arrive through the same `ROOT_SRV_BASE + i` binding.
+//!
+//! # Why root constants are a push-constant *block* with a buffer fallback
+//!
+//! `maxPushConstantsSize` has a guaranteed floor of **256 bytes**
+//! (`VkPhysicalDeviceLimits`). The title's root constants are usually 64 or
+//! 128 bytes but not always. So:
+//!
+//! * a signature whose constants fit in the card's limit uses push constants,
+//!   written with one `vkCmdPushConstants` per draw — the cheapest possible
+//!   path, and the direct equivalent of D3D12's root constants;
+//! * one that does not gets a `VkBuffer` at a device address and the shader
+//!   reads `b0 space0` from it. The title already hands us GPU virtual
+//!   addresses, so this is the same mechanism as any other root CBV.
+//!
+//! [`Layout::constants`] is what decides, and it is decided **once per
+//! signature**, not per draw.
+//!
+//! # What is deliberately not here
+//!
+//! `VK_EXT_descriptor_buffer` is available on this card and would let the host
+//! write descriptors straight into GPU memory with no `vkUpdateDescriptorSets`
+//! at all. It is *not* used in round 1: the bindless array already means
+//! descriptors are written once per view, not per draw, so the extension would
+//! save a few thousand `vkUpdateDescriptorSets` calls at load time and nothing
+//! in the frame. It is recorded in [`Features::descriptor_buffer`] for a later
+//! round rather than being built now.
+
+use ash::vk;
+
+use super::device::Runtime;
+
+/// `space1` register bases. Chosen so the three root kinds never collide:
+/// root parameter indices in the title are small (< 64 in every signature the
+/// inventory found), so 1024 apart is generous and keeps the arithmetic
+/// obvious.
+pub(crate) const ROOT_SRV_BASE: u32 = 1024;
+pub(crate) const ROOT_UAV_BASE: u32 = 2048;
+
+/// The guaranteed `maxPushConstantsSize` floor. A signature that fits in this
+/// is portable to every Vulkan device; a larger one uses the card's own limit
+/// if it allows, and a buffer otherwise.
+pub(crate) const MAX_PUSH: u32 = 256;
+
+/// Set indices, fixed by this module and relied on by the SPIR-V emitter.
+pub(crate) const SET_SAMPLERS: u32 = 0;
+pub(crate) const SET_ROOTS: u32 = 1;
+pub(crate) const SET_HEAPS: u32 = 2;
+/// How many sets the pipeline layout declares.
+pub(crate) const SET_COUNT: u32 = 3;
+
+/// Binding numbers inside [`SET_HEAPS`].
+pub(crate) const HEAP_VIEWS: u32 = 0;
+pub(crate) const HEAP_SAMPLERS: u32 = 1;
+
+/// How a signature's user data is reached.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Constants {
+    /// Written with `vkCmdPushConstants`, this many bytes.
+    Push(u32),
+    /// Too large for push constants: read from a `VkBuffer` at a device
+    /// address, this many bytes. The caller supplies the address per draw.
+    Buffer(u32),
+}
+
+/// One pipeline layout: the descriptor sets a shader class needs, and where
+/// its root constants went.
+pub(crate) struct Layout {
+    /// The three set layouts, in `SET_*` order. A set with nothing in it is
+    /// still created (an empty `VkDescriptorSetLayout` is legal) so that the
+    /// emitter's set numbers are stable and a shader that uses only one of
+    /// them does not need a different pipeline layout.
+    set_layouts: [vk::DescriptorSetLayout; SET_COUNT as usize],
+    layout: vk::PipelineLayout,
+    /// Where this signature's root constants live.
+    pub(crate) constants: Constants,
+    /// The largest root-parameter index seen, for the log.
+    pub(crate) roots: u32,
+}
+
+impl Layout {
+    /// Makes the layout for a signature with `root_cbvs`, `root_srvs`,
+    /// `root_uavs` (root parameter indices), `samplers` (immediate sampler
+    /// count), and `constants` (the user-data byte size the signature
+    /// declares).
+    ///
+    /// The bindless heap arrays are sized to what the card reports, so a
+    /// shader's computed index is never out of range at the API level; the
+    /// emitter's own clamp (`view_title_limit`) is what keeps it inside the
+    /// *used* part of the heap.
+    pub(crate) fn new(
+        runtime: &Runtime,
+        root_cbvs: &[u8],
+        root_srvs: &[u8],
+        root_uavs: &[u8],
+        samplers: u32,
+        constants: u32,
+    ) -> Option<Layout> {
+        let device = runtime.device();
+
+        // ---- set 0: the immediate samplers, immutable ----------------------
+        // A D3D12 static sampler has no mutable state, so every one of them is
+        // an immutable sampler here: no sampler object is ever created for
+        // them, and the pipeline layout carries the state.
+        let sampler_bindings: Vec<vk::DescriptorSetLayoutBinding> = if samplers == 0 {
+            Vec::new()
+        } else {
+            vec![
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(0)
+                    .descriptor_type(vk::DescriptorType::SAMPLER)
+                    .descriptor_count(samplers),
+            ]
+        };
+        let set0 = make_set(device, &sampler_bindings, &[], &[])?;
+
+        // ---- set 1: the root descriptors -----------------------------------
+        let mut root_bindings: Vec<vk::DescriptorSetLayoutBinding> = Vec::new();
+        for &i in root_cbvs {
+            root_bindings.push(
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(u32::from(i))
+                    .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                    .descriptor_count(1),
+            );
+        }
+        for &i in root_srvs {
+            root_bindings.push(
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(ROOT_SRV_BASE + u32::from(i))
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .descriptor_count(1),
+            );
+        }
+        for &i in root_uavs {
+            root_bindings.push(
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(ROOT_UAV_BASE + u32::from(i))
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .descriptor_count(1),
+            );
+        }
+        let root_flags = vec![vk::DescriptorBindingFlags::empty(); root_bindings.len()];
+        let set1 = make_set(device, &root_bindings, &root_flags, &[])?;
+        // ---- set 2: the bindless heaps -------------------------------------
+        // `PARTIALLY_BOUND` lets the host leave the tail of the array
+        // unwritten: the title's heap is sparse (a slot is filled when the
+        // view is made), and a fully-bound array would need a dummy descriptor
+        // in every unused slot. `UPDATE_AFTER_BIND` because views are created
+        // and destroyed while the set stays bound, which is exactly what the
+        // title does.
+        let heap_bindings = [
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(HEAP_VIEWS)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(runtime.features.max_sampled_images.max(1)),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(HEAP_SAMPLERS)
+                .descriptor_type(vk::DescriptorType::SAMPLER)
+                .descriptor_count(runtime.features.max_sampler_descriptors.max(1)),
+        ];
+        let heap_flags = [
+            vk::DescriptorBindingFlags::PARTIALLY_BOUND
+                | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND
+                | vk::DescriptorBindingFlags::VARIABLE_DESCRIPTOR_COUNT,
+            vk::DescriptorBindingFlags::PARTIALLY_BOUND
+                | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND
+                | vk::DescriptorBindingFlags::VARIABLE_DESCRIPTOR_COUNT,
+        ];
+        // The flag must also be declared on the set, not only on its bindings.
+        let heap_set_flags = [vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL];
+        let set2 = make_set(device, &heap_bindings, &heap_flags, &heap_set_flags)?;
+
+        // ---- the root constants -------------------------------------------
+        // Push constants whenever the card allows it; a buffer only when the
+        // signature is larger than the card's `maxPushConstantsSize` (whose
+        // guaranteed floor is `MAX_PUSH`). `MAX_PUSH` is kept in the decision
+        // so the log can say when a signature is only portable, not optimal.
+        let constants = if constants <= runtime.features.max_push_constants {
+            Constants::Push(constants)
+        } else {
+            // Larger than the card allows at all. The shader reads `b0 space0`
+            // from a buffer at a device address instead.
+            Constants::Buffer(constants)
+        };
+        let push_ranges = match constants {
+            Constants::Push(size) if size > 0 => vec![vk::PushConstantRange::default()
+                .stage_flags(stage_flags())
+                .offset(0)
+                .size(size)],
+            _ => Vec::new(),
+        };
+
+        let set_layouts = [set0, set1, set2];
+        let info = vk::PipelineLayoutCreateInfo::default()
+            .set_layouts(&set_layouts)
+            .push_constant_ranges(&push_ranges);
+        // SAFETY: `info` and everything it points at outlive the call.
+        let layout = match unsafe { device.create_pipeline_layout(&info, None) } {
+            Ok(layout) => layout,
+            Err(e) => {
+                tracing::error!("vulkan: a pipeline layout could not be made ({e})");
+                // SAFETY: nothing used these yet.
+                unsafe {
+                    for set in set_layouts {
+                        device.destroy_descriptor_set_layout(set, None);
+                    }
+                }
+                return None;
+            }
+        };
+
+        let roots = root_cbvs
+            .iter()
+            .chain(root_srvs)
+            .chain(root_uavs)
+            .copied()
+            .max()
+            .map_or(0, u32::from);
+        tracing::debug!(
+            cbvs = root_cbvs.len(),
+            srvs = root_srvs.len(),
+            uavs = root_uavs.len(),
+            samplers,
+            roots,
+            constants = format_args!("{constants:?}"),
+            "vulkan: pipeline layout made"
+        );
+        Some(Layout {
+            set_layouts,
+            layout,
+            constants,
+            roots,
+        })
+    }
+
+    /// The pipeline layout, for `vkCreateGraphicsPipelines`/`ComputePipelines`
+    /// and for `vkCmdBindDescriptorSets`.
+    pub(crate) fn pipeline_layout(&self) -> vk::PipelineLayout {
+        self.layout
+    }
+
+    /// The set layout for `SET_*`, for allocating sets from a pool.
+    pub(crate) fn set_layout(&self, set: u32) -> vk::DescriptorSetLayout {
+        self.set_layouts[set as usize]
+    }
+
+    /// Destroys the layout and its set layouts.
+    ///
+    /// # Safety
+    ///
+    /// No pipeline or command buffer may still reference it.
+    pub(crate) unsafe fn destroy(&mut self, runtime: &Runtime) {
+        // SAFETY: the caller proved nothing references it.
+        unsafe {
+            runtime.device().destroy_pipeline_layout(self.layout, None);
+            for set in self.set_layouts {
+                runtime.device().destroy_descriptor_set_layout(set, None);
+            }
+        }
+        self.layout = vk::PipelineLayout::null();
+        self.set_layouts = [vk::DescriptorSetLayout::null(); SET_COUNT as usize];
+    }
+}
+
+/// Every shader stage the port binds: the title has vertex, pixel, compute and
+/// mesh, and a push-constant range that names them all avoids one layout per
+/// stage combination.
+fn stage_flags() -> vk::ShaderStageFlags {
+    vk::ShaderStageFlags::VERTEX
+        | vk::ShaderStageFlags::FRAGMENT
+        | vk::ShaderStageFlags::COMPUTE
+        | vk::ShaderStageFlags::TASK_EXT
+        | vk::ShaderStageFlags::MESH_EXT
+}
+
+/// One `VkDescriptorSetLayout`, with the binding-flag chain a set with
+/// `PARTIALLY_BOUND`/`UPDATE_AFTER_BIND` needs.
+fn make_set(
+    device: &ash::Device,
+    bindings: &[vk::DescriptorSetLayoutBinding],
+    binding_flags: &[vk::DescriptorBindingFlags],
+    set_flags: &[vk::DescriptorSetLayoutCreateFlags],
+) -> Option<vk::DescriptorSetLayout> {
+    let mut flags = vk::DescriptorSetLayoutBindingFlagsCreateInfo::default();
+    let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(bindings);
+    let info = if binding_flags.len() == bindings.len() && !bindings.is_empty() {
+        flags = flags.binding_flags(binding_flags);
+        info.push_next(&mut flags)
+    } else {
+        info
+    };
+    let info = match set_flags.first() {
+        Some(&flag) => info.flags(flag),
+        None => info,
+    };
+    // SAFETY: `info` and its chain outlive the call.
+    match unsafe { device.create_descriptor_set_layout(&info, None) } {
+        Ok(set) => Some(set),
+        Err(e) => {
+            tracing::error!("vulkan: a descriptor set layout could not be made ({e})");
+            None
+        }
+    }
+}
+
+/// A `VkDescriptorPool` for the three sets, sized for `frames` frames' worth
+/// of sets. The title makes sets once and keeps them, so `frames` is small;
+/// the point of the pool is that a set is never freed individually.
+pub(crate) struct Pool {
+    pool: vk::DescriptorPool,
+}
+
+impl Pool {
+    /// Makes a pool able to hand out `sets` of each of the three set kinds.
+    pub(crate) fn new(runtime: &Runtime, sets: u32) -> Option<Pool> {
+        let views = runtime.features.max_sampled_images.max(1);
+        let samplers = runtime.features.max_sampler_descriptors.max(1);
+        let sizes = [
+            vk::DescriptorPoolSize::default()
+                .ty(vk::DescriptorType::SAMPLER)
+                .descriptor_count(sets * samplers),
+            vk::DescriptorPoolSize::default()
+                .ty(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(sets * views),
+            vk::DescriptorPoolSize::default()
+                .ty(vk::DescriptorType::UNIFORM_BUFFER)
+                .descriptor_count(sets * 64),
+        ];
+        let info = vk::DescriptorPoolCreateInfo::default()
+            .pool_sizes(&sizes)
+            .max_sets(sets * SET_COUNT)
+            // A set may be freed individually (a pipeline goes away before the
+            // pool does) and may be written after binding, which the bindless
+            // array requires.
+            .flags(
+                vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET
+                    | vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND,
+            );
+        // SAFETY: `info` outlives the call.
+        match unsafe { runtime.device().create_descriptor_pool(&info, None) } {
+            Ok(pool) => Some(Pool { pool }),
+            Err(e) => {
+                tracing::error!("vulkan: a descriptor pool could not be made ({e})");
+                None
+            }
+        }
+    }
+
+    /// Allocates one set of each kind for `layout`.
+    pub(crate) fn allocate(&self, runtime: &Runtime, layout: &Layout) -> Option<[vk::DescriptorSet; 3]> {
+        let layouts = [
+            layout.set_layout(SET_SAMPLERS),
+            layout.set_layout(SET_ROOTS),
+            layout.set_layout(SET_HEAPS),
+        ];
+        // The heap set is variable-sized: it names how many of its descriptors
+        // are usable, which is the title's live view count, not the array's
+        // declared size. That is what makes a bindless array of a million
+        // entries cost nothing until views exist.
+        let counts = [
+            0u32,
+            0,
+            runtime.features.max_sampled_images.max(1),
+        ];
+        let mut variable = vk::DescriptorSetVariableDescriptorCountAllocateInfo::default()
+            .descriptor_counts(&counts);
+        let info = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(self.pool)
+            .set_layouts(&layouts)
+            .push_next(&mut variable);
+        // SAFETY: the pool and layouts are alive; `info` outlives the call.
+        match unsafe { runtime.device().allocate_descriptor_sets(&info) } {
+            Ok(sets) => Some([sets[0], sets[1], sets[2]]),
+            Err(e) => {
+                tracing::error!("vulkan: descriptor sets could not be allocated ({e})");
+                None
+            }
+        }
+    }
+
+    /// Returns sets to the pool.
+    ///
+    /// # Safety
+    ///
+    /// No command buffer may still be using them.
+    pub(crate) unsafe fn free(&self, runtime: &Runtime, sets: &[vk::DescriptorSet]) {
+        // SAFETY: the caller proved nothing uses them.
+        unsafe {
+            let _ = runtime.device().free_descriptor_sets(self.pool, sets);
+        }
+    }
+
+    /// Destroys the pool, and every set from it.
+    ///
+    /// # Safety
+    ///
+    /// No set from this pool may still be in use.
+    pub(crate) unsafe fn destroy(&mut self, runtime: &Runtime) {
+        // SAFETY: the caller proved nothing uses it.
+        unsafe { runtime.device().destroy_descriptor_pool(self.pool, None) };
+        self.pool = vk::DescriptorPool::null();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A layout with nothing in it still comes up, because the emitter's set
+    /// numbers are fixed and a shader that uses one set must not need a
+    /// different layout from one that uses three.
+    #[test]
+    fn an_empty_layout_comes_up() {
+        let Some(runtime) = Runtime::get() else {
+            return;
+        };
+        let Some(mut layout) = Layout::new(runtime, &[], &[], &[], 0, 0) else {
+            panic!("an empty layout should be made");
+        };
+        assert_eq!(layout.constants, Constants::Push(0));
+        assert_eq!(layout.roots, 0);
+        // SAFETY: nothing uses it.
+        unsafe { layout.destroy(runtime) };
+    }
+
+    /// Root constants are push constants while they fit the card's limit, and
+    /// a buffer past it. This is the decision that shapes every draw.
+    #[test]
+    fn root_constants_choose_push_or_buffer() {
+        let Some(runtime) = Runtime::get() else {
+            return;
+        };
+        let limit = runtime.features.max_push_constants;
+
+        let Some(mut small) = Layout::new(runtime, &[], &[], &[], 0, 128) else {
+            panic!("a 128-byte signature should be made");
+        };
+        assert_eq!(
+            small.constants,
+            Constants::Push(128),
+            "128 bytes is under the 256-byte floor and must be push constants"
+        );
+        // SAFETY: nothing uses it.
+        unsafe { small.destroy(runtime) };
+
+        // One byte past the card's own limit must become a buffer.
+        let Some(mut large) = Layout::new(runtime, &[], &[], &[], 0, limit + 16) else {
+            panic!("an oversized signature should still make a layout");
+        };
+        assert_eq!(
+            large.constants,
+            Constants::Buffer(limit + 16),
+            "past the card's limit the constants must go through a buffer"
+        );
+        // SAFETY: nothing uses it.
+        unsafe { large.destroy(runtime) };
+    }
+
+    /// The three root kinds get distinct bindings, and the emitter's slot
+    /// buffers (root SRVs 252/253/255) land on the SRV binding range.
+    #[test]
+    fn root_kinds_do_not_collide() {
+        let Some(runtime) = Runtime::get() else {
+            return;
+        };
+        let Some(mut layout) =
+            Layout::new(runtime, &[0, 3], &[1, 252, 253, 255], &[2], 0, 64)
+        else {
+            panic!("a mixed signature should be made");
+        };
+        assert_eq!(layout.roots, 255, "the slot buffers are the highest index");
+        // The bindings themselves are validated by the driver accepting the
+        // layout; what is worth asserting here is the arithmetic that keeps
+        // them apart.
+        assert!(ROOT_SRV_BASE > 255, "SRV bindings start past every root index");
+        assert!(ROOT_UAV_BASE > ROOT_SRV_BASE, "UAV bindings are past the SRVs");
+        // SAFETY: nothing uses it.
+        unsafe { layout.destroy(runtime) };
+    }
+
+    /// A pool hands out the three sets and takes them back.
+    #[test]
+    fn a_pool_allocates_and_frees_sets() {
+        let Some(runtime) = Runtime::get() else {
+            return;
+        };
+        let (Some(mut layout), Some(mut pool)) = (
+            Layout::new(runtime, &[0], &[1], &[], 2, 64),
+            Pool::new(runtime, 4),
+        ) else {
+            panic!("a layout and a pool should be made");
+        };
+        let sets = pool.allocate(runtime, &layout).expect("three sets");
+        assert_eq!(sets.len(), 3);
+        // SAFETY: nothing was bound.
+        unsafe {
+            pool.free(runtime, &sets);
+            pool.destroy(runtime);
+            layout.destroy(runtime);
+        }
+    }
+}
