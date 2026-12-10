@@ -442,6 +442,200 @@ pub(crate) fn address_of(resource: Resource) -> Option<u64> {
     }
 }
 
+/// Uploads `bytes` into `image`, transitioning it from `UNDEFINED` to
+/// `SHADER_READ_ONLY_OPTIMAL` on the way.
+///
+/// This is the first half of the resource bridge: a title texture arrives as
+/// bytes (or is filled by a shader), and the Vulkan side needs them *in a
+/// `VkImage`* before anything can sample or present it. It is a real function,
+/// not test scaffolding — the host path will call it to seed every title
+/// texture it samples — and the test below proves the round trip on hardware.
+///
+/// `width`/`height` are texels and `texel_bytes` is the format's size (4 for
+/// `R8G8B8A8_UNORM`). `bytes.len()` must be at least `width * height *
+/// texel_bytes`; anything shorter is a caller bug and returns `false` rather
+/// than uploading a partial image.
+///
+/// Returns whether the copy ran. Every step is logged on failure.
+///
+/// # Safety
+///
+/// `image` must be a live `VkImage` made with `TRANSFER_DST` and
+/// `SAMPLED` usage, and no other submission may be using it.
+pub(crate) unsafe fn upload_image(
+    runtime: &Runtime,
+    allocator: &Allocator,
+    image: vk::Image,
+    width: u32,
+    height: u32,
+    texel_bytes: u64,
+    bytes: &[u8],
+) -> bool {
+    let device = runtime.device();
+    let need = u64::from(width) * u64::from(height) * texel_bytes;
+    if bytes.len() as u64 > need || need == 0 {
+        // Longer than the image is fine (row padding); shorter is not.
+        if (bytes.len() as u64) < need {
+            tracing::error!(
+                "vulkan: upload_image has {} bytes for a {width}x{height} image needing {need}",
+                bytes.len()
+            );
+            return false;
+        }
+    }
+    if (bytes.len() as u64) < need {
+        tracing::error!(
+            "vulkan: upload_image has {} bytes for a {width}x{height} image needing {need}",
+            bytes.len()
+        );
+        return false;
+    }
+
+    // A staging buffer the CPU writes and the card reads.
+    let staging_desc = Desc {
+        dimension: DIMENSION_BUFFER,
+        alignment: 0,
+        width: need,
+        height: 1,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format: 0,
+        sample_count: 1,
+        flags: 0,
+    };
+    let Some((staging, staging_slot)) =
+        create_buffer(runtime, allocator, &staging_desc, Kind::Upload, false)
+    else {
+        tracing::error!("vulkan: upload_image could not make a staging buffer");
+        return false;
+    };
+    let Some(buffer) = as_buffer(staging) else {
+        tracing::error!("vulkan: the staging resource is not a buffer");
+        return false;
+    };
+    let Some(pointer) = allocator.mapped(staging_slot) else {
+        tracing::error!("vulkan: the staging buffer is not mapped");
+        return false;
+    };
+    // SAFETY: the mapping covers `need` bytes (it was made for exactly that).
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), pointer, need as usize);
+    }
+
+    // Record the copy on a one-shot command buffer.
+    let Some(mut pool) = super::cmd::Pool::new(runtime, super::device::Family::Graphics) else {
+        tracing::error!("vulkan: upload_image could not make a command pool");
+        return false;
+    };
+    let Some(cmd) = pool.begin(runtime) else {
+        tracing::error!("vulkan: upload_image could not begin a command buffer");
+        return false;
+    };
+
+    let to_copy = vk::ImageMemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::NONE)
+        .src_access_mask(vk::AccessFlags2::NONE)
+        .dst_stage_mask(vk::PipelineStageFlags2::COPY)
+        .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+        .old_layout(vk::ImageLayout::UNDEFINED)
+        .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+        .image(image)
+        .subresource_range(vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        });
+    let to_copy = [to_copy];
+    let dependency = vk::DependencyInfo::default().image_memory_barriers(&to_copy);
+    // SAFETY: `cmd` is recording and `image`/`buffer` are live.
+    unsafe {
+        device.cmd_pipeline_barrier2(cmd, &dependency);
+        let region = vk::BufferImageCopy::default()
+            .buffer_offset(0)
+            .buffer_row_length(0)
+            .buffer_image_height(0)
+            .image_subresource(vk::ImageSubresourceLayers {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                mip_level: 0,
+                base_array_layer: 0,
+                layer_count: 1,
+            })
+            .image_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
+            .image_extent(vk::Extent3D {
+                width,
+                height,
+                depth: 1,
+            });
+        device.cmd_copy_buffer_to_image(
+            cmd,
+            buffer,
+            image,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            &[region],
+        );
+    }
+
+    // And transition to the layout a sampler reads.
+    let to_sample = vk::ImageMemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::COPY)
+        .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+        .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER | vk::PipelineStageFlags2::COMPUTE_SHADER)
+        .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
+        .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+        .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+        .image(image)
+        .subresource_range(vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        });
+    let to_sample = [to_sample];
+    let dependency = vk::DependencyInfo::default().image_memory_barriers(&to_sample);
+    // SAFETY: `cmd` is recording.
+    unsafe {
+        device.cmd_pipeline_barrier2(cmd, &dependency);
+        if !pool.end(runtime, cmd) {
+            tracing::error!("vulkan: upload_image could not end the command buffer");
+            return false;
+        }
+    }
+
+    let mut timeline = match super::sync::Timeline::new(runtime, "upload_image") {
+        Some(timeline) => timeline,
+        None => {
+            tracing::error!("vulkan: upload_image could not make a timeline");
+            return false;
+        }
+    };
+    let batch = super::sync::Batch {
+        buffer: cmd,
+        waits: &[],
+    };
+    let submitted = super::sync::submit(
+        runtime,
+        super::device::Family::Graphics,
+        &[batch],
+        Some((&mut timeline, 1)),
+    );
+    let done = submitted && timeline.wait_for(runtime, 1, 10_000_000_000);
+
+    // The staging buffer is only safe to free once the copy has run.
+    // SAFETY: the caller owns `image`; the staging buffer is done with.
+    unsafe {
+        destroy(runtime, allocator, staging, staging_slot);
+        timeline.destroy(runtime);
+        pool.destroy(runtime);
+    }
+    if !done {
+        tracing::error!("vulkan: upload_image's copy did not complete");
+    }
+    done
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -521,6 +715,166 @@ mod tests {
 
     /// A colour texture comes up as an image, with the sRGB encoding kept, and
     /// no device address (images do not have one).
+    #[test]
+    /// Pixels uploaded into a `VkImage` arrive intact.
+    ///
+    /// This is the **resource bridge's** first proof on hardware: a texture
+    /// described by the same [`Desc`] the D3D12 path uses is made as a
+    /// `VkImage`, the bytes are staged in, and a copy back returns them
+    /// unchanged. Nothing samples it here — `shader_tests` already proves a
+    /// sampler reads a `VkImage` — so the two together mean a title texture can
+    /// reach the Vulkan side and be read.
+    ///
+    /// It writes a pattern rather than a flat colour so a copy that lands at
+    /// the wrong stride or offset cannot pass: every texel differs from its
+    /// neighbours.
+    #[test]
+    fn pixels_uploaded_into_an_image_come_back_unchanged() {
+        let Some(runtime) = Runtime::get() else {
+            return;
+        };
+        if super::super::device::too_starved_to_submit() {
+            return;
+        }
+        let allocator = Allocator::new(runtime);
+        let (width, height, texel) = (8u32, 8u32, 4u64);
+
+        // 28 = R8G8B8A8_UNORM.
+        let (resource, slot) = create(
+            runtime,
+            &allocator,
+            &texture_desc(u64::from(width), height, 28, FLAG_ALLOW_RENDER_TARGET),
+            Kind::Default,
+            false,
+        )
+        .expect("a texture");
+        let image = match resource {
+            Resource::Image { image, .. } => image,
+            Resource::Buffer { .. } => panic!("a texture desc must make an image"),
+        };
+
+        // A pattern: each texel's four channels are distinct and vary with x/y.
+        let mut source = Vec::with_capacity((width * height) as usize * texel as usize);
+        for y in 0..height {
+            for x in 0..width {
+                source.push((x * 16) as u8);
+                source.push((y * 16) as u8);
+                source.push(0x40);
+                source.push(0xff);
+            }
+        }
+
+        // SAFETY: `image` was made for TRANSFER_DST and SAMPLED and nothing
+        // else is using it.
+        let uploaded = unsafe {
+            upload_image(runtime, &allocator, image, width, height, texel, &source)
+        };
+        assert!(uploaded, "the upload should have run to completion");
+
+        // Copy it back into a readback buffer and compare.
+        let need = u64::from(width) * u64::from(height) * texel;
+        let readback_desc = Desc {
+            dimension: DIMENSION_BUFFER,
+            alignment: 0,
+            width: need,
+            height: 1,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 0,
+            sample_count: 1,
+            flags: 0,
+        };
+        let (readback, readback_slot) =
+            create_buffer(runtime, &allocator, &readback_desc, Kind::Readback, false)
+                .expect("a readback buffer");
+        let readback_buffer = as_buffer(readback).expect("a buffer");
+
+        let Some(mut pool) = super::super::cmd::Pool::new(runtime, super::super::device::Family::Graphics) else {
+            panic!("a command pool");
+        };
+        let cmd = pool.begin(runtime).expect("a command buffer");
+        let to_copy = vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+            .src_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
+            .dst_stage_mask(vk::PipelineStageFlags2::COPY)
+            .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)
+            .old_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+            .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+            .image(image)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            });
+        let to_copy = [to_copy];
+        let dependency = vk::DependencyInfo::default().image_memory_barriers(&to_copy);
+        // SAFETY: `cmd` is recording; `image` and `readback_buffer` are live.
+        unsafe {
+            runtime
+                .device()
+                .cmd_pipeline_barrier2(cmd, &dependency);
+            let region = vk::BufferImageCopy::default()
+                .buffer_offset(0)
+                .buffer_row_length(0)
+                .buffer_image_height(0)
+                .image_subresource(vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+                .image_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
+                .image_extent(vk::Extent3D {
+                    width,
+                    height,
+                    depth: 1,
+                });
+            runtime.device().cmd_copy_image_to_buffer(
+                cmd,
+                image,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                readback_buffer,
+                &[region],
+            );
+        }
+        // SAFETY: `cmd` is recording.
+        unsafe {
+            assert!(pool.end(runtime, cmd), "the command buffer should end");
+        }
+        let mut timeline = super::super::sync::Timeline::new(runtime, "upload test").expect("a timeline");
+        let batch = super::super::sync::Batch {
+            buffer: cmd,
+            waits: &[],
+        };
+        let submitted = super::super::sync::submit(
+            runtime,
+            super::super::device::Family::Graphics,
+            &[batch],
+            Some((&mut timeline, 1)),
+        );
+        assert!(submitted, "the copy back should submit");
+        assert!(
+            timeline.wait_for(runtime, 1, 10_000_000_000),
+            "the copy back should finish"
+        );
+
+        let pointer = allocator.mapped(readback_slot).expect("readback is mapped");
+        // SAFETY: the mapping covers `need` bytes and the GPU is done writing.
+        let got = unsafe { std::slice::from_raw_parts(pointer, need as usize) };
+        assert_eq!(got, &source[..], "the pixels must survive the round trip");
+
+        // SAFETY: the GPU is idle for these resources.
+        unsafe {
+            timeline.destroy(runtime);
+            pool.destroy(runtime);
+            destroy(runtime, &allocator, readback, readback_slot);
+            destroy(runtime, &allocator, resource, slot);
+            allocator.destroy(runtime);
+        }
+    }
+
     #[test]
     fn a_texture_comes_up_as_an_image() {
         let Some(runtime) = Runtime::get() else {
