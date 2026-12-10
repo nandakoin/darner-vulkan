@@ -111,6 +111,9 @@ mod op {
     pub const GROUP_NON_UNIFORM_BROADCAST: u32 = 337;
     /// `OpGroupNonUniformBroadcastFirst`: the value the first active lane holds.
     pub const GROUP_NON_UNIFORM_BROADCAST_FIRST: u32 = 338;
+    /// `OpGroupNonUniformBallot`: the lane-activity mask as a uvec4 (a
+    /// `waveActiveBallot`).
+    pub const GROUP_NON_UNIFORM_BALLOT: u32 = 339;
     /// `OpGroupNonUniformIAdd`: a wave-wide integer sum (a `Reduce` group op).
     pub const GROUP_NON_UNIFORM_IADD: u32 = 349;
     /// `OpGroupNonUniformFAdd`: a wave-wide float sum.
@@ -578,6 +581,9 @@ pub(crate) fn write(
     let mut wave_vote = false;
     let mut wave_ballot = false;
     let mut wave_arith = false;
+    // A `waveActiveBallot` result is a `uvec4`; the others are scalars, so the
+    // vector type is declared only when the ballot is used.
+    let mut ballot_result = false;
     for inst in module.insts {
         if let crate::emit::bitcode::Op::Call(f, _) = &inst.op {
             let name = super::intrinsics::short_name(super::intrinsics::call_name(module, *f));
@@ -595,6 +601,10 @@ pub(crate) fn write(
             }
             if name.starts_with("wavePrefixOp") {
                 wave_arith = true;
+            }
+            if name.starts_with("waveActiveBallot") {
+                wave_ballot = true;
+                ballot_result = true;
             }
         }
     }
@@ -783,6 +793,18 @@ pub(crate) fn write(
         let scope = ids.take();
         w.result(op::CONSTANT, i32_ty, scope, &[SCOPE_SUBGROUP]);
         res.wave_scope = Some(scope);
+    }
+    // A `waveActiveBallot` yields a `uvec4` (four unsigned lane masks). The
+    // lowering reads it as the `dx.types.fouri32` struct, whose members are the
+    // module's own 32-bit integer type -- which the writer emits as
+    // `OpTypeInt 32 0` (unsigned, see `TypeDef::Int`). So the vector element and
+    // the struct members are the same type, and each lane extracts straight into
+    // a struct field with no bitcast. Only the vector type is new.
+    if ballot_result {
+        let uvec4 = ids.take();
+        w.inst(op::TYPE_VECTOR, &[uvec4, i32_ty, 4]);
+        res.uvec4 = Some(uvec4);
+        res.i32 = i32_ty;
     }
     // The module's boolean type, needed by any compare the body lowers (min/max
     // become a compare and a select). Set whether or not the shader has a
@@ -1668,6 +1690,30 @@ fn emit_intrinsic(
             Ok(())
         }
 
+        // A wave ballot: `waveActiveBallot(bit)` is the set of active lanes as
+        // four 32-bit masks. `OpGroupNonUniformBallot` yields a `uvec4`; the
+        // lowering reads the `dx.types.fouri32` struct, so each unsigned
+        // component is extracted, bitcast to an i32, and the struct constructed
+        // from the four. `_ty` is that struct type.
+        name if name.starts_with("waveActiveBallot") => {
+            let scope = res.wave_scope.ok_or(Unwritable::Intrinsic)?;
+            let uvec4 = res.uvec4.ok_or(Unwritable::Intrinsic)?;
+            let bit = ops.first().copied().ok_or(Unwritable::Intrinsic)?;
+            let ballot = ids.take();
+            w.result(op::GROUP_NON_UNIFORM_BALLOT, uvec4, ballot, &[scope, operand(bit)]);
+            // The four lane masks, extracted into the struct fields. The vector
+            // element and the struct members are the same integer type, so no
+            // bitcast is needed.
+            let mut lanes = [0u32; 4];
+            for (i, lane) in lanes.iter_mut().enumerate() {
+                let raw = ids.take();
+                w.result(op::COMPOSITE_EXTRACT, res.i32, raw, &[ballot, i as u32]);
+                *lane = raw;
+            }
+            w.result(op::COMPOSITE_CONSTRUCT, _ty, _id, &lanes);
+            Ok(())
+        }
+
         // A raw buffer load: `rawBufferLoad.f32(handle, at, undef, mask, align)`
         // reads the dwords at byte offset `at` and returns them as the 5-field
         // result struct (f32, f32, f32, f32, i32). Only element 0 is usually
@@ -1847,6 +1893,11 @@ struct Res {
     /// The `u32` constant `Subgroup` (3), the `Scope` operand of every wave
     /// intrinsic.
     wave_scope: Option<Id>,
+    /// `OpTypeVector u32 4`, the result type of `OpGroupNonUniformBallot`
+    /// (`waveActiveBallot`). The ballot is a uvec4 of lane bits; the lowering
+    /// reads it as the `dx.types.fouri32` struct, whose members are the module's
+    /// own 32-bit integer type, so each lane extracts straight into a field.
+    uvec4: Option<Id>,
     /// The resource kind of each descriptor-heap handle, keyed by its result
     /// id (see `intrinsics::heap_kinds`). `createHandleFromHeap` reads the image
     /// heap when the kind is a texture, the buffer heap otherwise.
@@ -2526,6 +2577,24 @@ mod tests {
         match validator.validate(&words, None) {
             Ok(()) => println!("spirv-val: the wave-prefix module is valid"),
             Err(e) => panic!("spirv-val rejected the wave-prefix module: {e}"),
+        }
+    }
+
+    /// The wave-ballot module is valid SPIR-V: `OpGroupNonUniformBallot` (a
+    /// `uvec4`) whose four unsigned masks are bitcast to i32 and rebuilt as the
+    /// `dx.types.fouri32` struct.
+    #[test]
+    fn the_wave_ballot_module_is_valid_spirv() {
+        let bytes = super::super::wave_active_ballot_to_uav_compute([1, 1, 1]);
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let validator = spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_3));
+        use spirv_tools::val::Validator;
+        match validator.validate(&words, None) {
+            Ok(()) => println!("spirv-val: the wave-ballot module is valid"),
+            Err(e) => panic!("spirv-val rejected the wave-ballot module: {e}"),
         }
     }
 
