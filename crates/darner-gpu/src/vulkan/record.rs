@@ -530,6 +530,138 @@ pub(crate) fn draw_clear_frame(
     unsafe { device.cmd_pipeline_barrier2(cmd, &dependency) };
 }
 
+/// One frame's last step before present: put the picture the pass drew onto
+/// the swapchain's image.
+///
+/// The title renders into its own image and the swapchain has its own; they
+/// need not be the same size (a resized window, a title that renders at a
+/// scaled resolution), so this **blits** with a scale rather than a 1:1 copy.
+/// A blit is also the only transfer that can change format between images,
+/// which matters because the swapchain's format is the driver's pick while the
+/// title's render target is whatever it chose.
+///
+/// `source` is the rendered image, in `source_from` (the layout the previous
+/// step left it in — `TRANSFER_SRC_OPTIMAL` from [`draw_clear_frame`]).
+/// `target` is the acquired swapchain image, which arrives in `UNDEFINED` (a
+/// fresh acquire) or `PRESENT_SRC_KHR` (an image presented before), so the
+/// caller passes which. It is left in `PRESENT_SRC_KHR`, ready for
+/// `vkQueuePresentKHR`.
+///
+/// Nearest filtering, because this is a picture being moved, not sampled: a
+/// linear filter would blur a 1:1 present for no reason, and the title has
+/// already done its own scaling if it wanted any.
+pub(crate) fn blit_frame(
+    runtime: &Runtime,
+    cmd: vk::CommandBuffer,
+    source: vk::Image,
+    source_from: vk::ImageLayout,
+    source_extent: vk::Extent2D,
+    target: vk::Image,
+    target_from: vk::ImageLayout,
+    target_extent: vk::Extent2D,
+) {
+    let device = runtime.device();
+    let colour = vk::ImageAspectFlags::COLOR;
+    let range = vk::ImageSubresourceRange {
+        aspect_mask: colour,
+        base_mip_level: 0,
+        level_count: 1,
+        base_array_layer: 0,
+        layer_count: 1,
+    };
+
+    // Both images into their transfer layouts in one barrier: the source
+    // becomes readable, the target becomes writable. One call is fewer
+    // barriers and gives the driver both edges together.
+    let to_transfer = [
+        vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .src_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+            .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)
+            .old_layout(source_from)
+            .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(source)
+            .subresource_range(range),
+        vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
+            .src_access_mask(vk::AccessFlags2::empty())
+            .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+            .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+            .old_layout(target_from)
+            .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(target)
+            .subresource_range(range),
+    ];
+    let dependency = vk::DependencyInfo::default().image_memory_barriers(&to_transfer);
+    // SAFETY: `cmd` is recording and both images are live.
+    unsafe { device.cmd_pipeline_barrier2(cmd, &dependency) };
+
+    let region = vk::ImageBlit {
+        src_subresource: vk::ImageSubresourceLayers {
+            aspect_mask: colour,
+            mip_level: 0,
+            base_array_layer: 0,
+            layer_count: 1,
+        },
+        src_offsets: [
+            vk::Offset3D { x: 0, y: 0, z: 0 },
+            vk::Offset3D {
+                x: source_extent.width as i32,
+                y: source_extent.height as i32,
+                z: 1,
+            },
+        ],
+        dst_subresource: vk::ImageSubresourceLayers {
+            aspect_mask: colour,
+            mip_level: 0,
+            base_array_layer: 0,
+            layer_count: 1,
+        },
+        dst_offsets: [
+            vk::Offset3D { x: 0, y: 0, z: 0 },
+            vk::Offset3D {
+                x: target_extent.width as i32,
+                y: target_extent.height as i32,
+                z: 1,
+            },
+        ],
+    };
+    // SAFETY: `cmd` is recording, the source is in TRANSFER_SRC and the target
+    // in TRANSFER_DST, and the region is inside both images.
+    unsafe {
+        device.cmd_blit_image(
+            cmd,
+            source,
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            target,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            std::slice::from_ref(&region),
+            vk::Filter::NEAREST,
+        )
+    };
+
+    // The target into the layout the presentation engine reads.
+    let to_present = vk::ImageMemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+        .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+        .dst_stage_mask(vk::PipelineStageFlags2::BOTTOM_OF_PIPE)
+        .dst_access_mask(vk::AccessFlags2::empty())
+        .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+        .new_layout(vk::ImageLayout::PRESENT_SRC_KHR)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .image(target)
+        .subresource_range(range);
+    let dependency = vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&to_present));
+    // SAFETY: `cmd` is recording and the target is live.
+    unsafe { device.cmd_pipeline_barrier2(cmd, &dependency) };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1179,7 +1311,231 @@ mod tests {
         );
     }
 
+    /// The present path's last step: [`blit_frame`] puts the rendered image onto
+    /// the swapchain image, **scaled**, and leaves the target in
+    /// `PRESENT_SRC_KHR`.
+    ///
+    /// A 4×4 image is cleared green, blitted into an **8×8** target standing in
+    /// for a swapchain image of a different size, and the 8×8 result is read
+    /// back: every sampled texel must be green. That proves the blit moved the
+    /// pixels *and* that the scale worked — a 1:1-only path would leave most of
+    /// the 8×8 target untouched, and a broken barrier would leave it black.
+    #[test]
+    fn a_blit_puts_the_frame_on_the_target_at_a_different_size() {
+        let Some(runtime) = Runtime::get() else {
+            return;
+        };
+        if super::super::device::too_starved_to_submit() {
+            return;
+        }
+        let device = runtime.device();
+        let source_extent = vk::Extent2D { width: 4, height: 4 };
+        let target_extent = vk::Extent2D { width: 8, height: 8 };
+        let target_size = (target_extent.width * target_extent.height * 4) as u64;
+
+        // ---- two images: the render target and the "swapchain" one --------
+        let make = |extent: vk::Extent2D, name: &str| {
+            let info = vk::ImageCreateInfo::default()
+                .image_type(vk::ImageType::TYPE_2D)
+                .format(vk::Format::R8G8B8A8_UNORM)
+                .extent(vk::Extent3D { width: extent.width, height: extent.height, depth: 1 })
+                .mip_levels(1)
+                .array_layers(1)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .tiling(vk::ImageTiling::OPTIMAL)
+                .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST)
+                .initial_layout(vk::ImageLayout::UNDEFINED);
+            // SAFETY: plain creation.
+            let image = unsafe { device.create_image(&info, None) }.expect("image");
+            // SAFETY: not bound yet.
+            let requirements = unsafe { device.get_image_memory_requirements(image) };
+            let memory = super::super::memory::allocate(
+                runtime, &requirements, super::super::memory::Kind::Default, false, false, name,
+            ).expect("image memory");
+            // SAFETY: the memory fits.
+            unsafe { device.bind_image_memory(image, memory.0, 0) }.expect("bind image");
+            let view_info = vk::ImageViewCreateInfo::default()
+                .image(image)
+                .view_type(vk::ImageViewType::TYPE_2D)
+                .format(vk::Format::R8G8B8A8_UNORM)
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1,
+                });
+            // SAFETY: `image` is live.
+            let view = unsafe { device.create_image_view(&view_info, None) }.expect("view");
+            (image, view, memory.0)
+        };
+        let (source, source_view, source_memory) = make(source_extent, "blit source");
+        let (target, _target_view, target_memory) = make(target_extent, "blit target");
+
+        // A host-visible buffer big enough for the 8x8 readback.
+        let buffer_info = vk::BufferCreateInfo::default()
+            .size(target_size)
+            .usage(vk::BufferUsageFlags::TRANSFER_DST);
+        // SAFETY: plain creation.
+        let readback = unsafe { device.create_buffer(&buffer_info, None) }.expect("buffer");
+        // SAFETY: not bound yet.
+        let rb_req = unsafe { device.get_buffer_memory_requirements(readback) };
+        let rb_memory = super::super::memory::allocate(
+            runtime, &rb_req, super::super::memory::Kind::Upload, false, false, "blit readback",
+        ).expect("readback memory");
+        // SAFETY: the memory fits.
+        unsafe { device.bind_buffer_memory(readback, rb_memory.0, 0) }.expect("bind readback");
+
+        // ---- record: clear green, blit, copy the target out ---------------
+        let Some(mut pool) = Pool::new(runtime, Family::Graphics) else {
+            return;
+        };
+        let cmd = pool.begin(runtime).expect("command buffer");
+        draw_clear_frame(
+            runtime,
+            cmd,
+            source,
+            source_view,
+            source_extent,
+            vk::ImageLayout::UNDEFINED,
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            Clear::colour([0.0, 1.0, 0.0, 1.0]),
+        );
+        blit_frame(
+            runtime,
+            cmd,
+            source,
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            source_extent,
+            target,
+            vk::ImageLayout::UNDEFINED,
+            target_extent,
+        );
+        // The target is now PRESENT_SRC_KHR; move it to TRANSFER_SRC to read it
+        // (a real present would leave it and hand it to the presentation
+        // engine instead).
+        let range = vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1,
+        };
+        let to_read = vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .src_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+            .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)
+            .old_layout(vk::ImageLayout::PRESENT_SRC_KHR)
+            .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(target)
+            .subresource_range(range);
+        let dep = vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&to_read));
+        // SAFETY: `cmd` is recording, the target is live.
+        unsafe { device.cmd_pipeline_barrier2(cmd, &dep) };
+        let region = vk::BufferImageCopy::default()
+            .image_subresource(vk::ImageSubresourceLayers {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                mip_level: 0, base_array_layer: 0, layer_count: 1,
+            })
+            .image_extent(vk::Extent3D {
+                width: target_extent.width,
+                height: target_extent.height,
+                depth: 1,
+            });
+        // SAFETY: target in TRANSFER_SRC, buffer big enough.
+        unsafe {
+            device.cmd_copy_image_to_buffer(
+                cmd,
+                target,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                readback,
+                std::slice::from_ref(&region),
+            )
+        };
+        assert!(pool.end(runtime, cmd), "the frame must close cleanly");
+
+        // ---- submit and wait ----------------------------------------------
+        let mut sem_type = vk::SemaphoreTypeCreateInfo::default()
+            .semaphore_type(vk::SemaphoreType::TIMELINE)
+            .initial_value(0);
+        let sem_info = vk::SemaphoreCreateInfo::default().push_next(&mut sem_type);
+        // SAFETY: `sem_info` outlives the call.
+        let semaphore = unsafe { device.create_semaphore(&sem_info, None) }.expect("semaphore");
+        let cmd_info = vk::CommandBufferSubmitInfo::default().command_buffer(cmd);
+        let signal = vk::SemaphoreSubmitInfo::default()
+            .semaphore(semaphore)
+            .value(1)
+            .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS);
+        let submit = vk::SubmitInfo2::default()
+            .command_buffer_infos(std::slice::from_ref(&cmd_info))
+            .signal_semaphore_infos(std::slice::from_ref(&signal));
+        // SAFETY: everything named is alive and recorded.
+        let submitted = unsafe {
+            let _queue = runtime.submission();
+            device.queue_submit2(
+                runtime.queue(Family::Graphics),
+                std::slice::from_ref(&submit),
+                vk::Fence::null(),
+            )
+        };
+        let cleanup = || {
+            // SAFETY: nothing is in flight (submit failed or waited).
+            unsafe {
+                device.destroy_semaphore(semaphore, None);
+                device.destroy_image_view(source_view, None);
+                device.destroy_image(source, None);
+                device.free_memory(source_memory, None);
+                device.destroy_image(target, None);
+                device.free_memory(target_memory, None);
+                device.destroy_buffer(readback, None);
+                device.free_memory(rb_memory.0, None);
+            }
+        };
+        if submitted.is_err() {
+            eprintln!("vulkan: submit failed ({submitted:?}); skipping the blit readback");
+            cleanup();
+            // SAFETY: nothing in flight.
+            unsafe { pool.destroy(runtime) };
+            return;
+        }
+        let wait = vk::SemaphoreWaitInfo::default()
+            .semaphores(std::slice::from_ref(&semaphore))
+            .values(&[1u64]);
+        // SAFETY: timeline semaphore.
+        assert_eq!(unsafe { device.wait_semaphores(&wait, 5_000_000_000) }, Ok(()));
+
+        let mut pixels = vec![0u8; target_size as usize];
+        // SAFETY: host-visible, mapped for the read, copy complete (waited).
+        unsafe {
+            let ptr = device
+                .map_memory(rb_memory.0, 0, target_size, vk::MemoryMapFlags::empty())
+                .expect("map readback");
+            std::ptr::copy_nonoverlapping(ptr as *const u8, pixels.as_mut_ptr(), target_size as usize);
+            device.unmap_memory(rb_memory.0);
+        }
+
+        cleanup();
+        // SAFETY: nothing in flight.
+        unsafe { pool.destroy(runtime) };
+
+        // Sample four texels spread across the 8x8 target: the centre and three
+        // others. All must be the green the 4x4 source was cleared to, which a
+        // 1:1-only copy would fail (only the top-left quarter would be green).
+        for (x, y) in [(4u32, 4u32), (1, 1), (7, 0), (0, 7)] {
+            let at = ((y * target_extent.width + x) * 4) as usize;
+            let (r, g, b) = (pixels[at], pixels[at + 1], pixels[at + 2]);
+            assert_eq!(
+                (r, g, b), (0, 255, 0),
+                "blit must scale green across the whole target; texel ({x},{y}) was \
+                 r={r} g={g} b={b}"
+            );
+        }
+    }
+
     /// A trivial vertex shader: `void main() {}`.
+    ///
+    /// The opcodes are the SPIR-V spec's: `OpFunction` 54, `OpLabel` 248,
+    /// `OpFunctionEnd` 56. (Earlier these were `0x1e`/`0x30`/`0xf8` — 30 is
+    /// `OpTypeStruct` and 0xf8 is `OpLabel`, so the modules were not the
+    /// instructions they claimed. `pipeline.rs` found and fixed the same bug;
+    /// these are kept in step.)
     fn minimal_vert() -> Vec<u32> {
         vec![
             0x0723_0203, 0x0001_0000, 0x0000_0000, 0x0000_0007, 0x0000_0000,
@@ -1188,10 +1544,10 @@ mod tests {
             0x0005_000f, 0x0000_0000, 0x0000_0005, 0x6e69_616d, 0x0000_0000,
             0x0002_0013, 0x0000_0002, // %2 = OpTypeVoid
             0x0003_0016, 0x0000_0001, 0x0000_0002, // %1 = OpTypeFunction %2
-            0x0005_001e, 0x0000_0002, 0x0000_0005, 0x0000_0000, 0x0000_0001,
-            0x0002_0030, 0x0000_0006, // %6 = OpLabel
-            0x0001_00fd, // OpReturn
-            0x0001_00f8, // OpFunctionEnd
+            0x0005_0036, 0x0000_0002, 0x0000_0005, 0x0000_0000, 0x0000_0001, // %5 = OpFunction (54)
+            0x0002_00f8, 0x0000_0006, // %6 = OpLabel (248)
+            0x0001_00fd, // OpReturn (253)
+            0x0001_0038, // OpFunctionEnd (56)
         ]
     }
 
@@ -1204,10 +1560,10 @@ mod tests {
             0x0005_000f, 0x0000_0004, 0x0000_0005, 0x6e69_616d, 0x0000_0000,
             0x0002_0013, 0x0000_0002, // %2 = OpTypeVoid
             0x0003_0016, 0x0000_0001, 0x0000_0002, // %1 = OpTypeFunction %2
-            0x0005_001e, 0x0000_0002, 0x0000_0005, 0x0000_0000, 0x0000_0001,
-            0x0002_0030, 0x0000_0006, // %6 = OpLabel
-            0x0001_00fd, // OpReturn
-            0x0001_00f8, // OpFunctionEnd
+            0x0005_0036, 0x0000_0002, 0x0000_0005, 0x0000_0000, 0x0000_0001, // %5 = OpFunction (54)
+            0x0002_00f8, 0x0000_0006, // %6 = OpLabel (248)
+            0x0001_00fd, // OpReturn (253)
+            0x0001_0038, // OpFunctionEnd (56)
         ]
     }
 }
