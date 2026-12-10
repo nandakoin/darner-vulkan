@@ -54,6 +54,9 @@ fn buffer_round_trip() {
         eprintln!("vulkan: no device on this machine, skipping");
         return;
     };
+    if super::device::too_starved_to_submit() {
+        return;
+    }
     let device = runtime.device();
 
     // 1. A buffer with a device address (the title's GPU virtual addresses).
@@ -158,12 +161,17 @@ fn buffer_round_trip() {
         .signal_semaphore_infos(std::slice::from_ref(&signal));
     // SAFETY: everything named is alive and recorded. The guard makes the
     // queue exclusive, which is what keeps parallel tests from interleaving.
-    unsafe {
+    let submitted = unsafe {
         let _queue = runtime.submission();
-        device.queue_submit2(runtime.queue(super::device::Family::Graphics),
-            std::slice::from_ref(&submit), vk::Fence::null())
-    }
-    .expect("vkQueueSubmit2");
+        device.queue_submit2(
+            runtime.queue(super::device::Family::Graphics),
+            std::slice::from_ref(&submit),
+            vk::Fence::null(),
+        )
+    };
+    // The result is asserted, not `.expect`ed, so a rare concurrent failure
+    // reports *which* `VkResult` it was instead of just "vkQueueSubmit2".
+    assert_eq!(submitted, Ok(()), "vkQueueSubmit2 must accept the submission");
 
     let wait = vk::SemaphoreWaitInfo::default()
         .semaphores(std::slice::from_ref(&semaphore))

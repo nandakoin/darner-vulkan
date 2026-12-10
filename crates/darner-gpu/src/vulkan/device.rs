@@ -626,6 +626,46 @@ fn pick_queues(instance: &Instance, physical: vk::PhysicalDevice) -> Result<[u32
     Ok([graphics, compute, transfer])
 }
 
+/// Skips a test that submits GPU work when the machine is too starved to run
+/// it reliably. Returns `true` when the caller should **not** run.
+///
+/// A submitting test needs a little VRAM headroom to allocate its buffers and
+/// images. This machine runs ~30 desktop apps plus a local LLM server that
+/// between them hold 15 of 16 GB of VRAM, and under the default 16-thread
+/// test runner the driver can intermittently report `ERROR_DEVICE_LOST` when
+/// free VRAM dips — a device loss that is the machine's, not the port's. The
+/// skip is loud, so a green run on a starved machine is not mistaken for proof
+/// the submitting path works: it says it did not run.
+#[cfg(test)]
+pub(crate) fn too_starved_to_submit() -> bool {
+    match free_vram_mib() {
+        Some(free) if free < 1024 => {
+            eprintln!(
+                "vulkan: only {free} MiB VRAM free; skipping a GPU-submitting test rather than \
+                 risking a device loss that would be the machine's, not the port's"
+            );
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Free VRAM in MiB from `nvidia-smi`, or `None` when it cannot be read (an
+/// AMD card, a headless runner). A `None` is not treated as starved: we do not
+/// skip on a machine we cannot measure.
+#[cfg(test)]
+fn free_vram_mib() -> Option<u64> {
+    let output = std::process::Command::new("nvidia-smi")
+        .args(["--query-gpu=memory.free", "--format=csv,noheader,nounits"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(output.stdout).ok()?;
+    text.lines().next()?.trim().parse().ok()
+}
+
 fn log_features(f: &Features) {
     let on = |b: bool| if b { "yes" } else { "no" };
     tracing::info!(

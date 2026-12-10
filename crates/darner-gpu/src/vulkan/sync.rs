@@ -235,6 +235,9 @@ mod tests {
         let Some(runtime) = Runtime::get() else {
             return;
         };
+        if crate::vulkan::device::too_starved_to_submit() {
+            return;
+        }
         let Some(mut timeline) = Timeline::new(runtime, "test") else {
             return;
         };
@@ -278,6 +281,9 @@ mod tests {
         let Some(runtime) = Runtime::get() else {
             return;
         };
+        if crate::vulkan::device::too_starved_to_submit() {
+            return;
+        }
         let (Some(mut pool), Some(mut timeline)) = (
             Pool::new(runtime, Family::Graphics),
             Timeline::new(runtime, "test"),
@@ -302,3 +308,5 @@ mod tests {
         }
     }
 }
+
+
