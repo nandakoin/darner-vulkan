@@ -81,6 +81,16 @@ pub(crate) struct Features {
     /// `VkPhysicalDeviceDescriptorIndexingFeatures`: the title's descriptor
     /// heaps become bindless arrays, and `ResourceDescriptorHeap[]` keeps
     /// working with no slot limit.
+    ///
+    /// This is `true` only when **every** field the layout and device creation
+    /// depend on is present: `runtimeDescriptorArray`, the four
+    /// `shader*ArrayNonUniformIndexing` variants, `descriptorBindingPartiallyBound`,
+    /// `descriptorBindingVariableDescriptorCount`, and the
+    /// `descriptorBinding*UpdateAfterBind` variants. The heaps are
+    /// `PARTIALLY_BOUND | UPDATE_AFTER_BIND | VARIABLE_DESCRIPTOR_COUNT`, so a
+    /// device missing any one of those would fail `vkCreateDevice` (the feature
+    /// is requested in the pNext chain) or silently drop the flag -- both worse
+    /// than refusing the path up front.
     pub(crate) descriptor_indexing: bool,
     /// `VK_EXT_descriptor_buffer`: descriptors are written straight to GPU
     /// memory, no `vkUpdateDescriptorSets` in the draw path.
@@ -570,7 +580,15 @@ unsafe fn read_features(
             device_address: address.buffer_device_address == vk::TRUE,
             descriptor_indexing: indexing.runtime_descriptor_array == vk::TRUE
                 && indexing.shader_sampled_image_array_non_uniform_indexing == vk::TRUE
-                && indexing.descriptor_binding_partially_bound == vk::TRUE,
+                && indexing.shader_storage_image_array_non_uniform_indexing == vk::TRUE
+                && indexing.shader_uniform_buffer_array_non_uniform_indexing == vk::TRUE
+                && indexing.shader_storage_buffer_array_non_uniform_indexing == vk::TRUE
+                && indexing.descriptor_binding_partially_bound == vk::TRUE
+                && indexing.descriptor_binding_variable_descriptor_count == vk::TRUE
+                && indexing.descriptor_binding_sampled_image_update_after_bind == vk::TRUE
+                && indexing.descriptor_binding_storage_image_update_after_bind == vk::TRUE
+                && indexing.descriptor_binding_uniform_buffer_update_after_bind == vk::TRUE
+                && indexing.descriptor_binding_storage_buffer_update_after_bind == vk::TRUE,
             descriptor_buffer: has("VK_EXT_descriptor_buffer"),
             ray_query: has("VK_KHR_acceleration_structure") && has("VK_KHR_ray_query"),
             mesh_shader: has("VK_EXT_mesh_shader"),
