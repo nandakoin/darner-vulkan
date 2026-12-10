@@ -1,4 +1,4 @@
-//! DXGI formats → `VkFormat`.
+﻿//! DXGI formats â†’ `VkFormat`.
 //!
 //! The title passes DXGI format numbers (`D3D12_RESOURCE_DESC::Format`,
 //! `D3D12_SHADER_RESOURCE_VIEW_DESC::Format`) as plain integers; on D3D12 they
@@ -7,7 +7,7 @@
 //!
 //! * Some DXGI formats have **no** Vulkan equivalent (`R1_UNORM`,
 //!   `R8G8_B8G8_UNORM`, `A8_UNORM`). Those map to `VK_FORMAT_UNDEFINED` and the
-//!   caller decides what to do — the honest answer is "this resource cannot
+//!   caller decides what to do â€” the honest answer is "this resource cannot
 //!   exist on this back end", and the port says so rather than silently
 //!   picking something close.
 //! * The channel order is the thing a port most often gets wrong.
@@ -15,7 +15,7 @@
 //!   `DXGI_FORMAT_B8G8R8A8_UNORM` (87) is `VK_FORMAT_B8G8R8A8_UNORM`: the
 //!   letters match, so a swapped arm is a test failure. The one that bites is
 //!   the 10/10/10/2 family, where DXGI's `R10G10B10A2` is Vulkan's
-//!   `A2B10G10R10_*_PACK32` — same bits, different reading order of the name.
+//!   `A2B10G10R10_*_PACK32` â€” same bits, different reading order of the name.
 //! * Typeless formats (`*_TYPELESS`) are a D3D12 concept: they say "the view
 //!   decides the type". On Vulkan the *resource* takes the format of its first
 //!   view and a view with a different `VkFormat` needs
@@ -51,7 +51,7 @@ pub(crate) fn vk_format(dxgi: i32) -> vk::Format {
         7 => F::R32G32B32_UINT,       // R32G32B32_UINT
         8 => F::R32G32B32_SINT,       // R32G32B32_SINT
         // ---- R16G16B16A16 -------------------------------------------------
-        9 => F::R16G16B16A16_SFLOAT,  // R16G16B16A16_TYPELESS → common view
+        9 => F::R16G16B16A16_SFLOAT,  // R16G16B16A16_TYPELESS â†’ common view
         10 => F::R16G16B16A16_SFLOAT, // R16G16B16A16_FLOAT
         11 => F::R16G16B16A16_UNORM,  // R16G16B16A16_UNORM
         12 => F::R16G16B16A16_UINT,   // R16G16B16A16_UINT
@@ -76,7 +76,7 @@ pub(crate) fn vk_format(dxgi: i32) -> vk::Format {
         // ---- 11/11/10 shared exponent -------------------------------------
         26 => F::B10G11R11_UFLOAT_PACK32,  // R11G11B10_FLOAT
         // ---- R8G8B8A8 -----------------------------------------------------
-        27 => F::R8G8B8A8_UNORM,      // R8G8B8A8_TYPELESS → common view
+        27 => F::R8G8B8A8_UNORM,      // R8G8B8A8_TYPELESS â†’ common view
         28 => F::R8G8B8A8_UNORM,      // R8G8B8A8_UNORM
         29 => F::R8G8B8A8_UNORM,      // R8G8B8A8_UNORM_SRGB (sRGB is a view bit)
         30 => F::R8G8B8A8_UINT,       // R8G8B8A8_UINT
@@ -201,6 +201,30 @@ pub(crate) fn is_depth(dxgi: i32) -> bool {
     matches!(dxgi, 19..=22 | 40 | 44..=47 | 55)
 }
 
+/// The `VkImageAspectFlags` a view of `dxgi` must name.
+///
+/// A view's aspect is not cosmetic: a colour image viewed as `DEPTH` (or the
+/// reverse) is a validation error, and a **depth/stencil** image must be viewed
+/// as `DEPTH` or `DEPTH|STENCIL` or the driver rejects it. The typed texture UAV
+/// path (a `textureStore` target) is where this matters: `write_image` takes the
+/// view as given, so the *view* is where the aspect is decided, and a caller
+/// that assumed `COLOR` everywhere would fail on a depth UAV.
+///
+/// `D32_FLOAT` and `D16_UNORM` have no stencil plane, so they get `DEPTH`
+/// alone; combined formats get both. Everything else is colour.
+pub(crate) fn aspect(dxgi: i32) -> vk::ImageAspectFlags {
+    // DXGI depth/stencil formats, split by whether they carry a stencil plane:
+    // 19..=22 are D32_FLOAT_S8X24, D32_FLOAT, D24_UNORM_S8, D16_UNORM;
+    // 40/44..=47/55 are the typeless and SRGB-ish depth variants.
+    // Of these, the ones with a stencil plane are 19 (D32_FLOAT_S8X24_UINT)
+    // and 21 (D24_UNORM_S8_UINT); the rest are depth only.
+    match dxgi {
+        19 | 21 => vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL,
+        n if is_depth(n) => vk::ImageAspectFlags::DEPTH,
+        _ => vk::ImageAspectFlags::COLOR,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -217,13 +241,53 @@ mod tests {
 
     /// The channel order is the one thing a port most often gets wrong. This
     /// pins it: DXGI R8G8B8A8 is Vulkan R8G8B8A8, and DXGI B8G8R8A8 is Vulkan
-    /// B8G8R8A8 — the letters match, so a swapped arm is a test failure.
+    /// B8G8R8A8 â€” the letters match, so a swapped arm is a test failure.
     #[test]
     fn the_channel_order_is_not_swapped() {
         assert_eq!(vk_format(28).as_raw(), vk::Format::R8G8B8A8_UNORM.as_raw());
         assert_eq!(vk_format(87).as_raw(), vk::Format::B8G8R8A8_UNORM.as_raw());
         assert_ne!(vk_format(28).as_raw(), vk::Format::B8G8R8A8_UNORM.as_raw());
         assert_ne!(vk_format(87).as_raw(), vk::Format::R8G8B8A8_UNORM.as_raw());
+    }
+
+    /// A view's aspect follows the format, and a depth/stencil image gets the
+    /// planes it actually has.
+    ///
+    /// This is the gap P5b.9 named: `write_image` takes the view as given, so
+    /// the *view* decides the aspect, and a typed texture UAV aimed at a depth
+    /// target would be rejected if the caller assumed `COLOR`. Pinned here with
+    /// no GPU needed, because the cost of getting it wrong is a validation
+    /// error at the first depth UAV rather than anything visible.
+    #[test]
+    fn the_aspect_follows_the_format() {
+        // A colour format is COLOR, whatever it is.
+        assert_eq!(aspect(28).as_raw(), vk::ImageAspectFlags::COLOR.as_raw(), "R8G8B8A8 is colour");
+        assert_eq!(aspect(10).as_raw(), vk::ImageAspectFlags::COLOR.as_raw(), "R16G16B16A16F is colour");
+        // D32_FLOAT (20) and D16_UNORM (22) have no stencil plane.
+        assert_eq!(aspect(20).as_raw(), vk::ImageAspectFlags::DEPTH.as_raw(), "D32_FLOAT is depth only");
+        assert_eq!(aspect(22).as_raw(), vk::ImageAspectFlags::DEPTH.as_raw(), "D16_UNORM is depth only");
+        // D32_FLOAT_S8X24 (19) and D24_UNORM_S8 (21) carry a stencil plane.
+        assert_eq!(
+            aspect(19).as_raw(),
+            (vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL).as_raw(),
+            "D32_FLOAT_S8X24 is depth and stencil"
+        );
+        assert_eq!(
+            aspect(21).as_raw(),
+            (vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL).as_raw(),
+            "D24_UNORM_S8 is depth and stencil"
+        );
+        // Every depth format the port recognises gets a depth aspect, and no
+        // colour format does -- so the two sets never overlap.
+        for dxgi in 0..=120 {
+            let a = aspect(dxgi);
+            let has_depth = a.contains(vk::ImageAspectFlags::DEPTH);
+            assert_eq!(
+                has_depth,
+                is_depth(dxgi),
+                "format {dxgi}: a depth aspect must be exactly the depth formats"
+            );
+        }
     }
 
     /// The 10/10/10/2 family is where the DXGI and Vulkan names disagree:
@@ -236,7 +300,7 @@ mod tests {
     }
 
     /// Depth and stencil formats map to a real depth format, never to a colour
-    /// one — a depth image with a colour format is a validation error.
+    /// one â€” a depth image with a colour format is a validation error.
     #[test]
     fn depth_formats_stay_depth() {
         for dxgi in [19, 20, 40, 44, 45, 46, 47, 55] {
