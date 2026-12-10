@@ -386,3 +386,51 @@ pub fn atomic_add_compute(threads: [u32; 3]) -> Vec<u8> {
     write(&m.view(), &flow, Stage::Compute { threads })
         .expect("an atomic compute shader always writes")
 }
+
+/// A compute module that compare-exchanges `u0[0]`: if it is `100`, set it to
+/// `200`, else leave it. `u0[0] = (u0[0] == 100) ? 200 : u0[0]`.
+///
+/// This proves `OpAtomicCompareExchange`: the host seeds the UAV with a known
+/// value, dispatches one thread, and the readback shows whether the exchange
+/// happened. The compare is against the same constant the test seeds, so the
+/// readback is deterministic.
+pub fn atomic_compare_exchange_compute(threads: [u32; 3]) -> Vec<u8> {
+    use crate::emit::bitcode::{Attr, Module, Term};
+    use crate::emit::spirv::writer::{write, Stage};
+    use crate::ir::{Block, Exit, Program};
+
+    let mut s = crate::emit::shader::Shader::new(false);
+    let b = s.entry;
+    let uav = s.root_uav_handle(0);
+    let zero = s.m.i32(0);
+    let compare = s.m.i32(100);
+    let value = s.m.i32(200);
+    let undef = s.m.undef(s.t.i32);
+    // `atomicCompareExchange.i32(handle, byte, u, u, compare, value)`.
+    let _old = s.op(
+        b,
+        "atomicCompareExchange.i32",
+        Attr::NoUnwind,
+        s.t.i32,
+        79,
+        &[uav, zero, undef, undef, compare, value],
+    );
+    s.m.terminate(b, Term::Ret);
+
+    let m: Module = s.m;
+    let program = Program {
+        wave64: false,
+        vgprs: 4,
+        blocks: vec![Block {
+            offset: 0,
+            preds: Vec::new(),
+            phis: Vec::new(),
+            insts: Vec::new(),
+            exit: Exit::End,
+        }],
+        inputs: Vec::new(),
+    };
+    let flow = structure::structure(&program);
+    write(&m.view(), &flow, Stage::Compute { threads })
+        .expect("an atomic compare-exchange compute shader always writes")
+}

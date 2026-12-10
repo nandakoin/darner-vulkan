@@ -158,6 +158,7 @@ mod op {
     pub const STORE: u32 = 62;
     pub const ATOMIC_I_INCREMENT: u32 = 234;
     pub const ATOMIC_EXCHANGE: u32 = 229;
+    pub const ATOMIC_COMPARE_EXCHANGE: u32 = 230;
     pub const ATOMIC_I_ADD: u32 = 234;
     pub const ATOMIC_S_MIN: u32 = 236;
     pub const ATOMIC_U_MIN: u32 = 237;
@@ -1104,6 +1105,33 @@ fn emit_intrinsic(
             Ok(())
         }
 
+        // A compare-exchange: `atomicCompareExchange.i32(handle, byte, u, u,
+        // compare, value)`. `OpAtomicCompareExchange` takes two semantics — the
+        // unequal and the equal case — both Relaxed here. The result is the
+        // value before the exchange, as DXIL returns.
+        "atomicCompareExchange.i32" => {
+            let h = ops.first().copied().ok_or(Unwritable::Intrinsic)?;
+            let at = ops.get(1).copied().ok_or(Unwritable::Intrinsic)?;
+            let compare = ops.get(4).copied().ok_or(Unwritable::Intrinsic)?;
+            let value = ops.get(5).copied().ok_or(Unwritable::Intrinsic)?;
+            let ptr = res.storage_i32_ptr.ok_or(Unwritable::Intrinsic)?;
+            let shift = res.shift_two.ok_or(Unwritable::Intrinsic)?;
+            let zero = res.zero.ok_or(Unwritable::Intrinsic)?;
+            let scope = res.atomic_scope.ok_or(Unwritable::Intrinsic)?;
+            let sem = res.atomic_relaxed.ok_or(Unwritable::Intrinsic)?;
+            let dword = ids.take();
+            w.result(op::SHIFT_RIGHT_ARITHMETIC, res.i32, dword, &[operand(at), shift]);
+            let chain = ids.take();
+            w.result(op::ACCESS_CHAIN, ptr, chain, &[operand(h), zero, dword]);
+            w.result(
+                op::ATOMIC_COMPARE_EXCHANGE,
+                res.i32,
+                _id,
+                &[chain, scope, sem, sem, operand(value), operand(compare)],
+            );
+            Ok(())
+        }
+
         _ => Err(Unwritable::Intrinsic),
     }
 }
@@ -1567,6 +1595,22 @@ mod tests {
         match validator.validate(&words, None) {
             Ok(()) => println!("spirv-val: the UAV module is valid"),
             Err(e) => panic!("spirv-val rejected the UAV module: {e}"),
+        }
+    }
+
+    /// The compare-exchange module (conditional swap on a UAV) is valid SPIR-V.
+    #[test]
+    fn the_compare_exchange_module_is_valid_spirv() {
+        let bytes = super::super::atomic_compare_exchange_compute([1, 1, 1]);
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let validator = spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_3));
+        use spirv_tools::val::Validator;
+        match validator.validate(&words, None) {
+            Ok(()) => println!("spirv-val: the compare-exchange module is valid"),
+            Err(e) => panic!("spirv-val rejected the compare-exchange module: {e}"),
         }
     }
 
