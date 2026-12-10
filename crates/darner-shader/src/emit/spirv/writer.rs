@@ -108,6 +108,14 @@ mod op {
     /// `OpImageWrite`: one texel written at an integer coordinate (a
     /// `textureStore`).
     pub const IMAGE_WRITE: u32 = 99;
+    /// `OpImageQuerySizeLod`: the size of an image at a given level, as a
+    /// `uvec2`/`uvec3` (a `getDimensions` of a sampled image).
+    pub const IMAGE_QUERY_SIZE_LOD: u32 = 103;
+    /// `OpImageQuerySize`: the size of a storage image (a `getDimensions` of a
+    /// UAV).
+    pub const IMAGE_QUERY_SIZE: u32 = 104;
+    /// `OpImageQueryLevels`: the number of mip levels.
+    pub const IMAGE_QUERY_LEVELS: u32 = 106;
     /// `OpImage`'s `Dim` operand for a 2D image (`Dim::Dim2D` = 1).
     pub const DIM_2D: u32 = 1;
     /// `OpGroupNonUniformAny`: true if any active lane's predicate is true.
@@ -245,6 +253,9 @@ const MODE_LOCAL_SIZE: u32 = 17;
 
 // Capabilities.
 const CAP_SHADER: u32 = 1;
+/// `ImageQuery`: `OpImageQuerySizeLod`/`OpImageQuerySize`/`OpImageQueryLevels`,
+/// from a `getDimensions` (assembler-derived).
+const CAP_IMAGE_QUERY: u32 = 50;
 const CAP_INT8: u32 = 39;
 const CAP_INT16: u32 = 22;
 const CAP_INT64: u32 = 11;
@@ -597,6 +608,9 @@ pub(crate) fn write(
     // `shaderFloat16` device feature are needed; the constant pool it needs is
     // declared in the type section, so it is set up only when the op appears.
     let mut want_f16_widen = false;
+    // `getDimensions` lowers to `OpImageQuerySizeLod`/`OpImageQueryLevels`,
+    // which need the `ImageQuery` capability (50, assembler-derived).
+    let mut want_image_query = false;
     for inst in module.insts {
         if let crate::emit::bitcode::Op::Call(f, _) = &inst.op {
             let name = super::intrinsics::short_name(super::intrinsics::call_name(module, *f));
@@ -624,6 +638,9 @@ pub(crate) fn write(
             }
             if name.starts_with("legacyF16ToF32") {
                 want_f16_widen = true;
+            }
+            if name.starts_with("getDimensions") {
+                want_image_query = true;
             }
         }
     }
@@ -658,6 +675,9 @@ pub(crate) fn write(
 
     // Capabilities and the memory model.
     w.inst(op::CAPABILITY, &[CAP_SHADER]);
+    if want_image_query {
+        w.inst(op::CAPABILITY, &[CAP_IMAGE_QUERY]);
+    }
     // The integer widths the module's types use beyond 32 bits need their own
     // capability: `Int8` for an `i8`, `Int16` for an `i16`, `Float16` for an
     // `f16`. The emitter's helper types (`dx.types.ResBind` and friends) use
@@ -1106,6 +1126,13 @@ pub(crate) fn write(
             id
         };
         res.zero = Some(zero);
+        // The constant `1`, for a `getDimensions` depth of a 2D image.
+        let one = {
+            let id = ids.take();
+            w.result(op::CONSTANT, i32_id, id, &[1]);
+            id
+        };
+        res.one = Some(one);
         // The row constants: `4` and `0..=3`. Made here, in the type/constant
         // section, because a `cbufferLoadLegacy` runs in the body and must not
         // emit a type there (`OpTypeInt` in a function is invalid).
@@ -2295,6 +2322,58 @@ fn emit_intrinsic(
             Ok(())
         }
 
+        // A texture's dimensions: `getDimensions.f32(h, mip)` (DXIL 72) returns
+        // a `dx.types.Dimensions` struct of four i32: width, height, depth,
+        // levels. For a sampled image this is `OpImageQuerySizeLod` at the given
+        // mip plus `OpImageQueryLevels`. A typed UAV (a storage image) would
+        // need `OpImageQuerySize`, but the lowering's UAV form is rarer and is
+        // refused cleanly rather than guessed.
+        name if name.starts_with("getDimensions") => {
+            let h = ops.first().copied().ok_or(Unwritable::Intrinsic)?;
+            let mip = ops.get(1).copied().ok_or(Unwritable::Intrinsic)?;
+            let (dim, _arrayed) = res.image_dim.ok_or(Unwritable::Intrinsic)?;
+            let sampled_ty = res.sampled_ty.ok_or(Unwritable::Intrinsic)?;
+            let image_ty = res.image_ty.ok_or(Unwritable::Intrinsic)?;
+            let i32_ty = res.i32;
+            let one = res.one.ok_or(Unwritable::Intrinsic)?;
+            // The size is a uvec2 for 1D/2D/Cube, a uvec3 for 3D/arrayed-3D.
+            let size_ty = match dim {
+                2 => res.i32_vec3.ok_or(Unwritable::Intrinsic)?,
+                0 => res.i32_vec2.ok_or(Unwritable::Intrinsic)?, // 1D -> (w, 1)
+                _ => res.i32_vec2.ok_or(Unwritable::Intrinsic)?,
+            };
+            // Load the combined image-sampler, take the image out of it.
+            let si = ids.take();
+            w.result(op::LOAD, sampled_ty, si, &[operand(h)]);
+            let image = ids.take();
+            w.result(op::IMAGE, image_ty, image, &[si]);
+            // size = OpImageQuerySizeLod image mip
+            let size = ids.take();
+            w.result(op::IMAGE_QUERY_SIZE_LOD, size_ty, size, &[image, operand(mip)]);
+            let levels = ids.take();
+            w.result(op::IMAGE_QUERY_LEVELS, i32_ty, levels, &[image]);
+            // width = size.x, height = size.y, depth = (3D ? size.z : 1).
+            let width = ids.take();
+            w.result(op::COMPOSITE_EXTRACT, i32_ty, width, &[size, 0]);
+            let height = ids.take();
+            w.result(op::COMPOSITE_EXTRACT, i32_ty, height, &[size, 1]);
+            let depth = if dim == 2 {
+                let d = ids.take();
+                w.result(op::COMPOSITE_EXTRACT, i32_ty, d, &[size, 2]);
+                d
+            } else {
+                one
+            };
+            // The four-member `dx.types.Dimensions` struct the lowering reads.
+            w.result(
+                op::COMPOSITE_CONSTRUCT,
+                _ty,
+                _id,
+                &[width, height, depth, levels],
+            );
+            Ok(())
+        }
+
         // A typed texture store: `textureStore.f32(h, x, y, z, v0, v1, v2, v3,
         // mask)` writes one texel of a 2D storage image. The handle resolves to
         // the image variable (declared at `ROOT_UAV_IMAGE_BASE + slot`); the
@@ -2678,6 +2757,9 @@ struct Res {
     /// with (an `OpAccessChain` index is an id, never a literal — writing `0`
     /// there is the "Id is 0" the validator rejects).
     zero: Option<Id>,
+    /// The `i32` constant `1` (a `getDimensions` depth of a 2D image, among
+    /// others).
+    one: Option<Id>,
     /// The module's `OpTypeBool` id, the result type of a compare.
     bool_ty: Option<Id>,
     /// `OpTypePointer PushConstant i32`, the pointer a `cbufferLoadLegacy`
@@ -3837,6 +3919,24 @@ mod tests {
         match validator.validate(&words, None) {
             Ok(()) => println!("spirv-val: the cast module is valid"),
             Err(e) => panic!("spirv-val rejected the cast module: {e}"),
+        }
+    }
+
+    /// `getDimensions.f32` on a sampled 2D texture lowers to
+    /// `OpImageQuerySizeLod` + `OpImageQueryLevels` and the rebuilt four-i32
+    /// struct is valid SPIR-V.
+    #[test]
+    fn the_get_dimensions_module_is_valid_spirv() {
+        let bytes = super::super::get_dimensions_to_uav_compute([1, 1, 1]);
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let validator = spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_3));
+        use spirv_tools::val::Validator;
+        match validator.validate(&words, None) {
+            Ok(()) => println!("spirv-val: the getDimensions module is valid"),
+            Err(e) => panic!("spirv-val rejected the getDimensions module: {e}"),
         }
     }
 

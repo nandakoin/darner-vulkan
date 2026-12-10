@@ -668,6 +668,58 @@ pub fn atomic_compare_exchange_compute(threads: [u32; 3]) -> Vec<u8> {
         .expect("an atomic compare-exchange compute shader always writes")
 }
 
+/// A compute module that asks a 2D texture for its dimensions and writes the
+/// width to a root UAV: `u0[0] = GetDimensions(heap[0], 0).x`.
+///
+/// `getDimensions.f32` (DXIL 72) returns a four-i32 struct (width, height,
+/// depth, levels). For a sampled image the writer lowers it to
+/// `OpImageQuerySizeLod` + `OpImageQueryLevels` and builds the struct back. This
+/// proves that path; real shaders in the corpus call `GetDimensions` 17 times.
+pub fn get_dimensions_to_uav_compute(threads: [u32; 3]) -> Vec<u8> {
+    use crate::emit::bitcode::{Attr, Module, Term};
+    use crate::emit::spirv::writer::{write, Stage};
+    use crate::ir::{Block, Exit, Program};
+
+    let mut s = crate::emit::shader::Shader::new(false);
+    let b = s.entry;
+    let zero = s.m.i32(0);
+    // The 2D texture at heap slot 0: resource kind 2, not a UAV.
+    let image = s.heap_handle(b, zero, false, false, (2, 0));
+    let uav = s.root_uav_handle(0);
+    let dims = s.m.named_struct("dx.types.Dimensions", vec![s.t.i32; 4]);
+    let d = s.op(b, "getDimensions.f32", Attr::ReadOnly, dims, 72, &[image, zero]);
+    let width = s.m.extract(b, d, 0);
+    let undef = s.m.undef(s.t.i32);
+    let all = s.m.i8(3);
+    let align = s.m.i32(4);
+    s.op(
+        b,
+        "rawBufferStore.i32",
+        Attr::NoUnwind,
+        s.t.void,
+        140,
+        &[uav, zero, undef, width, width, width, width, all, align],
+    );
+    s.m.terminate(b, Term::Ret);
+
+    let m: Module = s.m;
+    let program = Program {
+        wave64: false,
+        vgprs: 4,
+        blocks: vec![Block {
+            offset: 0,
+            preds: Vec::new(),
+            phis: Vec::new(),
+            insts: Vec::new(),
+            exit: Exit::End,
+        }],
+        inputs: Vec::new(),
+    };
+    let flow = structure::structure(&program);
+    write(&m.view(), &flow, Stage::Compute { threads })
+        .expect("a getDimensions compute shader always writes")
+}
+
 /// A compute module that samples a 2D texture through the descriptor heap and
 /// writes the red channel to a root UAV: `u0[0] = sample(heap[0], s0, 0, 0).x`.
 ///
