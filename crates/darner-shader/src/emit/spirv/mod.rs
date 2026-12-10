@@ -1230,6 +1230,50 @@ pub fn texture_store_to_uav_compute(threads: [u32; 3]) -> Vec<u8> {
         .expect("a texture-store compute shader always writes")
 }
 
+/// A compute module that computes a fused multiply-add and writes it to a root
+/// UAV: `u0[0] = fma(1, 2, 3)`.
+///
+/// This proves `tertiary.f32(opcode, a, b, c)` lowers to `a*b + c` (SPIR-V has
+/// no core `OpFma`).
+pub fn tertiary_fma_to_uav_compute(threads: [u32; 3]) -> Vec<u8> {
+    use crate::emit::bitcode::{Attr, Module, Term};
+    use crate::emit::spirv::writer::{write, Stage};
+    use crate::ir::{Block, Exit, Program};
+
+    let mut s = crate::emit::shader::Shader::new(false);
+    let b = s.entry;
+    let a = s.m.f32(1.0f32.to_bits());
+    let bb = s.m.f32(2.0f32.to_bits());
+    let c = s.m.f32(3.0f32.to_bits());
+    let op46 = s.m.i8(46);
+    let _fma = s.op(
+        b,
+        "tertiary.f32",
+        Attr::ReadNone,
+        s.t.f32,
+        46,
+        &[op46, a, bb, c],
+    );
+    s.m.terminate(b, Term::Ret);
+
+    let m: Module = s.m;
+    let program = Program {
+        wave64: false,
+        vgprs: 4,
+        blocks: vec![Block {
+            offset: 0,
+            preds: Vec::new(),
+            phis: Vec::new(),
+            insts: Vec::new(),
+            exit: Exit::End,
+        }],
+        inputs: Vec::new(),
+    };
+    let flow = structure::structure(&program);
+    write(&m.view(), &flow, Stage::Compute { threads })
+        .expect("a tertiary-fma compute shader always writes")
+}
+
 /// The shared body of the three sample builders: sample heap slot 0 at (0, 0)
 /// with the given intrinsic (its own extra operands are the zero constants the
 /// gradient/level forms need), and store the red channel to `u0[0]`.

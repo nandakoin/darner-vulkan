@@ -1410,6 +1410,29 @@ fn emit_intrinsic(
             Ok(())
         }
 
+        // A three-operand float intrinsic: `tertiary.f32(opcode, a, b, c)`. The
+        // only one the emitter uses is DXIL `Fma` (46), a fused multiply-add.
+        // SPIR-V has no core `OpFma` (it is GLSL.std.450), so it is lowered to
+        // `a*b` then `+c`. Not fused, but a legal and correct rounding of the
+        // same expression; the extra rounding the title's console fused is the
+        // only difference, and the base project's D3D12 path made the same
+        // tradeoff.
+        "tertiary.f32" => {
+            let dxil = super::intrinsics::const_int(module, args[0])
+                .ok_or(Unwritable::Intrinsic)?;
+            // `ops[0]` is the DXIL opcode operand; the three floats follow.
+            let a = ops.get(1).copied().ok_or(Unwritable::Intrinsic)?;
+            let b = ops.get(2).copied().ok_or(Unwritable::Intrinsic)?;
+            let c = ops.get(3).copied().ok_or(Unwritable::Intrinsic)?;
+            if dxil != 46 {
+                return Err(Unwritable::Intrinsic);
+            }
+            let mul = ids.take();
+            w.result(op::F_MUL, _ty, mul, &[operand(a), operand(b)]);
+            w.result(op::F_ADD, _ty, _id, &[mul, operand(c)]);
+            Ok(())
+        }
+
         // A constant-buffer row load: `cbufferLoadLegacy.i32(handle, row)` reads
         // the 16-byte row `row` (4 dwords) from the user-data push-constant
         // block or a root CBV, and returns it as a 4-element struct.
@@ -2839,6 +2862,23 @@ mod tests {
         match validator.validate(&words, None) {
             Ok(()) => println!("spirv-val: the texture-store module is valid"),
             Err(e) => panic!("spirv-val rejected the texture-store module: {e}"),
+        }
+    }
+
+    /// The fma module is valid SPIR-V: `tertiary.f32` lowered to `OpFMul` +
+    /// `OpFAdd`.
+    #[test]
+    fn the_tertiary_fma_module_is_valid_spirv() {
+        let bytes = super::super::tertiary_fma_to_uav_compute([1, 1, 1]);
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let validator = spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_3));
+        use spirv_tools::val::Validator;
+        match validator.validate(&words, None) {
+            Ok(()) => println!("spirv-val: the tertiary-fma module is valid"),
+            Err(e) => panic!("spirv-val rejected the tertiary-fma module: {e}"),
         }
     }
 
