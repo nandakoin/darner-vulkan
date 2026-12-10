@@ -97,6 +97,8 @@ mod op {
     /// `OpImageSampleExplicitLod`: a sample at an explicit level. A compute
     /// stage has no derivatives, so it must use this with `Lod 0`.
     pub const IMAGE_SAMPLE_EXPLICIT_LOD: u32 = 88;
+    /// `OpImageGather`: four texels gathered around a coordinate.
+    pub const IMAGE_GATHER: u32 = 96;
     pub const DECORATE: u32 = 71;
     pub const MEMBER_DECORATE: u32 = 72;
     pub const VARIABLE: u32 = 59;
@@ -1170,14 +1172,17 @@ fn emit_intrinsic(
             Ok(())
         }
 
-        // A texture sample: `sample.f32(handle, sampler, coords…, clamp)`. The
-        // handle is a heap index resolved to an access chain into the sampled-
-        // image heap, so `operand(h)` is a pointer to a `COMBINED_IMAGE_SAMPLER`
-        // value; `OpLoad` reads it, and `OpImageSampleImplicitLod` samples it.
-        // The separate sampler operand `sh` is ignored: a combined descriptor
-        // carries its sampler. The result is a `ResRet` struct (four floats and
-        // an i32 status), built from the texel and a zero status.
-        "sample.f32" => {
+        // A texture sample. `sample.f32(handle, sampler, x, y, clamp)` is an
+        // implicit-LOD sample; in a compute stage there are no screen
+        // derivatives, so it is made at an explicit Lod 0. `sampleLevel.f32`
+        // carries its own level. `sampleGrad.f32` carries explicit gradients.
+        // The handle is a heap index resolved to an access chain into the
+        // sampled-image heap; `operand(h)` is a pointer to a
+        // `COMBINED_IMAGE_SAMPLER` value, so it is loaded first. The separate
+        // sampler operand `sh` is ignored: a combined descriptor carries its
+        // sampler. The texel is unpacked into the `ResRet` struct (four floats
+        // and a zero status).
+        "sample.f32" | "sampleLevel.f32" | "sampleGrad.f32" => {
             let h = ops.first().copied().ok_or(Unwritable::Intrinsic)?;
             let (dim, _arrayed) = res.image_dim.ok_or(Unwritable::Intrinsic)?;
             let sampled_ty = res.sampled_ty.ok_or(Unwritable::Intrinsic)?;
@@ -1197,13 +1202,79 @@ fn emit_intrinsic(
             // Load the combined image-sampler value the chain points at.
             let si = ids.take();
             w.result(op::LOAD, sampled_ty, si, &[operand(h)]);
-            // A compute stage has no screen derivatives, so the sample is made
-            // at an explicit level 0 (`Lod`, the `ImageOperands` bit 0x2). The
-            // texel result is a `vec4`.
-            let lod = res.f32_zero.ok_or(Unwritable::Intrinsic)?;
+            // The `ImageOperands` that follow the coordinate, by intrinsic:
+            // `Lod` (0x2) for `sample` (Lod 0) and `sampleLevel` (its level),
+            // `Grad` (0x4) with two gradient vectors for `sampleGrad`.
             let texel = ids.take();
-            w.result(op::IMAGE_SAMPLE_EXPLICIT_LOD, v4, texel, &[si, coord, 2, lod]);
+            match name {
+                "sample.f32" => {
+                    let lod = res.f32_zero.ok_or(Unwritable::Intrinsic)?;
+                    w.result(op::IMAGE_SAMPLE_EXPLICIT_LOD, v4, texel, &[si, coord, 2, lod]);
+                }
+                "sampleLevel.f32" => {
+                    // sampleLevel(h, sh, x, y, level, clamp): the level is ops[4].
+                    let lod = ops.get(4).copied().ok_or(Unwritable::Intrinsic)?;
+                    w.result(op::IMAGE_SAMPLE_EXPLICIT_LOD, v4, texel, &[si, coord, 2, operand(lod)]);
+                }
+                _ => {
+                    // sampleGrad(h, sh, x, y, dx0, dx1, dy0, dy1, clamp): the
+                    // gradient vectors are (dx0, dx1) and (dy0, dy1) at ops[4..8].
+                    let gx = ops.get(4).copied().ok_or(Unwritable::Intrinsic)?;
+                    let gx1 = ops.get(5).copied().ok_or(Unwritable::Intrinsic)?;
+                    let gy = ops.get(6).copied().ok_or(Unwritable::Intrinsic)?;
+                    let gy1 = ops.get(7).copied().ok_or(Unwritable::Intrinsic)?;
+                    let dx = ids.take();
+                    w.result(op::COMPOSITE_CONSTRUCT, v2, dx, &[operand(gx), operand(gx1)]);
+                    let dy = ids.take();
+                    w.result(op::COMPOSITE_CONSTRUCT, v2, dy, &[operand(gy), operand(gy1)]);
+                    w.result(op::IMAGE_SAMPLE_EXPLICIT_LOD, v4, texel, &[si, coord, 4, dx, dy]);
+                }
+            }
             // Unpack the texel into the four float fields of the result struct.
+            let mut fields = Vec::with_capacity(5);
+            for comp in 0..4u32 {
+                let f = ids.take();
+                w.result(op::COMPOSITE_EXTRACT, f32_ty, f, &[texel, comp]);
+                fields.push(f);
+            }
+            fields.push(zero_i32);
+            w.result(op::COMPOSITE_CONSTRUCT, _ty, _id, &fields);
+            Ok(())
+        }
+
+        // A gather: `textureGather.f32(handle, sampler, x, y, component)` reads
+        // four texels around the coordinate and returns them as a `ResRet`
+        // struct. It is `OpImageGather` with a `Lod 0` operand (a compute stage
+        // needs an explicit level). The texel components become the struct's
+        // four floats.
+        "textureGather.f32" => {
+            let h = ops.first().copied().ok_or(Unwritable::Intrinsic)?;
+            let (dim, _arrayed) = res.image_dim.ok_or(Unwritable::Intrinsic)?;
+            let sampled_ty = res.sampled_ty.ok_or(Unwritable::Intrinsic)?;
+            let v4 = res.f32_vec4.ok_or(Unwritable::Intrinsic)?;
+            let v2 = res.f32_vec2.ok_or(Unwritable::Intrinsic)?;
+            let f32_ty = res.f32_ty.ok_or(Unwritable::Intrinsic)?;
+            let zero_i32 = res.zero.ok_or(Unwritable::Intrinsic)?;
+            if dim != 1 {
+                return Err(Unwritable::Unsupported("a gather of a non-2D image"));
+            }
+            let cx = ops.get(2).copied().ok_or(Unwritable::Intrinsic)?;
+            let cy = ops.get(3).copied().ok_or(Unwritable::Intrinsic)?;
+            let component = ops.get(4).copied().ok_or(Unwritable::Intrinsic)?;
+            let coord = ids.take();
+            w.result(op::COMPOSITE_CONSTRUCT, v2, coord, &[operand(cx), operand(cy)]);
+            let si = ids.take();
+            w.result(op::LOAD, sampled_ty, si, &[operand(h)]);
+            // `OpImageGather` takes no image operands (the validator refuses
+            // `Lod` on it: it is not an explicit-LOD opcode). The four gathered
+            // texels come back as a `vec4`.
+            let texel = ids.take();
+            w.result(
+                op::IMAGE_GATHER,
+                v4,
+                texel,
+                &[si, coord, operand(component)],
+            );
             let mut fields = Vec::with_capacity(5);
             for comp in 0..4u32 {
                 let f = ids.take();
@@ -1850,7 +1921,7 @@ mod tests {
 
     /// The sample module (2D texture → UAV) is valid SPIR-V: the image heap is
     /// a `COMBINED_IMAGE_SAMPLER` array and the sample is an
-    /// `OpImageSampleImplicitLod`.
+    /// `OpImageSampleExplicitLod` at Lod 0.
     #[test]
     fn the_sample_module_is_valid_spirv() {
         let bytes = super::super::sample_to_uav_compute([1, 1, 1]);
@@ -1863,6 +1934,56 @@ mod tests {
         match validator.validate(&words, None) {
             Ok(()) => println!("spirv-val: the sample module is valid"),
             Err(e) => panic!("spirv-val rejected the sample module: {e}"),
+        }
+    }
+
+    /// The `sampleLevel` module is valid SPIR-V: `OpImageSampleExplicitLod`
+    /// with a `Lod` operand.
+    #[test]
+    fn the_sample_level_module_is_valid_spirv() {
+        let bytes = super::super::sample_level_to_uav_compute([1, 1, 1]);
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let validator = spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_3));
+        use spirv_tools::val::Validator;
+        match validator.validate(&words, None) {
+            Ok(()) => println!("spirv-val: the sampleLevel module is valid"),
+            Err(e) => panic!("spirv-val rejected the sampleLevel module: {e}"),
+        }
+    }
+
+    /// The `sampleGrad` module is valid SPIR-V: `OpImageSampleExplicitLod`
+    /// with a `Grad` operand.
+    #[test]
+    fn the_sample_grad_module_is_valid_spirv() {
+        let bytes = super::super::sample_grad_to_uav_compute([1, 1, 1]);
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let validator = spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_3));
+        use spirv_tools::val::Validator;
+        match validator.validate(&words, None) {
+            Ok(()) => println!("spirv-val: the sampleGrad module is valid"),
+            Err(e) => panic!("spirv-val rejected the sampleGrad module: {e}"),
+        }
+    }
+
+    /// The gather module is valid SPIR-V: `OpImageGather` with a `Lod` operand.
+    #[test]
+    fn the_gather_module_is_valid_spirv() {
+        let bytes = super::super::gather_to_uav_compute([1, 1, 1]);
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let validator = spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_3));
+        use spirv_tools::val::Validator;
+        match validator.validate(&words, None) {
+            Ok(()) => println!("spirv-val: the gather module is valid"),
+            Err(e) => panic!("spirv-val rejected the gather module: {e}"),
         }
     }
 

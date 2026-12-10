@@ -446,6 +446,91 @@ pub fn atomic_compare_exchange_compute(threads: [u32; 3]) -> Vec<u8> {
 /// the lowering: a combined descriptor carries its sampler). The result proves
 /// the texel actually reaches the UAV.
 pub fn sample_to_uav_compute(threads: [u32; 3]) -> Vec<u8> {
+    sample_variant_compute(threads, "sample.f32")
+}
+
+/// A compute module that samples a 2D texture at an explicit level and writes
+/// the red channel to a root UAV: `u0[0] = sampleLevel(heap[0], s0, 0, 0, 1).x`.
+///
+/// This proves `sampleLevel.f32` lowers to `OpImageSampleExplicitLod` with a
+/// `Lod` operand (level 1) rather than the fixed Lod 0 of `sample`.
+pub fn sample_level_to_uav_compute(threads: [u32; 3]) -> Vec<u8> {
+    sample_variant_compute(threads, "sampleLevel.f32")
+}
+
+/// A compute module that samples a 2D texture with explicit gradients and
+/// writes the red channel to a root UAV:
+/// `u0[0] = sampleGrad(heap[0], s0, 0, 0, 0, 0, 0, 0).x`.
+///
+/// This proves `sampleGrad.f32` lowers to `OpImageSampleExplicitLod` with a
+/// `Grad` operand (two gradient vectors).
+pub fn sample_grad_to_uav_compute(threads: [u32; 3]) -> Vec<u8> {
+    sample_variant_compute(threads, "sampleGrad.f32")
+}
+
+/// A compute module that gathers four texels of a 2D texture and writes one
+/// component to a root UAV: `u0[0] = textureGather(heap[0], s0, 0, 0, 0).x`.
+///
+/// This proves `textureGather.f32` lowers to `OpImageGather` with a `Lod 0`
+/// operand (a compute stage needs an explicit level).
+pub fn gather_to_uav_compute(threads: [u32; 3]) -> Vec<u8> {
+    use crate::emit::bitcode::{Attr, Cast, Module, Term};
+    use crate::emit::spirv::writer::{write, Stage};
+    use crate::ir::{Block, Exit, Program};
+
+    let mut s = crate::emit::shader::Shader::new(false);
+    let b = s.entry;
+    let zero = s.m.i32(0);
+    let image = s.heap_handle(b, zero, false, false, (2, 0));
+    let sampler = s.heap_handle(b, zero, true, false, (14, 0));
+    let uav = s.root_uav_handle(0);
+    let u = s.m.f32(0.0f32.to_bits());
+    // textureGather(h, s, x, y, component): component 0 (the red channel).
+    let gathered = s.op(
+        b,
+        "textureGather.f32",
+        Attr::ReadOnly,
+        s.t.res_ret,
+        73,
+        &[image, sampler, u, u, zero],
+    );
+    let red = s.m.extract(b, gathered, 0);
+    let bits = s.m.cast(b, Cast::Bitcast, red, s.t.i32);
+    let undef2 = s.m.undef(s.t.i32);
+    let all = s.m.i8(3);
+    let align = s.m.i32(4);
+    s.op(
+        b,
+        "rawBufferStore.i32",
+        Attr::NoUnwind,
+        s.t.void,
+        140,
+        &[uav, zero, undef2, bits, bits, bits, bits, all, align],
+    );
+    s.m.terminate(b, Term::Ret);
+
+    let m: Module = s.m;
+    let program = Program {
+        wave64: false,
+        vgprs: 4,
+        blocks: vec![Block {
+            offset: 0,
+            preds: Vec::new(),
+            phis: Vec::new(),
+            insts: Vec::new(),
+            exit: Exit::End,
+        }],
+        inputs: Vec::new(),
+    };
+    let flow = structure::structure(&program);
+    write(&m.view(), &flow, Stage::Compute { threads })
+        .expect("a gathering compute shader always writes")
+}
+
+/// The shared body of the three sample builders: sample heap slot 0 at (0, 0)
+/// with the given intrinsic (its own extra operands are the zero constants the
+/// gradient/level forms need), and store the red channel to `u0[0]`.
+fn sample_variant_compute(threads: [u32; 3], intrinsic: &'static str) -> Vec<u8> {
     use crate::emit::bitcode::{Attr, Cast, Module, Term};
     use crate::emit::spirv::writer::{write, Stage};
     use crate::ir::{Block, Exit, Program};
@@ -461,15 +546,33 @@ pub fn sample_to_uav_compute(threads: [u32; 3]) -> Vec<u8> {
     let uav = s.root_uav_handle(0);
     let u = s.m.f32(0.0f32.to_bits());
     let v = s.m.f32(0.0f32.to_bits());
-    // sample.f32(handle, sampler, x, y, clamp).
-    let sampled = s.op(
-        b,
-        "sample.f32",
-        Attr::ReadOnly,
-        s.t.res_ret,
-        60,
-        &[image, sampler, u, v, u],
-    );
+    // The intrinsic's operands: coordinates (0, 0) then its own extras. The
+    // gradient and level forms take zero-valued floats for their gradient
+    // vectors / level, which is a valid, deterministic sample.
+    let opcode = match intrinsic {
+        "sample.f32" => 60,
+        "sampleLevel.f32" => 62,
+        "sampleGrad.f32" => 63,
+        _ => unreachable!("only the sample variants"),
+    };
+    let mut args = vec![image, sampler, u, v];
+    match intrinsic {
+        // sample(h, s, x, y, clamp).
+        "sample.f32" => args.push(u),
+        // sampleLevel(h, s, x, y, level, clamp).
+        "sampleLevel.f32" => {
+            args.push(u);
+            args.push(u);
+        }
+        // sampleGrad(h, s, x, y, dx0, dx1, dy0, dy1, clamp).
+        "sampleGrad.f32" => {
+            for _ in 0..5 {
+                args.push(u);
+            }
+        }
+        _ => unreachable!(),
+    }
+    let sampled = s.op(b, intrinsic, Attr::ReadOnly, s.t.res_ret, opcode, &args);
     let red = s.m.extract(b, sampled, 0);
     let bits = s.m.cast(b, Cast::Bitcast, red, s.t.i32);
     let undef2 = s.m.undef(s.t.i32);
