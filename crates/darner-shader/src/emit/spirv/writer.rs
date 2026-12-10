@@ -124,6 +124,8 @@ mod op {
     /// `OpGroupNonUniformQuadBroadcast`: lane `index` of this lane's quad (a
     /// `quadReadLaneAt`).
     pub const GROUP_NON_UNIFORM_QUAD_BROADCAST: u32 = 365;
+    /// `OpGroupNonUniformQuadSwap`: a quad exchange across x/y/diagonal.
+    pub const GROUP_NON_UNIFORM_QUAD_SWAP: u32 = 366;
     /// `OpGroupNonUniformIAdd`: a wave-wide integer sum (a `Reduce` group op).
     pub const GROUP_NON_UNIFORM_IADD: u32 = 349;
     /// `OpGroupNonUniformFAdd`: a wave-wide float sum.
@@ -677,6 +679,9 @@ pub(crate) fn write(
             if name.starts_with("quadReadLaneAt") {
                 wave_quad = true;
             }
+            if name.starts_with("quadOp") {
+                wave_quad = true;
+            }
             if name.starts_with("waveActiveOp") || name.starts_with("waveActiveBit") {
                 wave_arith = true;
             }
@@ -922,6 +927,18 @@ pub(crate) fn write(
         let scope = ids.take();
         w.result(op::CONSTANT, i32_ty, scope, &[SCOPE_SUBGROUP]);
         res.wave_scope = Some(scope);
+    }
+    // A `quadOp` swap takes its direction as a constant id (0 across x, 1 across
+    // y, 2 the diagonal). Declared here, in the type section, only when a quad op
+    // is used: a constant cannot appear in a function body.
+    if wave_quad {
+        let mut dirs = [0u32; 3];
+        for (value, slot) in dirs.iter_mut().enumerate() {
+            let id = ids.take();
+            w.result(op::CONSTANT, i32_ty, id, &[value as u32]);
+            *slot = id;
+        }
+        res.quad_swap_consts = Some(dirs);
     }
     // A `waveActiveBallot` yields a `uvec4` (four unsigned lane masks). The
     // lowering reads it as the `dx.types.fouri32` struct, whose members are the
@@ -1926,6 +1943,26 @@ fn emit_intrinsic(
             );
             Ok(())
         }
+        // `quadOp.i32(x, dir)` is a quad exchange: `dir` 0 reads across x, 1
+        // across y, 2 the diagonal (`OpGroupNonUniformQuadSwap`'s directions).
+        // The direction is a constant id, pre-declared in the type section.
+        "quadOp.i32" => {
+            let scope = res.wave_scope.ok_or(Unwritable::Intrinsic)?;
+            let value = ops.first().copied().ok_or(Unwritable::Intrinsic)?;
+            let dir = ops
+                .get(1)
+                .and_then(|&v| super::intrinsics::const_int(module, v))
+                .ok_or(Unwritable::Intrinsic)?;
+            let consts = res.quad_swap_consts.ok_or(Unwritable::Intrinsic)?;
+            let d = *consts.get(dir as usize).ok_or(Unwritable::Intrinsic)?;
+            w.result(
+                op::GROUP_NON_UNIFORM_QUAD_SWAP,
+                _ty,
+                _id,
+                &[scope, operand(value), d],
+            );
+            Ok(())
+        }
         "waveReadLaneAt.i32" => {
             let scope = res.wave_scope.ok_or(Unwritable::Intrinsic)?;
             let value = ops.first().copied().ok_or(Unwritable::Intrinsic)?;
@@ -2330,6 +2367,9 @@ struct Res {
     /// The `BuiltIn LocalInvocationId` input variable (`threadIdInGroup.i32`,
     /// and the basis of `flattenedThreadIdInGroup.i32`).
     local_var: Option<Id>,
+    /// The three direction constants (0 across x, 1 across y, 2 the diagonal) an
+    /// `OpGroupNonUniformQuadSwap` takes as its direction operand.
+    quad_swap_consts: Option<[Id; 3]>,
     /// The workgroup size (`OpExecutionMode LocalSize`), needed to flatten
     /// `LocalInvocationId` for `flattenedThreadIdInGroup.i32`.
     local_size: [u32; 3],
@@ -3205,6 +3245,23 @@ mod tests {
         match validator.validate(&words, None) {
             Ok(()) => println!("spirv-val: the unary-bits module is valid"),
             Err(e) => panic!("spirv-val rejected the unary-bits module: {e}"),
+        }
+    }
+
+    /// The quad-swap module is valid SPIR-V: `quadOp.i32` ->
+    /// `OpGroupNonUniformQuadSwap` at `Subgroup` scope with a direction constant.
+    #[test]
+    fn the_quad_swap_module_is_valid_spirv() {
+        let bytes = super::super::quad_swap_to_uav_compute([1, 1, 1]);
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let validator = spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_3));
+        use spirv_tools::val::Validator;
+        match validator.validate(&words, None) {
+            Ok(()) => println!("spirv-val: the quad-swap module is valid"),
+            Err(e) => panic!("spirv-val rejected the quad-swap module: {e}"),
         }
     }
 
