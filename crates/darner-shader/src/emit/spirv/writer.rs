@@ -50,8 +50,6 @@
 //! well as back (`OpPhi` names a value in a block not yet written, and a type
 //! names a type declared later). The bound in the header is the next free id.
 
-use std::collections::HashMap;
-
 use crate::emit::bitcode::{Bin, Cast, Const, Op, Term, Ty, TypeDef, V};
 use super::structure::{Flow, Node, Refusal};
 

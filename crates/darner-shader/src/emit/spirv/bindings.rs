@@ -97,16 +97,6 @@ impl Bindings {
     }
 }
 
-/// The SPIR-V storage class for a handle.
-pub(crate) fn storage_class(handle: Handle) -> u32 {
-    match handle {
-        Handle::UserData => 9,             // PushConstant
-        Handle::RootCbv(_) => 2,           // Uniform
-        Handle::RootSrv(_) | Handle::RootUav(_) => 12, // StorageBuffer
-        Handle::Unknown(_) => 2,
-    }
-}
-
 /// The set and binding a handle becomes, or `None` for push constants (which
 /// have no set or binding).
 pub(crate) fn set_binding(handle: Handle) -> Option<(u32, u32)> {

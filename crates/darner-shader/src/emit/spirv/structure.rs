@@ -50,8 +50,6 @@
 //! Everything here is a pure function of the `Program` and needs no GPU, which
 //! is why it is written and tested before the SPIR-V writer itself.
 
-use std::collections::HashMap;
-
 use crate::ir::{Block, Exit, Program};
 
 /// What a block needs beyond its instructions and its exit.
@@ -314,7 +312,11 @@ struct Analysis {
     /// Immediate post-dominator over the reverse CFG rooted at a virtual exit;
     /// `usize::MAX` when a block reaches no common join.
     ipdom: Vec<usize>,
-    /// Children of each block in the dominator tree.
+    /// Children of each block in the dominator tree. Not read yet: the merge
+    /// selection uses `idom`/`ipdom` directly. Kept because the tree is the
+    /// natural structure for the next pass (loop nesting) and building it here
+    /// costs one linear sweep.
+    #[allow(dead_code)]
     children: Vec<Vec<usize>>,
 }
 
@@ -340,7 +342,7 @@ impl Analysis {
             }
         }
 
-        let ipdom = post_dominators(n, &succs, &preds);
+        let ipdom = post_dominators(n, &succs);
 
         Analysis {
             rpo,
@@ -633,7 +635,7 @@ fn dominators(n: usize, rpo: &[usize], preds: &[Vec<usize>]) -> Vec<usize> {
 /// The virtual exit is index `n`. A block that reaches no common join keeps
 /// `usize::MAX`, which [`Analysis::nearest_common_postdominator`] reads as "no
 /// merge".
-fn post_dominators(n: usize, succs: &[Vec<usize>], preds: &[Vec<usize>]) -> Vec<usize> {
+fn post_dominators(n: usize, succs: &[Vec<usize>]) -> Vec<usize> {
     // The reverse CFG: `n` (the exit) has every block with no successor as a
     // successor, and each real edge `a -> b` becomes `b -> a`.
     let exit = n;
@@ -682,6 +684,7 @@ fn post_dominators(n: usize, succs: &[Vec<usize>], preds: &[Vec<usize>]) -> Vec<
 mod tests {
     use super::*;
     use crate::ir::{Block, Exit, Phi, Program};
+    use std::collections::HashMap;
 
     /// A block with no instructions: this pass only reads `exit` and `preds`.
     fn block(exit: Exit) -> Block {
