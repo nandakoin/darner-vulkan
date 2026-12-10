@@ -144,8 +144,10 @@ const SWEEP_FRAMES: u64 = 4;
 /// nothing for a long time has no frames to end one).
 const FRAMED_MOST: usize = 1 << 15;
 /// Changes of host copies kept for those that ask what was told since a
-/// count ([`met_since`], [`changes_in`]).
-const LOG: usize = 65536;
+/// count ([`met_since`], [`changes_in`]). Raised 65536 -> 262144 (v10
+/// S2.13 #4910): an ADS-aim style burst of descriptor changes between two
+/// queries overflowed the log at 2^16 (a ~100 ms frame); 2^18 absorbs it.
+const LOG: usize = 262144;
 const BUFFER: u32 = 1;
 
 /// On lines of memory of its own (64 bytes each): what recording threads
