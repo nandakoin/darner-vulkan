@@ -412,6 +412,10 @@ pub(crate) enum Unwritable {
     /// each has to be lowered to a Vulkan operation by name, and that mapping
     /// is not written yet.
     Intrinsic,
+    /// The writer panicked on this module. Caught at the sink boundary
+    /// (`spirv::translate_module`) so a bug here can never unwind through the
+    /// shared `emit()` and take the DXIL path down with it.
+    Internal(&'static str),
 }
 
 /// Which shader stage `main` runs as, for the entry point.
@@ -3585,6 +3589,25 @@ mod tests {
         match validator.validate(&words, None) {
             Ok(()) => println!("spirv-val: the i64-atomic module is valid"),
             Err(e) => panic!("spirv-val rejected the i64-atomic module: {e}"),
+        }
+    }
+
+    /// `translate_module` runs on a **multi-block** module + program (a real
+    /// branch, join and structurer pass) and yields valid SPIR-V — the shape the
+    /// single-block fixtures never reached.
+    #[test]
+    fn a_diamond_control_flow_module_translates_and_validates() {
+        let bytes = super::super::diamond_control_flow_compute([1, 1, 1]);
+        assert!(!bytes.is_empty(), "translate_module returned no SPIR-V");
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let validator = spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_3));
+        use spirv_tools::val::Validator;
+        match validator.validate(&words, None) {
+            Ok(()) => println!("spirv-val: the diamond control-flow module is valid"),
+            Err(e) => panic!("spirv-val rejected the diamond control-flow module: {e}"),
         }
     }
 

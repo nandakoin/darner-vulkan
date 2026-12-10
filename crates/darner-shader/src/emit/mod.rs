@@ -299,6 +299,11 @@ pub struct HostShader {
     /// lie in place of a view ([`BYTES_IN_HEAP`]): the program makes only
     /// raw handles of it, which take the dword either way, or none.
     pub slot_views: Vec<(u8, u32)>,
+    /// The shader's SPIR-V, written by the `vulkan` sink from the same module
+    /// the DXIL was written from. Empty when the `vulkan` feature is off, or
+    /// when the sink could not translate the module (a refusal the SPIR-V
+    /// writer reports). The D3D12 path never reads it.
+    pub spirv: Vec<u8>,
 }
 
 /// The entry of [`HostShader::slot_views`] that stands for every entry of
@@ -399,6 +404,7 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
         lds_meetings: [0; 2],
+        spirv: Vec::new(),
     })
 }
 
@@ -987,6 +993,34 @@ fn emit_program(
     };
     let l = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || lower::lower(&parts))?;
     let wave_size = l.wave_size;
+    // The Vulkan sink: write SPIR-V from the same module the DXIL came from.
+    // Best-effort — a module the writer cannot yet express leaves this empty and
+    // the D3D12 path is unaffected.
+    #[cfg(feature = "vulkan")]
+    let spirv = {
+        let stage = match native.stage {
+            HwStage::Cs => match &native.io {
+                crate::native::StageIo::Cs(cs) => Some(spirv::writer::Stage::Compute {
+                    threads: cs.threads,
+                }),
+                _ => None,
+            },
+            HwStage::Vs => Some(spirv::writer::Stage::Vertex),
+            HwStage::Ps => Some(spirv::writer::Stage::Fragment),
+            // The writer has no stage for the hull/mesh family (Ls/Hs/Es/Gs/Ms)
+            // yet; those stay on the DXIL path — the sink is best-effort.
+            _ => None,
+        };
+        match stage {
+            Some(stage) => match spirv::translate_module(&l.module, p, stage) {
+                Ok(bytes) => bytes,
+                Err(_why) => Vec::new(),
+            },
+            None => Vec::new(),
+        }
+    };
+    #[cfg(not(feature = "vulkan"))]
+    let spirv = Vec::new();
     let shader = HostShader {
         stage: native.stage,
         dxil: l.dxil,
@@ -1013,6 +1047,7 @@ fn emit_program(
         lds_meetings: l.lds_meetings,
         constant_reads: l.constant_reads,
         slot_views: l.slot_views,
+        spirv,
     };
     Ok((shader, wave_size))
 }

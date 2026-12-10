@@ -74,6 +74,121 @@ pub fn empty_compute(threads: [u32; 3]) -> Vec<u8> {
         .expect("an empty compute shader always writes")
 }
 
+/// Translates a **real** lowered shader to SPIR-V: the module the DXIL sink was
+/// given (`lower::Lowered::module`), structured by the same program's CFG.
+///
+/// This is the `vulkan` sink's entry. It is best-effort by design: a module the
+/// writer cannot yet express (an intrinsic with no arm, a CFG the structurer
+/// refuses) returns `Err`, and the caller leaves `HostShader::spirv` empty
+/// rather than failing the shader — the D3D12 path must never depend on this.
+///
+/// `program` is the IR program the module was lowered from (the same one the
+/// lowering structured); `stage` says how the entry point runs.
+///
+/// # Panic safety
+///
+/// The writer's helpers have a few internal `expect`/`unwrap`s (a block's
+/// terminator, the structurer's work stack). On a real game program an
+/// invariant break there must not unwind through the shared `emit()` and take
+/// the DXIL path down with it — D3D12 is the path holding the game today. So the
+/// whole translation runs under [`std::panic::catch_unwind`], and a panic
+/// becomes [`writer::Unwritable::Internal`]: the caller leaves the SPIR-V empty
+/// and the shader still gets its DXIL.
+pub(crate) fn translate_module(
+    module: &crate::emit::bitcode::Module,
+    program: &crate::ir::Program,
+    stage: writer::Stage,
+) -> Result<Vec<u8>, writer::Unwritable> {
+    let run = std::panic::AssertUnwindSafe(|| {
+        let flow = structure::structure(program);
+        writer::write(&module.view(), &flow, stage)
+    });
+    match std::panic::catch_unwind(run) {
+        Ok(result) => result,
+        Err(_) => Err(writer::Unwritable::Internal("the SPIR-V writer panicked")),
+    }
+}
+
+/// Builds a **multi-block** module and the matching `ir::Program`, then runs
+/// `translate_module` on them — the one shape the fixtures never exercised: a
+/// real branch, a join, and a phi, the structurer's actual work.
+///
+/// A diamond: entry branches on `threadIdx.x < 1` to two arms, each storing a
+/// different constant to `u0[0]`, both joining at a block that returns. This is
+/// the "real lowered CFG" `MSG-...-1550` names as the untested residue, minus
+/// the lowering itself (which needs a container). The module is built through
+/// the same `shader::Shader` front end a real shader uses.
+pub(crate) fn diamond_control_flow_compute(threads: [u32; 3]) -> Vec<u8> {
+    use crate::emit::bitcode::{Attr, Module, Term};
+    use crate::emit::spirv::writer::Stage;
+    use crate::ir::{Block, Exit, Phi, Program};
+
+    let mut s = crate::emit::shader::Shader::new(false);
+    let entry = s.entry;
+    // Allocate the blocks and constants first (each borrows the module mutably).
+    let a = s.m.new_block();
+    let b = s.m.new_block();
+    let join = s.m.new_block();
+    let zero_c = s.m.i32(0);
+    let one = s.m.i32(1);
+    // entry: cond = threadIdx.x < 1; cond-branch to arm A or arm B.
+    let lane = s.op(entry, "threadIdInGroup.i32", Attr::ReadNone, s.t.i32, 95, &[zero_c]);
+    let cond = s.m.cmp(entry, crate::emit::bitcode::pred::SLT, lane, one);
+    s.m.terminate(entry, Term::CondBr(cond, a, b));
+    // Both arms store a constant to u0[0] and branch to the join.
+    let uav = s.root_uav_handle(0);
+    let zero = s.m.i32(0);
+    let undef = s.m.undef(s.t.i32);
+    let all = s.m.i8(3);
+    let align = s.m.i32(4);
+    let va = s.m.i32(10);
+    let vb = s.m.i32(20);
+    for (blk, val) in [(a, va), (b, vb)] {
+        s.op(
+            blk,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            s.t.void,
+            140,
+            &[uav, zero, undef, val, val, val, val, all, align],
+        );
+        s.m.terminate(blk, Term::Br(join));
+    }
+    s.m.terminate(join, Term::Ret);
+
+    // The matching IR program: same diamond, predecessors linked from the exits.
+    let mk = |exit: Exit| Block {
+        offset: 0,
+        preds: Vec::new(),
+        phis: Vec::<Phi>::new(),
+        insts: Vec::new(),
+        exit,
+    };
+    let mut blocks = vec![
+        mk(Exit::Branch { taken: 1, not_taken: 2 }),
+        mk(Exit::Jump(3)),
+        mk(Exit::Jump(3)),
+        mk(Exit::End),
+    ];
+    for i in 0..blocks.len() {
+        let succs = blocks[i].exit.successors();
+        for succ in succs {
+            blocks[succ].preds.push(i);
+        }
+    }
+    let program = Program {
+        wave64: false,
+        vgprs: 4,
+        blocks,
+        inputs: Vec::new(),
+    };
+
+    let m: Module = s.m;
+    translate_module(&m, &program, Stage::Compute { threads })
+        .expect("a diamond control-flow compute shader always translates")
+}
+
+
 /// A compute module that only *declares* a root UAV (`u0 space1`) and returns.
 ///
 /// This bisects the resource interface: if the pipeline compiler accepts it, the

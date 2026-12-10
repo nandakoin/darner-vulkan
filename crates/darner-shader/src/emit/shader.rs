@@ -744,7 +744,15 @@ impl Shader {
     }
 
     /// The finished container.
-    pub fn finish(mut self) -> Vec<u8> {
+    pub fn finish(self) -> Vec<u8> {
+        self.finish_with_module().0
+    }
+
+    /// The finished container, together with the `bitcode::Module` it was
+    /// written from -- after the optimisation passes and `single_latches`, the
+    /// same module `dxil-spirv` consumes in production. The SPIR-V sink reads
+    /// this module rather than re-running the lowering.
+    pub fn finish_with_module(mut self) -> (Vec<u8>, Module) {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
         // The clean-up, before anything is declared about the code: a
@@ -1089,6 +1097,10 @@ impl Shader {
         // the module as the lowering made it, once every loop has one latch.
         self.m.single_latches();
         let bitcode = self.m.write();
+        // The module is complete here (after `single_latches`, before only DXIL
+        // container framing). Hand a copy to the caller so the SPIR-V sink reads
+        // the same module the DXIL was written from, rather than re-lowering.
+        let module = self.m.clone();
         let mut dxil = Vec::with_capacity(24 + bitcode.len());
         dxil.extend((kind << 16 | 0x66).to_le_bytes());
         dxil.extend((((24 + bitcode.len()) / 4) as u32).to_le_bytes());
@@ -1166,7 +1178,7 @@ impl Shader {
             parts.push((b"PSG1", &psg1));
         }
         parts.extend([(b"PSV0", &psv0[..]), (b"HASH", &hash), (b"DXIL", &dxil)]);
-        container::build(&parts)
+        (container::build(&parts), module)
     }
 
     /// The user-data buffer's annotation carries its size, known only now.

@@ -58,6 +58,10 @@ enum Val {
 
 pub(crate) struct Lowered {
     pub dxil: Vec<u8>,
+    /// The module the DXIL was written from, for the SPIR-V sink (`vulkan`
+    /// feature). Present so the emitter does not re-run the lowering to reach
+    /// the SPIR-V side. Unused by the D3D12 path.
+    pub module: super::bitcode::Module,
     /// Bit n: immediate sampler n is used for comparisons.
     pub cmp_samplers: u64,
     pub root_cbvs: Vec<u8>,
@@ -3625,9 +3629,9 @@ impl<'a> Lower<'a> {
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
-        let dxil = {
+        let (dxil, module) = {
             let _zone = darner_tracy::zone!("shader: write DXIL");
-            self.s.finish()
+            self.s.finish_with_module()
         };
         Ok(Lowered {
             wave_size,
@@ -3641,6 +3645,7 @@ impl<'a> Lower<'a> {
             constant_reads: self.constant_reads.iter().map(|(&(slot, dword), &(end, computed))| (slot, dword, end, computed)).collect(),
             slot_views: std::mem::take(&mut self.slot_entries).into_iter().collect(),
             dxil,
+            module,
             user_data,
             samplers: self.samplers,
         })
