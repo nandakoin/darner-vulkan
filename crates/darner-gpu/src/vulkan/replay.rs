@@ -1171,10 +1171,22 @@ fn expand_rects_guest(runtime: &Runtime, state: &ReplayState) -> Option<vk::Buff
 /// Texture views go through [`fill_heap_images`], samplers through
 /// [`fill_sampler_heap`] (both stage 3b). Stops after 64
 /// consecutive non-buffer records or 8192 slots.
-fn fill_heap_buffers(runtime: &Runtime, set: vk::DescriptorSet, heap: u64) {
+/// Slots one execute's heap fills actually wrote, per set-2 binding
+/// kind. The list fill gates on these: a guest slot whose descriptor
+/// was never written must read as the null slot, never as a wild
+/// index into unwritten (partially-bound) descriptor memory — the
+/// b1e3635 purple-transition hang with live list contents.
+#[derive(Default)]
+struct HeapWritten {
+    buffers: std::collections::HashSet<u32>,
+    sampled: std::collections::HashSet<u32>,
+    storage: std::collections::HashSet<u32>,
+}
+
+fn fill_heap_buffers(runtime: &Runtime, set: vk::DescriptorSet, heap: u64) -> Vec<u32> {
     // Recorded heaps are heap OBJECT pointers; fills scan memory.
     let Some(heap) = crate::descriptor::start_of(heap) else {
-        return;
+        return Vec::new();
     };
     fn flush(runtime: &Runtime, set: vk::DescriptorSet, start: u32, run: &[(vk::Buffer, u64, u64)]) {
         if !run.is_empty() {
@@ -1193,6 +1205,7 @@ fn fill_heap_buffers(runtime: &Runtime, set: vk::DescriptorSet, heap: u64) {
     let mut consecutive_none = 0u32;
     let mut written = 0u32;
     let mut skipped = 0u32;
+    let mut slots: Vec<u32> = Vec::new();
     for i in 0..8192u32 {
         let resolved = guest_desc_words(heap + i as u64 * 32)
             .and_then(crate::descriptor::view_from)
@@ -1203,6 +1216,7 @@ fn fill_heap_buffers(runtime: &Runtime, set: vk::DescriptorSet, heap: u64) {
             Some((buf, len)) => {
                 consecutive_none = 0;
                 written += 1;
+                slots.push(i);
                 if run.is_empty() {
                     run_start = i;
                 } else if i != run_start + run.len() as u32 {
@@ -1231,6 +1245,7 @@ fn fill_heap_buffers(runtime: &Runtime, set: vk::DescriptorSet, heap: u64) {
             "vulkan: heap buffer fill heap={heap:#x} written={written} skipped={skipped}"
         );
     }
+    slots
 }
 
 /// VkSampler cache keyed by the guest sampler description words
@@ -1832,13 +1847,19 @@ fn mirrored_image_registry(
 /// (storage, binding 3) slots from one guest descriptor heap (B3
 /// stage 3b, textures): records resolve via `texture_use` to guest
 /// textures, each mirrored once (mip 0, see [`GuestImage`]).
-fn fill_heap_images(runtime: &Runtime, set: vk::DescriptorSet, heap: u64) {
+fn fill_heap_images(
+    runtime: &Runtime,
+    set: vk::DescriptorSet,
+    heap: u64,
+) -> (Vec<u32>, Vec<u32>) {
     let Some(heap) = crate::descriptor::start_of(heap) else {
-        return;
+        return (Vec::new(), Vec::new());
     };
     let mut consecutive_none = 0u32;
     let mut written = 0u32;
     let mut skipped = 0u32;
+    let mut sampled_slots: Vec<u32> = Vec::new();
+    let mut storage_slots: Vec<u32> = Vec::new();
     // View-kind histogram over scanned slots (trace only): names
     // what the first slots of a guest heap actually are.
     let (mut k_const, mut k_shader, mut k_unord, mut k_placed, mut k_sampler, mut k_none) =
@@ -1862,6 +1883,7 @@ fn fill_heap_images(runtime: &Runtime, set: vk::DescriptorSet, heap: u64) {
                 written += 1;
                 match view {
                     crate::descriptor::View::Shader(..) => {
+                        sampled_slots.push(i);
                         super::descriptor::write_sampled_image(
                             runtime,
                             set,
@@ -1871,6 +1893,9 @@ fn fill_heap_images(runtime: &Runtime, set: vk::DescriptorSet, heap: u64) {
                         );
                     }
                     crate::descriptor::View::Unordered(..) => {
+                        if storage.is_some() {
+                            storage_slots.push(i);
+                        }
                         if let Some(storage) = storage {
                             super::descriptor::write_image(
                                 runtime,
@@ -1900,6 +1925,7 @@ fn fill_heap_images(runtime: &Runtime, set: vk::DescriptorSet, heap: u64) {
             "vulkan: heap image fill heap={heap:#x} written={written} skipped={skipped} kinds const={k_const} shader={k_shader} unord={k_unord} placed={k_placed} sampler={k_sampler} none={k_none}"
         );
     }
+    (sampled_slots, storage_slots)
 }
 
 /// What one [`execute`] call did, for the log line. Counted into coverage
@@ -1980,6 +2006,10 @@ pub fn execute(
     let mut push_scratch = [0u32; 64];
     // (pipeline key, heap handle) pairs already heap-filled this execute.
     let mut heap_done: Vec<(String, u64)> = Vec::new();
+    // Slots those fills wrote, per (pipeline key, heap handle): the
+    // list fill gates its slot indices on this (see HeapWritten).
+    let mut heap_written: std::collections::HashMap<(String, u64), HeapWritten> =
+        std::collections::HashMap::new();
 
     let solid_on = solid_draw_asked();
     let suppressed = draws_suppressed();
@@ -2157,6 +2187,7 @@ pub fn execute(
                     cap_first_only,
                     &push_scratch,
                     &mut heap_done,
+                    &mut heap_written,
                     &mut recorded_first,
                     &mut rep,
                 );
@@ -2198,6 +2229,7 @@ pub fn execute(
                     cap_first_only,
                     &push_scratch,
                     &mut heap_done,
+                    &mut heap_written,
                     &mut recorded_first,
                     &mut rep,
                 );
@@ -2255,6 +2287,7 @@ fn record_draw(
     cap_first_only: bool,
     push_scratch: &[u32; 64],
     heap_done: &mut Vec<(String, u64)>,
+    heap_written: &mut std::collections::HashMap<(String, u64), HeapWritten>,
     recorded_first: &mut bool,
     rep: &mut ExecReport,
 ) {
@@ -2379,7 +2412,12 @@ fn record_draw(
                 && let Some(h) = state.heaps.first().copied()
                 && !heap_done.contains(&(key.clone(), h))
             {
-                fill_heap_buffers(runtime, sets[2], h);
+                let slots = fill_heap_buffers(runtime, sets[2], h);
+                heap_written
+                    .entry((key.clone(), h))
+                    .or_default()
+                    .buffers
+                    .extend(slots);
                 heap_done.push((key.clone(), h));
             }
             // Sampler heap fills (stage 3b): second shader-visible heap.
@@ -2399,7 +2437,10 @@ fn record_draw(
                 && let Some(h) = state.heaps.first().copied()
                 && !heap_done.contains(&(format!("{key}#img"), h))
             {
-                fill_heap_images(runtime, sets[2], h);
+                let (sampled, storage) = fill_heap_images(runtime, sets[2], h);
+                let entry = heap_written.entry((key.clone(), h)).or_default();
+                entry.sampled.extend(sampled);
+                entry.storage.extend(storage);
                 heap_done.push((format!("{key}#img"), h));
             }
             // Set-1 shadow writes: direct roots (stage 1, engine-known
@@ -2492,10 +2533,12 @@ fn record_draw(
                 std::collections::HashMap::new();
             // Only populated when the push/list dump instrument is on.
             let mut list_head: Vec<u32> = Vec::new();
-            // (bound-missing, words-missing, view-missing, written)
-            // for the dump line: names which resolution step starves
-            // the list fill.
-            let mut list_stats = (0u32, 0u32, 0u32, 0u32);
+            // (bound-missing, words-missing, view-missing, written,
+            // gated-to-null) for the dump line: names which resolution
+            // step starves the list fill, and how many slot indices
+            // were held back because no fill wrote that descriptor.
+            let mut list_stats = (0u32, 0u32, 0u32, 0u32, 0u32);
+            let written_ref = heap_written.get(&(key.clone(), state.heaps.first().copied().unwrap_or(0)));
             if b3_list_on() && roots.srvs.contains(&252) && !tables.is_empty() {
                 // Fixed-size zeroed list buffer: shader reads past the
                 // filled span land on zeros (null slot), never past the
@@ -2552,7 +2595,7 @@ fn record_draw(
                                 list_stats.2 += 1;
                                 continue;
                             };
-                            let _ = view;
+                            // `view` is classified below for gating.
                             let li = (base_dwords + (byte_off / 32) as u32) as usize;
                             if li < list.len() {
                                 // List dwords are GUEST HEAP SLOT indices
@@ -2563,13 +2606,50 @@ fn record_draw(
                                 // sent shaders to unrelated HEAP_VIEWS
                                 // slots. Absolute guest slot = table's
                                 // heap offset + descriptor ordinal.
-                                list[li] = if handle >= heap_base {
+                                let guest_slot = if handle >= heap_base && heap_base != 0 {
                                     ((handle - heap_base) / 32 + byte_off / 32) as u32
                                 } else {
                                     (byte_off / 32) as u32
                                 };
-                                list_stats.3 += 1;
-                                written_total += 1;
+                                // Gate: only emit a slot this execute's
+                                // fills actually wrote (in the binding
+                                // the shader will read it from). An
+                                // emitted-but-unwritten index makes the
+                                // GPU dereference garbage descriptor
+                                // memory (b1e3635 hang: real slot list
+                                // + mostly-unwritten heaps). Held-back
+                                // slots read the null slot (0), which
+                                // reads zero safely.
+                                let safe = written_ref.is_some_and(|w| {
+                                    use crate::descriptor::View;
+                                    if crate::descriptor::host::buffer_range(&view).is_some() {
+                                        w.buffers.contains(&guest_slot)
+                                    } else {
+                                        match &view {
+                                            View::Shader(..) => {
+                                                w.sampled.contains(&guest_slot)
+                                            }
+                                            View::Unordered(..) => {
+                                                w.storage.contains(&guest_slot)
+                                            }
+                                            View::Placed(unordered, ..) => {
+                                                if *unordered {
+                                                    w.storage.contains(&guest_slot)
+                                                } else {
+                                                    w.sampled.contains(&guest_slot)
+                                                }
+                                            }
+                                            _ => false,
+                                        }
+                                    }
+                                });
+                                if safe {
+                                    list[li] = guest_slot;
+                                    list_stats.3 += 1;
+                                    written_total += 1;
+                                } else {
+                                    list_stats.4 += 1;
+                                }
                             }
                         }
                     }
@@ -2642,7 +2722,7 @@ fn record_draw(
                                 .map(|e| (e.index, e.slot))
                                 .collect();
                             tracing::info!(
-                                "vulkan: pushlist seq={seq} key={key} pushall={:x?} listbase0={:x?} list_bases={list_bases:?} list_stats(bound,words,view,written)={list_stats:?} ud_tables(idx,slot)={ud_tables:?}",
+                                "vulkan: pushlist seq={seq} key={key} pushall={:x?} listbase0={:x?} list_bases={list_bases:?} list_stats(bound,words,view,written,gated)={list_stats:?} ud_tables(idx,slot)={ud_tables:?}",
                                 &synth[..],
                                 &list_head[..],
                             );
