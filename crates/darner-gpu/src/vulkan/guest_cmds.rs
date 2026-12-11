@@ -23,11 +23,14 @@ use std::sync::{LazyLock, Mutex};
 
 /// The kinds of command the guest records.
 ///
-/// One variant per list entry point that produces GPU work. State-setting calls
-/// (viewports, scissors, blend factor, root constants) are not recorded yet —
-/// they will be when the replay side needs them, and recording them now would
-/// drown the histogram in noise. The `Other` variant is a named record for
-/// anything we haven't modelled, so nothing is silently dropped.
+/// One variant per list entry point that produces GPU work. The state-setting
+/// calls a draw needs — vertex buffers, index buffer, render targets — are
+/// recorded with their payloads, because the replay consumer cannot draw
+/// without them. The rest (viewports, scissors, blend factor, root constants,
+/// root descriptors) are still named `Other` records: recording them with
+/// payloads would drown the histogram in noise until the consumer reads them.
+/// The `Other` variant is a named record for anything we haven't modelled, so
+/// nothing is silently dropped.
 #[derive(Debug, Clone)]
 pub enum Record {
     /// `ClearRenderTargetView`: the RTV handle and the colour.
@@ -61,6 +64,27 @@ pub enum Record {
     /// is the BLAKE3 first 8 bytes of the shader container bytes (not the
     /// pipeline pointer, which changes between runs).
     SetPipeline { shaders: Vec<(&'static str, String)> },
+    /// `IASetVertexBuffers`: the first slot, and per slot the guest address,
+    /// size and stride of the buffer (`VertexView`). The replay consumer
+    /// resolves the address through the address table (`vulkan/addresses.rs`)
+    /// and binds the buffer at the resolved offset; the stride is checked
+    /// against the bound pipeline's vertex input.
+    SetVertexBuffers { start: u32, views: Vec<(u64, u32, u32)> },
+    /// `IASetIndexBuffer`: the guest address, size and DXGI format of the
+    /// index buffer (`IndexView`). The format maps to `VkIndexType` at replay.
+    SetIndexBuffer { address: u64, size: u32, format: u32 },
+    /// `OMSetRenderTargets`: the RTV handles in attachment order and the DSV
+    /// handle (0: none). The replay consumer maps the handles to the images
+    /// the host made for them and begins a dynamic-rendering pass.
+    SetRenderTargets { rtvs: Vec<u64>, dsv: u64 },
+    /// `IASetPrimitiveTopology`: the D3D12 topology enum (0..=12). The
+    /// consumer maps it to `VkPrimitiveTopology` at replay.
+    SetPrimitiveTopology { topology: u32 },
+    /// `RSSetViewports`: (x, y, width, height) per viewport. The depth range
+    /// is dropped: the port uses 0..1, the D3D12 default.
+    SetViewports { viewports: Vec<(f32, f32, f32, f32)> },
+    /// `RSSetScissors`: (x, y, width, height) per scissor, from the RECT.
+    SetScissors { rects: Vec<(i32, i32, u32, u32)> },
     /// `ExecuteCommandLists` — the queue-level entry point, recorded when the
     /// queue submits lists. The global stream is drained at this point (or at
     /// Present for the clears-only step).
@@ -86,6 +110,12 @@ impl Record {
             Record::Barrier => "Barrier",
             Record::ExecuteIndirect => "ExecuteIndirect",
             Record::SetPipeline { .. } => "SetPipeline",
+            Record::SetVertexBuffers { .. } => "SetVertexBuffers",
+            Record::SetIndexBuffer { .. } => "SetIndexBuffer",
+            Record::SetRenderTargets { .. } => "SetRenderTargets",
+            Record::SetPrimitiveTopology { .. } => "SetPrimitiveTopology",
+            Record::SetViewports { .. } => "SetViewports",
+            Record::SetScissors { .. } => "SetScissors",
             Record::Execute => "Execute",
             Record::Other(name) => name,
         }
@@ -187,7 +217,9 @@ static HISTOGRAM: [AtomicU64; KINDS.len()] = [
     AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
     AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
     AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
-    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+    AtomicU64::new(0),
 ];
 
 /// All the kinds the histogram tracks, in order. The index into this array is
@@ -196,7 +228,10 @@ static HISTOGRAM: [AtomicU64; KINDS.len()] = [
 pub const KINDS: &[&str] = &[
     "ClearRtv", "ClearDsv", "Draw", "DrawIndexed", "Dispatch", "DispatchMesh",
     "CopyBuffer", "CopyTexture", "CopyResource", "Resolve",
-    "Barrier", "ExecuteIndirect", "SetPipeline", "Execute", "Other",
+    "Barrier", "ExecuteIndirect", "SetPipeline",
+    "SetVertexBuffers", "SetIndexBuffer", "SetRenderTargets",
+    "SetPrimitiveTopology", "SetViewports", "SetScissors",
+    "Execute", "Other",
 ];
 
 /// A secondary histogram for `Other` kinds, so named-but-unmodelled calls are
@@ -347,6 +382,82 @@ mod tests {
         assert_eq!(h.iter().find(|(k, _)| *k == "Other").unwrap().1, 3);
         assert_eq!(h.iter().find(|(k, _)| *k == "SetBlendFactor").unwrap().1, 2);
         assert_eq!(h.iter().find(|(k, _)| *k == "SetViewport").unwrap().1, 1);
+    }
+
+    /// The draw-state calls the replay consumer needs now carry payloads:
+    /// vertex buffers (address/size/stride per slot), the index buffer
+    /// (address/size/format) and the render targets (RTV handles + DSV).
+    /// A null view pointer unbinds: an empty view list, which the consumer
+    /// must be able to tell apart from "never set".
+    #[test]
+    fn state_setting_payloads_are_recorded() {
+        let _ = take_stream();
+        record(
+            1,
+            Record::SetVertexBuffers {
+                start: 0,
+                views: vec![(0x140_000_000, 1024, 32), (0x140_010_000, 512, 16)],
+            },
+        );
+        record(1, Record::SetIndexBuffer { address: 0x140_020_000, size: 256, format: 32 });
+        record(1, Record::SetRenderTargets { rtvs: vec![0x201, 0x301], dsv: 0x401 });
+        record(1, Record::SetPrimitiveTopology { topology: 4 });
+        record(1, Record::SetViewports { viewports: vec![(0.0, 0.0, 1440.0, 900.0)] });
+        record(1, Record::SetScissors { rects: vec![(0, 0, 1440, 900)] });
+        record(1, Record::SetVertexBuffers { start: 2, views: vec![] });
+        let stream = take_stream();
+        assert_eq!(stream.len(), 7);
+        match &stream[0] {
+            Record::SetVertexBuffers { start, views } => {
+                assert_eq!(*start, 0);
+                assert_eq!(views.as_slice(), &[(0x140_000_000, 1024, 32), (0x140_010_000, 512, 16)]);
+            }
+            r => panic!("expected SetVertexBuffers, got {}", r.kind()),
+        }
+        match &stream[1] {
+            Record::SetIndexBuffer { address, size, format } => {
+                assert_eq!(*address, 0x140_020_000);
+                assert_eq!(*size, 256);
+                assert_eq!(*format, 32);
+            }
+            r => panic!("expected SetIndexBuffer, got {}", r.kind()),
+        }
+        match &stream[2] {
+            Record::SetRenderTargets { rtvs, dsv } => {
+                assert_eq!(rtvs.as_slice(), &[0x201, 0x301]);
+                assert_eq!(*dsv, 0x401);
+            }
+            r => panic!("expected SetRenderTargets, got {}", r.kind()),
+        }
+        match &stream[3] {
+            Record::SetPrimitiveTopology { topology } => assert_eq!(*topology, 4),
+            r => panic!("expected SetPrimitiveTopology, got {}", r.kind()),
+        }
+        match &stream[4] {
+            Record::SetViewports { viewports } => {
+                assert_eq!(viewports.as_slice(), &[(0.0, 0.0, 1440.0, 900.0)]);
+            }
+            r => panic!("expected SetViewports, got {}", r.kind()),
+        }
+        match &stream[5] {
+            Record::SetScissors { rects } => assert_eq!(rects.as_slice(), &[(0, 0, 1440, 900)]),
+            r => panic!("expected SetScissors, got {}", r.kind()),
+        }
+        match &stream[6] {
+            Record::SetVertexBuffers { views, .. } => {
+                assert!(views.is_empty(), "an unbind records an empty view list");
+            }
+            r => panic!("expected SetVertexBuffers, got {}", r.kind()),
+        }
+        // The kinds have their own histogram slots, so the state calls stop
+        // hiding in `Other`; the `Other` bucket stays the last kind.
+        assert!(kind_index("SetVertexBuffers").is_some());
+        assert!(kind_index("SetIndexBuffer").is_some());
+        assert!(kind_index("SetRenderTargets").is_some());
+        assert!(kind_index("SetPrimitiveTopology").is_some());
+        assert!(kind_index("SetViewports").is_some());
+        assert!(kind_index("SetScissors").is_some());
+        assert_eq!(KINDS[KINDS.len() - 1], "Other");
     }
 
     #[test]

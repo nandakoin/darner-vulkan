@@ -54,6 +54,36 @@ pub(crate) struct IndexView {
     format: u32,
 }
 
+impl VertexView {
+    /// The guest address of the vertex buffer.
+    pub(crate) fn address(&self) -> u64 {
+        self.address
+    }
+    /// The buffer's size in bytes.
+    pub(crate) fn size(&self) -> u32 {
+        self.size
+    }
+    /// The stride of one vertex in bytes.
+    pub(crate) fn stride(&self) -> u32 {
+        self.stride
+    }
+}
+
+impl IndexView {
+    /// The guest address of the index buffer.
+    pub(crate) fn address(&self) -> u64 {
+        self.address
+    }
+    /// The buffer's size in bytes.
+    pub(crate) fn size(&self) -> u32 {
+        self.size
+    }
+    /// The DXGI format of the indices (`DXGI_FORMAT_R32_UINT` etc.).
+    pub(crate) fn format(&self) -> u32 {
+        self.format
+    }
+}
+
 /// What a depth view does with its texture ([`depth_state`]): writes it
 /// or only tests it, as the legacy state of each
 /// (`crate::host::HostList::uses`).
