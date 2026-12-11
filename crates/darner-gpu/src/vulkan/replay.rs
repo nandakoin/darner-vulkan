@@ -1455,23 +1455,51 @@ fn make_mirrored_image(
     const TEX1D: u32 = 2;
     const TEX2D: u32 = 3;
     if dimension != TEX1D && dimension != TEX2D {
+        if trace_images_on() {
+            tracing::info!("vulkan: image skip dimension={dimension} dxgi={view_format}");
+        }
         return None;
     }
     if depth_or_array != 1 || samples > 1 || width == 0 || base_mip != 0 {
+        if trace_images_on() {
+            tracing::info!(
+                "vulkan: image skip shape depth_or_array={depth_or_array} samples={samples} width={width} base_mip={base_mip} dxgi={view_format}"
+            );
+        }
         return None;
     }
-    let (texel_bytes, texels_per) = crate::resource::element(view_format)?;
+    let Some((texel_bytes, texels_per)) = crate::resource::element(view_format) else {
+        if trace_images_on() {
+            tracing::info!("vulkan: image skip element-unknown dxgi={view_format}");
+        }
+        return None;
+    };
     if texels_per != 1 || texel_bytes == 0 {
+        if trace_images_on() {
+            tracing::info!(
+                "vulkan: image skip block-compressed dxgi={view_format} texel={texel_bytes} per={texels_per} {width}x{height}"
+            );
+        }
         return None; // block-compressed: packed pitch differs (v1 skip)
     }
     let rows = if dimension == TEX1D { 1 } else { height.max(1) };
     let pitch = (width as usize).checked_mul(texel_bytes as usize)?;
     let linear_len = pitch.checked_mul(rows as usize)?;
     // Detile mip 0 from the title's console layout into packed rows.
-    let layout = crate::resource::texture_layout(rdesc)?;
+    let Some(layout) = crate::resource::texture_layout(rdesc) else {
+        if trace_images_on() {
+            tracing::info!("vulkan: image skip no-console-layout dxgi={view_format} {width}x{height}");
+        }
+        return None;
+    };
     let plane = layout.planes.first()?;
     let tiled_len = plane.layout.size as usize;
     if tiled_len == 0 || !crate::texture::committed(ptr, tiled_len) {
+        if trace_images_on() {
+            tracing::info!(
+                "vulkan: image skip uncommitted ptr={ptr:p} len={tiled_len} dxgi={view_format}"
+            );
+        }
         return None;
     }
     // SAFETY: `committed` said this range is readable title memory.
@@ -1493,6 +1521,9 @@ fn make_mirrored_image(
         rows,
     };
     if !crate::texture::detile_into(&plane.layout, &tiled, linear.as_mut_ptr(), &[part]) {
+        if trace_images_on() {
+            tracing::info!("vulkan: image skip detile-failed dxgi={view_format} {width}x{height}");
+        }
         return None;
     }
     let nonzero = if trace_images_on() {
@@ -1618,7 +1649,12 @@ fn mirrored_image(
         View::Unordered(r, _, d) => (*r, *d),
         _ => return None,
     };
-    let (ptr, rdesc) = crate::resource::texture_memory(res as crate::object::This)?;
+    let Some((ptr, rdesc)) = crate::resource::texture_memory(res as crate::object::This) else {
+        if trace_images_on() {
+            tracing::info!("vulkan: image skip no-texture-memory res={res:#x} view={shown:?}");
+        }
+        return None;
+    };
     let (dimension, alignment, width, height, depth_or_array, mip_levels, res_format, samples, flags) =
         rdesc.bridge_fields();
     let view_format = desc_words
@@ -1664,6 +1700,8 @@ fn mirrored_image(
 /// textures, each mirrored once (mip 0, see [`GuestImage`]).
 fn fill_heap_images(runtime: &Runtime, set: vk::DescriptorSet, heap: u64) {
     let mut consecutive_none = 0u32;
+    let mut written = 0u32;
+    let mut skipped = 0u32;
     for i in 0..8192u32 {
         let resolved = guest_desc_words(heap + i as u64 * 32)
             .and_then(crate::descriptor::view_from)
@@ -1671,6 +1709,7 @@ fn fill_heap_images(runtime: &Runtime, set: vk::DescriptorSet, heap: u64) {
         match resolved {
             Some((view, (sampled, storage))) => {
                 consecutive_none = 0;
+                written += 1;
                 match view {
                     crate::descriptor::View::Shader(..) => {
                         super::descriptor::write_sampled_image(
@@ -1698,12 +1737,18 @@ fn fill_heap_images(runtime: &Runtime, set: vk::DescriptorSet, heap: u64) {
                 }
             }
             None => {
+                skipped += 1;
                 consecutive_none += 1;
                 if consecutive_none > 64 {
                     break;
                 }
             }
         }
+    }
+    if trace_images_on() {
+        tracing::info!(
+            "vulkan: heap image fill heap={heap:#x} written={written} skipped={skipped}"
+        );
     }
 }
 
@@ -2364,7 +2409,15 @@ fn record_draw(
                     }
                 }
                 if dump_pushlist_range().is_some() {
-                    list_head = list[..16.min(list.len())].to_vec();
+                    // Head at the first table's real base (fills land
+                    // at base_dwords, not at vec offset 0 — the f7b2e51
+                    // dump read offset 0 and reported zeros).
+                    let start = bases
+                        .first()
+                        .map(|(_, b)| (*b / 4) as usize)
+                        .unwrap_or(0)
+                        .min(list.len());
+                    list_head = list[start..(start + 16).min(list.len())].to_vec();
                 }
                 if !bases.is_empty() {
                     let mut bytes = Vec::with_capacity(list.len() * 4);
@@ -2418,8 +2471,8 @@ fn record_draw(
                         let seq = DRAW_SEQ.fetch_add(1, Ordering::Relaxed);
                         if (lo..=hi).contains(&seq) {
                             tracing::info!(
-                                "vulkan: pushlist seq={seq} key={key} push0={:x?} list0={:x?} list_bases={list_bases:?}",
-                                &synth[..16],
+                                "vulkan: pushlist seq={seq} key={key} pushall={:x?} listbase0={:x?} list_bases={list_bases:?}",
+                                &synth[..],
                                 &list_head[..],
                             );
                         }
