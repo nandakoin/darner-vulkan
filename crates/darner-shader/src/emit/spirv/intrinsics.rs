@@ -158,6 +158,30 @@ pub(crate) fn samples_depth(view: &crate::emit::bitcode::View<'_>) -> bool {
 /// sampler handle from a buffer handle compares against this.
 pub(crate) const KIND_SAMPLER: u32 = 14;
 
+/// The DXIL `ResourceKind` of a **typed** buffer (`Buffer<T>` / `RWBuffer<T>`).
+///
+/// Not a sampled image, so [`image_dim`] returns `None` for it. In SPIR-V a
+/// typed buffer is an `OpTypeImage` with `Dim = Buffer` (5), read with
+/// `OpImageFetch`/`OpImageRead` and written with `OpImageWrite`, backed by a
+/// `TEXEL_BUFFER` descriptor.
+///
+/// The writer handles a typed buffer bound at a **root** register (`t<i>` /
+/// `u<i>`) -- `bufferLoad`/`bufferStore` scale the element index by the format
+/// stride. What it does *not* handle is a typed buffer bound through a
+/// **descriptor heap**, which currently falls through to a raw-buffer load.
+/// Kept as a named constant rather than a bare `10` so that gap is greppable,
+/// and so the to-do item (8.3a) has something to test against.
+#[allow(dead_code)]
+pub(crate) const KIND_TYPED_BUFFER: u32 = 10;
+
+/// The DXIL `ResourceKind` of a raw buffer (`Buffer` / `RWByteAddressBuffer`),
+/// which really is a `StorageBuffer` read with `OpLoad`, so treating it as one
+/// is correct rather than a shortcut. Named so the difference from
+/// [`KIND_TYPED_BUFFER`] is visible at the call site; the writer does not branch
+/// on it today because both fall through the same buffer arm.
+#[allow(dead_code)]
+pub(crate) const KIND_RAW_BUFFER: u32 = 11;
+
 /// The SPIR-V image dimension (`Dim`) a DXIL resource kind names, or `None`
 /// when the kind is not a sampled image (a buffer, a structured buffer, a
 /// sampler). DXIL's `ResourceKind` low five bits (`props0 & 0x1F`) are:

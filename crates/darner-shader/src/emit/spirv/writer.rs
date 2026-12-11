@@ -290,6 +290,26 @@ const CAP_RUNTIME_DESCRIPTOR_ARRAY: u32 = 5302;
 /// `ShaderNonUniform`: required by the `NonUniform` decoration (5300), which
 /// every descriptor-heap access chain carries. Same numeric family as the
 /// decoration -- both come from `VK_EXT_descriptor_indexing`.
+///
+/// **This one capability is sufficient; the `*ArrayNonUniformIndexing` family is
+/// not required.** That was measured, not assumed: an assembled module with a
+/// `NonUniform` access chain into a runtime array of sampled images validates
+/// under `ShaderNonUniform` alone, and also validates with the extra capability,
+/// and also validates with only the extra one. So `spirv-val` treats them as
+/// permissive rather than mandatory, and this module declares the one that
+/// `NonUniform` itself needs.
+///
+/// Two things worth recording, because a recollection of them was wrong:
+/// there is **no** `ImageArrayNonUniformIndexing` and **no**
+/// `SamplerArrayNonUniformIndexing` -- the assembler rejects both names. The
+/// combined case is `SampledImageArrayNonUniformIndexing` (5307), and the others
+/// are `StorageImageArray` (5309), `UniformTexelBufferArray` (5311) and
+/// `StorageTexelBufferArray` (5312). All four were read out of the assembler,
+/// not remembered.
+///
+/// If a future shader needs one of them -- a `NonUniform` index into a
+/// **storage** image array, say -- the capability is the documented way to say
+/// so, and adding it is cheap. It is not needed for the sampled path.
 const CAP_SHADER_NON_UNIFORM: u32 = 5301;
 /// `GroupNonUniform`: the base capability for the `OpGroupNonUniform*` wave
 /// intrinsics (a subgroup-wide operation).
@@ -1809,6 +1829,17 @@ fn emit_intrinsic(
                 }
                 // A buffer heap handle keeps its existing treatment (pass 2b
                 // resolves it to the buffer variable; nothing to emit here).
+                //
+                // This covers a **typed** buffer reached through the heap too,
+                // and that is a known gap rather than a correct answer: a typed
+                // buffer is an `OpTypeImage` with `Dim = Buffer` in SPIR-V,
+                // fetched with `OpImageFetch`, while this arm lets it be read as
+                // a `StorageBuffer`. The root path (`t<i>`/`u<i>`, kinds 10/11)
+                // *is* handled -- `bufferLoad`/`bufferStore` scale by the format
+                // stride -- so the gap is specific to a typed buffer bound
+                // through a descriptor heap. Not fixed here: there is no
+                // evidence yet that the shipped corpus does that, and refusing
+                // it blind would be a guess dressed as caution. To-do 8.3a.
                 None => Ok(()),
             }
         }
