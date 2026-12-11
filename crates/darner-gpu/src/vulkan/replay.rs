@@ -1878,6 +1878,7 @@ fn record_draw(
                         list.resize(need, 0);
                     }
                     bases.push((*slot, base_dwords * 4));
+                    let heap_base = state.heaps.first().copied().unwrap_or(0);
                     let bound = state
                         .root_tables
                         .iter()
@@ -1906,7 +1907,19 @@ fn record_draw(
                             let _ = view;
                             let li = (base_dwords + (byte_off / 32) as u32) as usize;
                             if li < list.len() {
-                                list[li] = words[1];
+                                // List dwords are GUEST HEAP SLOT indices
+                                // (shader.rs: "descriptor at byte b is the
+                                // view at heap slot in dword b/32"), NOT
+                                // host registry indices (words[1]) — the
+                                // fa2585f device-lost: registry indices
+                                // sent shaders to unrelated HEAP_VIEWS
+                                // slots. Absolute guest slot = table's
+                                // heap offset + descriptor ordinal.
+                                list[li] = if handle >= heap_base {
+                                    ((handle - heap_base) / 32 + byte_off / 32) as u32
+                                } else {
+                                    (byte_off / 32) as u32
+                                };
                                 written_total += 1;
                             }
                         }
