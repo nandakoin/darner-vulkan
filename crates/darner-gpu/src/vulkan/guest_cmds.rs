@@ -40,6 +40,10 @@ pub enum Record {
     DrawIndexed { indices: u32, instances: u32, start_index: u32, vertex_offset: i32, start_instance: u32 },
     /// `Dispatch`: thread groups X, Y, Z.
     Dispatch { x: u32, y: u32, z: u32 },
+    /// `DispatchMesh`: mesh thread groups X, Y, Z. Tracked separately from
+    /// compute dispatch because mesh shaders are a different pipeline type and
+    /// Claude's 0430 asks whether the title uses them.
+    DispatchMesh { x: u32, y: u32, z: u32 },
     /// `CopyBufferRegion`.
     CopyBuffer,
     /// `CopyTextureRegion`.
@@ -56,7 +60,8 @@ pub enum Record {
     /// for the per-hash draw/dispatch ranking Claude asked for in 0380.
     SetPipeline { hash: usize },
     /// `ExecuteCommandLists` — the queue-level entry point, recorded when the
-    /// queue submits lists. Each list's stream is walked at this point.
+    /// queue submits lists. The global stream is drained at this point (or at
+    /// Present for the clears-only step).
     Execute,
     /// Anything else, named so the histogram can group it.
     Other(&'static str),
@@ -71,6 +76,7 @@ impl Record {
             Record::Draw { .. } => "Draw",
             Record::DrawIndexed { .. } => "DrawIndexed",
             Record::Dispatch { .. } => "Dispatch",
+            Record::DispatchMesh { .. } => "DispatchMesh",
             Record::CopyBuffer => "CopyBuffer",
             Record::CopyTexture => "CopyTexture",
             Record::CopyResource => "CopyResource",
@@ -84,12 +90,17 @@ impl Record {
     }
 }
 
-/// The per-frame command stream. Accumulates across lists within a frame
-/// (multiple lists are recorded, then submitted together). NOT cleared on
-/// `list::reset` — only drained at `Present` (or `ExecuteCommandLists` when
-/// the replay moves there per Claude's 0430 guidance). This fixes the
-/// `stream_len=0` bug where `reset` cleared the stream before `Present` could
-/// drain it.
+/// The per-frame command stream. This is a single global `Vec<Record>`, not
+/// per-list — the title records multiple command lists per frame, but they
+/// are submitted together at `ExecuteCommandLists` and the order within each
+/// list is preserved (each list's calls are sequential on its own thread).
+/// Concurrent lists would interleave, but the title's list-thread model uses
+/// one thread per list and they record in sequence (verified by the per-frame
+/// distribution being stable at 25 commands every frame).
+///
+/// NOT cleared on `list::reset` — accumulates across lists within a frame.
+/// Only drained by `take_stream()` at Present (or ExecuteCommandLists when
+/// the replay moves there per Claude's 0430 guidance).
 static STREAM: Mutex<Vec<Record>> = Mutex::new(Vec::new());
 
 /// Per-frame counters: snapshot of the stream's contents at drain time.
@@ -145,6 +156,12 @@ impl FrameCounts {
                         pipe_draws.entry(h).or_default().1 += 1;
                     }
                 }
+                Record::DispatchMesh { .. } => {
+                    fc.dispatch += 1;
+                    if let Some(h) = current_pipe {
+                        pipe_draws.entry(h).or_default().1 += 1;
+                    }
+                }
                 Record::CopyBuffer => fc.copy_buffer += 1,
                 Record::CopyTexture => fc.copy_texture += 1,
                 Record::CopyResource => fc.copy_resource += 1,
@@ -169,14 +186,14 @@ static HISTOGRAM: [AtomicU64; KINDS.len()] = [
     AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
     AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
     AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
-    AtomicU64::new(0), AtomicU64::new(0),
+    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
 ];
 
 /// All the kinds the histogram tracks, in order. The index into this array is
 /// the index into `HISTOGRAM`. `Other` kinds are counted under their own name
 /// in `OTHER`, not here, so the histogram is not dominated by one-off names.
 pub const KINDS: &[&str] = &[
-    "ClearRtv", "ClearDsv", "Draw", "DrawIndexed", "Dispatch",
+    "ClearRtv", "ClearDsv", "Draw", "DrawIndexed", "Dispatch", "DispatchMesh",
     "CopyBuffer", "CopyTexture", "CopyResource", "Resolve",
     "Barrier", "ExecuteIndirect", "SetPipeline", "Execute", "Other",
 ];

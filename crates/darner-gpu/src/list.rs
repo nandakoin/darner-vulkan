@@ -1641,6 +1641,8 @@ extern "system" fn resolve(
     format: u32,
 ) {
     let _zone = darner_tracy::zone_fine!("list: resolve");
+    #[cfg(feature = "vulkan")]
+    crate::vulkan::record_cmd(crate::vulkan::guest_cmds::Record::Resolve);
     if let Some(list) = host_list(this)
         && let (Some(to), Some(from)) = (
             crate::resource::host_resource(dst),
@@ -1821,6 +1823,8 @@ extern "system" fn clear_dsv(
 /// are title memory, copied at submission like buffer copies (if mapped).
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
     let _zone = darner_tracy::zone_fine!("list: copy memory");
+    #[cfg(feature = "vulkan")]
+    crate::vulkan::record_cmd(crate::vulkan::guest_cmds::Record::Other("CopyMemory"));
     if let Some(list) = host_list(this)
         && dst != 0
         && src != 0
@@ -2301,6 +2305,8 @@ mod state {
     /// `DispatchX`; `threads`: x, y and z count threads.
     pub(super) fn dispatch_x(this: This, x: u32, y: u32, z: u32, threads: bool) {
         super::count_dispatch();
+        #[cfg(feature = "vulkan")]
+        crate::vulkan::record_cmd(crate::vulkan::guest_cmds::Record::Dispatch { x, y, z });
         with_state(this, |list, s| s.dispatch(list, x, y, z, threads));
     }
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
@@ -2308,6 +2314,8 @@ mod state {
     pub(super) extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
         let _zone = darner_tracy::zone_fine!("list: mesh dispatch");
         super::count_draw();
+        #[cfg(feature = "vulkan")]
+        crate::vulkan::record_cmd(crate::vulkan::guest_cmds::Record::DispatchMesh { x, y, z });
         if y * z != 1 {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(x, y, z, "mesh dispatches: one with y or z groups; only x is run (said once)"));
@@ -2326,6 +2334,8 @@ mod state {
     ) {
         let _zone = darner_tracy::zone_fine!("list: mesh dispatch");
         super::count_draw();
+        #[cfg(feature = "vulkan")]
+        crate::vulkan::record_cmd(crate::vulkan::guest_cmds::Record::DispatchMesh { x, y: 1, z: 1 });
         if indirect != 0 {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!("mesh dispatches: an indirect one dropped (said once)"));
@@ -2378,6 +2388,8 @@ extern "system" fn execute_indirect(
 ) {
     let _zone = darner_tracy::zone_fine!("list: ExecuteIndirect");
     count_draw();
+    #[cfg(feature = "vulkan")]
+    crate::vulkan::record_cmd(crate::vulkan::guest_cmds::Record::ExecuteIndirect);
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
     };
