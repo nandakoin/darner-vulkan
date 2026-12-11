@@ -848,6 +848,54 @@ fn solid_pipeline(runtime: &Runtime, format: vk::Format) -> Option<vk::Pipeline>
 /// guest memory on every bind — the guest may rewrite between
 /// frames, and option-(b) replay reads at Present by design.
 /// Process-lifetime like the pipelines; never destroyed.
+/// Reads one 32-byte guest descriptor record (the host's view records
+/// in guest heap slots, 8 dwords) at `at`. `None` when unreadable.
+fn guest_desc_words(at: u64) -> Option<[u32; 8]> {
+    let ptr = crate::pieces::readable(at, 32, crate::pieces::Reader::Map);
+    if ptr == 0 {
+        return None;
+    }
+    let mut words = [0u32; 8];
+    // SAFETY: `ptr` is the readable guest pointer for [at, at+32).
+    unsafe {
+        std::ptr::copy_nonoverlapping(ptr as *const u8, words.as_mut_ptr() as *mut u8, 32)
+    };
+    Some(words)
+}
+
+/// Descriptor count of one table range: distance to the next range's
+/// offset over this range's descriptor size; the last range counts 1
+/// (its true count needs the bound table's size, guest-known only —
+/// conservative stage-2 rule, per DS2 export docs).
+fn range_count(ranges: &[darner_shader::emit::TableBinding], idx: usize) -> u32 {
+    let tb = &ranges[idx];
+    if tb.dwords == 0 {
+        return 0;
+    }
+    match ranges.get(idx + 1) {
+        Some(next) => {
+            next.table_offset_dwords
+                .saturating_sub(tb.table_offset_dwords)
+                / u32::from(tb.dwords)
+        }
+        None => 1,
+    }
+}
+
+/// Set-1 binding for table descriptor `i` of a range: kind base +
+/// first register + index. Sampler/other kinds have no set-1 buffer
+/// binding (stage 3) and return `None`.
+fn table_binding(kind: darner_shader::native::ResourceType, first: u32, i: u32) -> Option<u32> {
+    use darner_shader::native::ResourceType;
+    let base = match kind {
+        ResourceType::Cbv => 0,
+        ResourceType::Srv => super::descriptor::ROOT_SRV_BASE,
+        ResourceType::Uav => super::descriptor::ROOT_UAV_BASE,
+        _ => return None,
+    };
+    Some(base + first + i)
+}
+
 struct GuestBuf {
     buffer: vk::Buffer,
     memory: vk::DeviceMemory,
@@ -1403,7 +1451,17 @@ fn record_draw(
         &strides,
         current_present_format(runtime),
     ) {
-        Ok((pipe, layout, range, sets, bind_mask, synth, roots)) => {
+        Ok(made) => {
+            let (pipe, layout, range, sets, bind_mask, synth, roots, tables) = (
+                made.pipeline,
+                made.layout,
+                made.push_range,
+                made.sets,
+                made.bind_mask,
+                made.synth,
+                made.roots,
+                made.tables,
+            );
             super::record::bind_pipeline(runtime, cmd, pipe);
             // Factory-allocated sets: immutable samplers (set 0, only
             // when declared) + heaps (set 2). Set 1 binds with shadow
@@ -1414,11 +1472,13 @@ fn record_draw(
             if bind_mask & 4 != 0 {
                 super::record::bind_descriptor_set(runtime, cmd, layout, 2, &sets[2..3]);
             }
-            // Set-1 shadow writes (B3 stage 1): direct roots whose size
-            // the engine stored (`rootsize::bound` consumes it per bind,
-            // so a view written here may not rewrite next draw — counted
-            // honestly). Root tables parse in stage 2; typed texture
-            // UAVs count as unwritten until image writes land.
+            // Set-1 shadow writes: direct roots (stage 1, engine-known
+            // sizes via rootsize::bound, consumed per bind) + root
+            // tables (stage 2 below, guest heap records parsed at draw).
+            // Typed texture UAVs/sampler ranges count as unwritten until
+            // image/sampler writes land (stage 3).
+            let mut declared_total = 0u32;
+            let mut written_total = 0u32;
             if roots.any() {
                 let mut written = 0u32;
                 for &slot in &roots.cbvs {
@@ -1487,13 +1547,65 @@ fn record_draw(
                         written += 1;
                     }
                 }
-                if written > 0 {
-                    super::record::bind_descriptor_set(runtime, cmd, layout, 1, &sets[1..2]);
-                    rep.roots_written += written;
+                written_total += written;
+                declared_total += roots.count();
+            }
+            // Root-table shadow writes (B3 stage 2): guest heap records
+            // at the bound table handle -> View -> buffer range -> set 1.
+            // Sampler/texture ranges count unwritten (stage 3).
+            for (slot, ranges) in &tables {
+                let bound = state
+                    .root_tables
+                    .iter()
+                    .find(|(c, s, _)| !*c && *s == *slot as u32)
+                    .map(|(_, _, h)| *h);
+                for (idx, tb) in ranges.iter().enumerate() {
+                    let count = range_count(ranges, idx);
+                    declared_total += count;
+                    let Some(handle) = bound else { continue };
+                    for i in 0..count {
+                        let byte_off = tb.table_offset_dwords as u64 * 4
+                            + i as u64 * tb.dwords as u64 * 4;
+                        let Some(words) = guest_desc_words(handle + byte_off) else {
+                            continue;
+                        };
+                        let Some(view) = crate::descriptor::view_from(words) else {
+                            continue;
+                        };
+                        let Some((addr, len)) =
+                            crate::descriptor::host::buffer_range(&view)
+                        else {
+                            continue;
+                        };
+                        if len == 0 || len > u32::MAX as u64 {
+                            continue;
+                        }
+                        let Some(buf) = guest_buffer(runtime, addr, len as u32) else {
+                            continue;
+                        };
+                        let Some(binding) = table_binding(tb.kind, tb.first, i) else {
+                            continue;
+                        };
+                        super::descriptor::write_buffer(
+                            runtime,
+                            sets[1],
+                            binding,
+                            0,
+                            vk::DescriptorType::STORAGE_BUFFER,
+                            buf,
+                            0,
+                            len,
+                        );
+                        written_total += 1;
+                    }
                 }
-                if written < roots.count() {
-                    coverage::skipped(BIND_SET1_NOT_WRITTEN);
-                }
+            }
+            if written_total > 0 {
+                super::record::bind_descriptor_set(runtime, cmd, layout, 1, &sets[1..2]);
+                rep.roots_written += written_total;
+            }
+            if declared_total > 0 && written_total < declared_total {
+                coverage::skipped(BIND_SET1_NOT_WRITTEN);
             }
             // Push after bind (per-layout tracking), full declared
             // range from the accumulated scratch, zero where unwritten.

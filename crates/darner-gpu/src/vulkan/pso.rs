@@ -164,6 +164,20 @@ struct PsoKey {
     strides: Vec<(u32, u32)>,
 }
 
+/// Everything a created guest pipeline hands the replay consumer.
+pub(crate) struct Made {
+    pub pipeline: vk::Pipeline,
+    pub layout: vk::PipelineLayout,
+    pub push_range: u32,
+    pub sets: [vk::DescriptorSet; 3],
+    pub bind_mask: u32,
+    pub synth: Option<(u32, vk::Buffer)>,
+    pub roots: RootBindings,
+    /// Declared root-table ranges by root parameter (B3 stage 2
+    /// shadow writes), guest range order per parameter.
+    pub tables: Vec<(u8, Vec<darner_shader::emit::TableBinding>)>,
+}
+
 struct CachedPipe {
     pipeline: Graphics,
     layout: descriptor::Layout,
@@ -180,6 +194,8 @@ struct CachedPipe {
     bind_mask: u32,
     /// Declared set-1 root bindings (for shadow writes at draw time).
     roots: RootBindings,
+    /// Declared root-table ranges by root parameter.
+    tables: Vec<(u8, Vec<darner_shader::emit::TableBinding>)>,
 }
 
 static PIPES: LazyLock<Mutex<HashMap<PsoKey, CachedPipe>>> =
@@ -230,7 +246,7 @@ pub(crate) fn guest_pipeline(
     topology: u32,
     strides: &[(u32, u32)],
     present_format: vk::Format,
-) -> Result<(vk::Pipeline, vk::PipelineLayout, u32, [vk::DescriptorSet; 3], u32, Option<(u32, vk::Buffer)>, RootBindings), PsoRefusal> {
+) -> Result<Made, PsoRefusal> {
     let key_label = format!("vertex:{vs_hash} pixel:{ps_hash}");
     match make(
         runtime,
@@ -258,13 +274,11 @@ fn make(
     topology: u32,
     strides: &[(u32, u32)],
     present_format: vk::Format,
-) -> Result<(vk::Pipeline, vk::PipelineLayout, u32, [vk::DescriptorSet; 3], u32, Option<(u32, vk::Buffer)>, RootBindings), PsoRefusal> {
+) -> Result<Made, PsoRefusal> {
     // 4 = Xbox TRIANGLELIST; 17 = Xbox RECTANGLES (draw.rs:7372) mapped to
     // TRIANGLE_LIST because replay expands rects CPU-side before drawing
-    // (primitive::expand_rects; DS2 MSG-2130 recommendation). Indexed
-    // rect draws refuse at the consumer until expansion covers them.
-    // a later DS1 decision (DS2 MSG-2340 correction of MSG-1830).
-    // paths, two conventions, one Vulkan topology.
+    // (primitive::expand_rects; DS2 MSG-2130 recommendation, correcting
+    // MSG-1830). Indexed rect draws refuse at the consumer.
     let vk_topology = match topology {
         1 => vk::PrimitiveTopology::POINT_LIST,
         2 => vk::PrimitiveTopology::LINE_LIST,
@@ -329,15 +343,16 @@ fn make(
         let held = PIPES.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(cached) = held.get(&key) {
             let range = push_range_of(&cached.layout);
-            return Ok((
-                cached.pipeline.pipeline(),
-                cached.layout.pipeline_layout(),
-                range,
-                cached.sets,
-                cached.bind_mask,
-                cached.synth,
-                cached.roots.clone(),
-            ));
+            return Ok(Made {
+                pipeline: cached.pipeline.pipeline(),
+                layout: cached.layout.pipeline_layout(),
+                push_range: range,
+                sets: cached.sets,
+                bind_mask: cached.bind_mask,
+                synth: cached.synth,
+                roots: cached.roots.clone(),
+                tables: cached.tables.clone(),
+            });
         }
     }
 
@@ -537,6 +552,32 @@ fn make(
         uavs: root_uavs.clone(),
         uav_images: root_uav_images.clone(),
     };
+    // Root-table ranges merged over both stages by root parameter,
+    // deduplicated, sorted by table offset (range counts derive from
+    // consecutive offsets at draw time, B3 stage 2).
+    let mut tables: Vec<(u8, Vec<darner_shader::emit::TableBinding>)> = Vec::new();
+    for (slot, ranges) in vs_t
+        .host
+        .table_bindings
+        .iter()
+        .chain(&ps_t.host.table_bindings)
+    {
+        let group = match tables.iter_mut().find(|(s, _)| s == slot) {
+            Some((_, g)) => g,
+            None => {
+                tables.push((*slot, Vec::new()));
+                &mut tables.last_mut().unwrap().1
+            }
+        };
+        for r in ranges {
+            if !group.contains(r) {
+                group.push(*r);
+            }
+        }
+    }
+    for (_, group) in &mut tables {
+        group.sort_by_key(|r| r.table_offset_dwords);
+    }
     let samplers = (vs_t.host.samplers.len()).max(ps_t.host.samplers.len()) as u32;
     // Fixed 256 B block whenever either stage declares user data
     // (emitter guarantee, draft §2); refused named on <256 B devices.
@@ -657,15 +698,16 @@ fn make(
     };
     let bind_mask = (if samplers > 0 { 1 } else { 0 }) | 0b100;
     let range = push_range_of(&layout);
-    let out = (
-        pipeline.pipeline(),
-        layout.pipeline_layout(),
-        range,
+    let out = Made {
+        pipeline: pipeline.pipeline(),
+        layout: layout.pipeline_layout(),
+        push_range: range,
         sets,
         bind_mask,
         synth,
-        roots.clone(),
-    );
+        roots: roots.clone(),
+        tables: tables.clone(),
+    };
     let mut held = PIPES.lock().unwrap_or_else(|e| e.into_inner());
     held.entry(key).or_insert(CachedPipe {
         pipeline,
@@ -675,6 +717,7 @@ fn make(
         sets,
         bind_mask,
         roots,
+        tables,
     });
     Ok(out)
 }
