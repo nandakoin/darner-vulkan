@@ -58,6 +58,26 @@ pub(crate) fn advance_probe_backend() -> String {
     std::env::var("DARNER_BACKEND").unwrap_or_default()
 }
 
+/// Divergence trace (env `DARNER_DIVERGENCE_TRACE=1`): guest-visible
+/// API calls and their returns/out-params at the shared entry points,
+/// for diffing the Vulkan and D3D12 paths side by side (Claude MSG-2300
+/// order). Same read-once pattern as the advancement probe above.
+static TRACE_ON: AtomicBool = AtomicBool::new(false);
+static TRACE_INIT: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn divergence_trace_on() -> bool {
+    if !TRACE_INIT.load(Ordering::Relaxed) {
+        if matches!(
+            std::env::var("DARNER_DIVERGENCE_TRACE").as_deref(),
+            Ok("1" | "true" | "on" | "yes")
+        ) {
+            TRACE_ON.store(true, Ordering::Relaxed);
+        }
+        TRACE_INIT.store(true, Ordering::Relaxed);
+    }
+    TRACE_ON.load(Ordering::Relaxed)
+}
+
 pub(crate) const FENCE_IIDS: [Iid; 4] = [
     guid(
         0x0a753dcf,
@@ -145,6 +165,15 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
     #[cfg(feature = "vulkan")]
     crate::vulkan::coverage::did("SetEventOnCompletion");
     let fence = fence(this);
+    if divergence_trace_on() {
+        tracing::info!(
+            value,
+            current = fence.value.load(Ordering::Acquire),
+            event_null = event.is_null(),
+            backend = %advance_probe_backend(),
+            "divergence-trace: fence set_event_on_completion enter"
+        );
+    }
     // Lock-free fast path when the fence has already reached `value`.
     if fence.value.load(Ordering::Acquire) >= value {
         if !event.is_null() {
@@ -159,13 +188,22 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
         if crate::host::late() {
             crate::host::settle_for_fence();
             if fence.value.load(Ordering::Acquire) >= value {
+                if divergence_trace_on() {
+                    tracing::info!(value, backend = %advance_probe_backend(), "divergence-trace: fence set_event_on_completion settled-now");
+                }
                 return S_OK;
+            }
+            if divergence_trace_on() {
+                tracing::info!(value, current = fence.value.load(Ordering::Acquire), backend = %advance_probe_backend(), "divergence-trace: fence set_event_on_completion refused-e_notimpl-after-settle");
             }
             tracing::warn!(value, "fence: a blocking wait (no event) is not implemented; refused");
             return E_NOTIMPL;
         }
         // shortcut: a null event means "block until reached"; nothing can
         // reach it while no GPU work runs, so fail instead of hanging.
+        if divergence_trace_on() {
+            tracing::info!(value, current = fence.value.load(Ordering::Acquire), backend = %advance_probe_backend(), "divergence-trace: fence set_event_on_completion refused-e_notimpl");
+        }
         tracing::warn!(value, "fence: a blocking wait (no event) is not implemented; refused");
         return E_NOTIMPL;
     }

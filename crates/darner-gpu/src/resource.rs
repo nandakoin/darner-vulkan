@@ -1073,6 +1073,20 @@ extern "system" fn heap_desc(this: This, out: *mut HeapDesc) {
         // SAFETY: `this` is a heap; the title passes room for a description.
         unsafe { out.write((*this.cast::<Heap>()).desc) };
     }
+    if crate::fence::divergence_trace_on() {
+        // SAFETY: `this` is a heap (this fn's contract, as above).
+        let d = unsafe { (*this.cast::<Heap>()).desc };
+        tracing::info!(
+            size = d.size,
+            alignment = d.alignment,
+            flags = d.flags,
+            kind = d.properties.kind,
+            cpu_pages = d.properties.cpu_pages,
+            pool = d.properties.pool,
+            backend = %crate::fence::advance_probe_backend(),
+            "divergence-trace: heap get_desc"
+        );
+    }
 }
 
 /// A resource's memory: its own, or a range of a heap it holds a reference
@@ -3357,6 +3371,14 @@ extern "system" fn map(this: This, _sub: u32, read: *const c_void, out: *mut *mu
             // SAFETY: checked non-null; the title passes room for a pointer.
             unsafe { out.write(handle as *mut u8) };
         }
+        if crate::fence::divergence_trace_on() {
+            tracing::info!(
+                backing = "handle",
+                read_is_null = read.is_null(),
+                backend = %crate::fence::advance_probe_backend(),
+                "divergence-trace: resource map"
+            );
+        }
         return S_OK;
     }
     if !out.is_null() {
@@ -3381,6 +3403,23 @@ extern "system" fn map(this: This, _sub: u32, read: *const c_void, out: *mut *mu
             // SAFETY: as above.
             unsafe { out.write(buffer) };
         }
+    }
+    if crate::fence::divergence_trace_on() {
+        let out_ptr = if out.is_null() {
+            0usize
+        } else {
+            // SAFETY: checked non-null above when written; reading the
+            // pointer value back is observation only.
+            let p = unsafe { *out };
+            p as usize
+        };
+        tracing::info!(
+            dimension = resource(this).desc.dimension,
+            read_is_null = read.is_null(),
+            out_is_data = out_ptr == resource(this).data() as usize && out_ptr != 0,
+            backend = %crate::fence::advance_probe_backend(),
+            "divergence-trace: resource map"
+        );
     }
     S_OK
 }
@@ -3427,6 +3466,23 @@ extern "system" fn resource_desc(this: This, out: *mut ResourceDesc) {
     if !out.is_null() {
         // SAFETY: checked non-null; the title passes room for a description.
         unsafe { out.write(resource(this).desc) };
+    }
+    if crate::fence::divergence_trace_on() {
+        let d = resource(this).desc;
+        tracing::info!(
+            dimension = d.dimension,
+            alignment = d.alignment,
+            width = d.width,
+            height = d.height,
+            depth_or_array_size = d.depth_or_array_size,
+            mip_levels = d.mip_levels,
+            format = d.format,
+            sample_count = d.sample_count,
+            layout = d.layout,
+            flags = d.flags,
+            backend = %crate::fence::advance_probe_backend(),
+            "divergence-trace: resource get_desc"
+        );
     }
 }
 /// Device method `GetCustomHeapProperties`, returning its struct through a

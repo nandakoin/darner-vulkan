@@ -258,6 +258,35 @@ const OPTIONS: [u32; 16] = [
 ];
 
 extern "system" fn check_feature_support(
+    this: This,
+    feature: u32,
+    data: *mut c_void,
+    size: u32,
+) -> HRESULT {
+    let hr = check_feature_support_inner(this, feature, data, size);
+    if crate::fence::divergence_trace_on() {
+        // Guest-visible out-words (first 4), read back after the fill;
+        // sizes are checked by the inner call, this only observes.
+        let mut words = [0u32; 4];
+        if !data.is_null() && size >= 4 {
+            let n = (size.min(16) / 4) as usize;
+            for (i, w) in words.iter_mut().take(n).enumerate() {
+                *w = unsafe { data.cast::<u32>().add(i).read_unaligned() };
+            }
+        }
+        tracing::info!(
+            feature,
+            size,
+            hr,
+            words = ?words,
+            backend = %crate::fence::advance_probe_backend(),
+            "divergence-trace: device check_feature_support"
+        );
+    }
+    hr
+}
+
+extern "system" fn check_feature_support_inner(
     _: This,
     feature: u32,
     data: *mut c_void,
