@@ -1,1 +1,8 @@
+# Rust build output (the workspace's target dir and any per-profile dirs
+# such as target-p2).
 target/
+target-p2/
+
+# Per-user local config: a copy of darner.example.toml pointed at your own
+# game, cache and data folders. Never commit real paths.
+darner.toml

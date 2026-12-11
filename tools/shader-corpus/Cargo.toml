@@ -1,0 +1,15 @@
+[package]
+name = "shader-corpus"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Run every shader the title created through the SPIR-V emitter and report what fails, by name"
+
+# Not a member of the darner workspace: a standalone helper, like
+# `tools/perf/profile-summary`. Its own target dir, so it cannot collide with the
+# main build's lock.
+[workspace]
+
+[dependencies]
+darner-shader = { path = "../../crates/darner-shader", features = ["vulkan"] }
+spirv-tools = { version = "0.13", default-features = false, features = ["use-compiled-tools"] }
