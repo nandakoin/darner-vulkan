@@ -78,6 +78,15 @@ pub const PUSH_REPLAYED: &str = "replay::push::replayed";
 /// Root constants whose recorded range does not fit the layout's
 /// declared push range (named skip; the draw still records).
 pub const PUSH_OUT_OF_RANGE: &str = "replay::push::out-of-range";
+/// A vertex/index view whose guest bytes could not be mirrored
+/// (no readable guest memory at the recorded address/size).
+pub const BIND_VB_UNRESOLVED: &str = "replay::bind::vb-unresolved";
+pub const BIND_IB_UNRESOLVED: &str = "replay::bind::ib-unresolved";
+/// An index-buffer format with no confirmed VkIndexType mapping.
+pub const BIND_IB_FORMAT: &str = "replay::bind::ib-format";
+/// Set 1 (root descriptors) not yet written/bound at draw time —
+/// shadow-store writes are binding rung B3; counted per guest draw.
+pub const BIND_SET1_NOT_WRITTEN: &str = "replay::bind::set1-not-written";
 
 
 /// The state a draw needs, accumulated from the state-setting records.
@@ -829,6 +838,74 @@ fn solid_pipeline(runtime: &Runtime, format: vk::Format) -> Option<vk::Pipeline>
     held.as_ref().map(|p| p.pipeline.pipeline())
 }
 
+/// A host-visible mirror of one guest buffer range (binding rung
+/// B2): created once per (address, size), contents refreshed from
+/// guest memory on every bind — the guest may rewrite between
+/// frames, and option-(b) replay reads at Present by design.
+/// Process-lifetime like the pipelines; never destroyed.
+struct GuestBuf {
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+}
+
+static GUEST_BUFFERS: LazyLock<Mutex<std::collections::HashMap<(u64, u32), Option<GuestBuf>>>> =
+    LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+/// The mirrored buffer for guest range `[addr, addr+size)`, refreshed
+/// from guest memory now. `None` (named upstream) when the guest
+/// address is unreadable or creation fails.
+fn guest_buffer(runtime: &Runtime, addr: u64, size: u32) -> Option<vk::Buffer> {
+    if size == 0 {
+        return None;
+    }
+    let ptr = crate::pieces::readable(addr, size as u64, crate::pieces::Reader::Map);
+    if ptr == 0 {
+        return None;
+    }
+    let device = runtime.device();
+    let mut held = GUEST_BUFFERS.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = held.entry((addr, size)).or_insert_with(|| {
+        let info = vk::BufferCreateInfo::default()
+            .size(size as u64)
+            .usage(
+                vk::BufferUsageFlags::VERTEX_BUFFER
+                    | vk::BufferUsageFlags::INDEX_BUFFER
+                    | vk::BufferUsageFlags::TRANSFER_DST,
+            );
+        // SAFETY: plain creation; requirements queried before binding.
+        let buffer = unsafe { device.create_buffer(&info, None) }.ok()?;
+        let req = unsafe { device.get_buffer_memory_requirements(buffer) };
+        let memory = super::memory::allocate(
+            runtime,
+            &req,
+            super::memory::Kind::Upload,
+            false,
+            false,
+            "guest replay buffer",
+        )?;
+        // SAFETY: fresh buffer, fits its requirements.
+        unsafe { device.bind_buffer_memory(buffer, memory.0, 0) }.ok()?;
+        Some(GuestBuf {
+            buffer,
+            memory: memory.0,
+        })
+    });
+    let buf = entry.as_ref()?;
+    // Refresh from current guest bytes (host-visible mirror).
+    // SAFETY: `ptr` is the readable guest pointer for this range;
+    // `size` bytes were just validated by `readable`.
+    let mapped = unsafe {
+        device.map_memory(buf.memory, 0, size as u64, vk::MemoryMapFlags::empty())
+    }
+    .ok()?;
+    unsafe {
+        std::ptr::copy_nonoverlapping(ptr as *const u8, mapped as *mut u8, size as usize)
+    };
+    // SAFETY: the mapping above is live.
+    unsafe { device.unmap_memory(buf.memory) };
+    Some(buf.buffer)
+}
+
 /// What one [`execute`] call did, for the log line. Counted into coverage
 /// as it goes, so the status line carries the same numbers.
 #[derive(Debug, Default, Clone)]
@@ -1013,6 +1090,8 @@ pub fn execute(
             Record::Draw {
                 vertices,
                 instances,
+                start_vertex,
+                start_instance,
                 ..
             } => {
                 record_draw(
@@ -1022,6 +1101,10 @@ pub fn execute(
                     &state,
                     *vertices,
                     *instances,
+                    0,
+                    0,
+                    *start_vertex,
+                    *start_instance,
                     false,
                     solid_on,
                     cap_first_only,
@@ -1043,6 +1126,9 @@ pub fn execute(
             Record::DrawIndexed {
                 indices,
                 instances,
+                start_index,
+                vertex_offset,
+                start_instance,
                 ..
             } => {
                 // The solid pair reads no buffers, so an indexed draw's
@@ -1055,6 +1141,10 @@ pub fn execute(
                     &state,
                     *indices,
                     *instances,
+                    *start_index,
+                    *vertex_offset,
+                    0,
+                    *start_instance,
                     true,
                     solid_on,
                     cap_first_only,
@@ -1087,6 +1177,10 @@ fn record_draw(
     state: &ReplayState,
     vertices: u32,
     instances: u32,
+    start_index: u32,
+    vertex_offset: i32,
+    first_vertex: u32,
+    first_instance: u32,
     indexed: bool,
     solid_on: bool,
     cap_first_only: bool,
@@ -1173,8 +1267,18 @@ fn record_draw(
         &strides,
         current_present_format(runtime),
     ) {
-        Ok((pipe, layout, range)) => {
+        Ok((pipe, layout, range, sets, bind_mask)) => {
             super::record::bind_pipeline(runtime, cmd, pipe);
+            // Factory-allocated sets: immutable samplers (set 0, only
+            // when declared) + heaps (set 2). Set 1 binds with shadow
+            // writes (B3); counted interim per draw.
+            if bind_mask & 1 != 0 {
+                super::record::bind_descriptor_set(runtime, cmd, layout, 0, &sets[0..1]);
+            }
+            if bind_mask & 4 != 0 {
+                super::record::bind_descriptor_set(runtime, cmd, layout, 2, &sets[2..3]);
+            }
+            coverage::skipped(BIND_SET1_NOT_WRITTEN);
             // Push after bind (per-layout tracking), full declared
             // range from the accumulated scratch, zero where unwritten.
             if range > 0 {
@@ -1201,7 +1305,63 @@ fn record_draw(
                 1.0,
             );
             super::record::set_scissor(runtime, cmd, 0, 0, extent.width, extent.height);
-            super::record::draw(runtime, cmd, vertices.max(3), instances.max(1), 0, 0);
+            // Vertex buffers from recorded views (mirrored guest bytes,
+            // refreshed per bind). Unresolvable view = named refusal of
+            // this draw, never an invalid bind.
+            for (slot, view) in state.vertex_buffers.iter().enumerate() {
+                let Some((addr, size, _stride)) = view else { continue };
+                match guest_buffer(runtime, *addr, *size) {
+                    Some(buf) => {
+                        super::record::bind_vertex_buffer(runtime, cmd, slot as u32, buf, 0)
+                    }
+                    None => {
+                        coverage::skipped(BIND_VB_UNRESOLVED);
+                        rep.refused += 1;
+                        return;
+                    }
+                }
+            }
+            if indexed {
+                let Some((addr, size, format)) = state.index_buffer else {
+                    coverage::skipped(BIND_IB_UNRESOLVED);
+                    rep.refused += 1;
+                    return;
+                };
+                // DXGI index formats (format.rs table): 57=R16_UINT, 42=R32_UINT.
+                let itype = match format {
+                    57 => vk::IndexType::UINT16,
+                    42 => vk::IndexType::UINT32,
+                    _ => {
+                        coverage::skipped(BIND_IB_FORMAT);
+                        rep.refused += 1;
+                        return;
+                    }
+                };
+                let Some(buf) = guest_buffer(runtime, addr, size) else {
+                    coverage::skipped(BIND_IB_UNRESOLVED);
+                    rep.refused += 1;
+                    return;
+                };
+                super::record::bind_index_buffer(runtime, cmd, buf, 0, itype);
+                super::record::draw_indexed(
+                    runtime,
+                    cmd,
+                    vertices,
+                    instances.max(1),
+                    start_index,
+                    vertex_offset,
+                    first_instance,
+                );
+            } else {
+                super::record::draw(
+                    runtime,
+                    cmd,
+                    vertices.max(3),
+                    instances.max(1),
+                    first_vertex,
+                    first_instance,
+                );
+            }
             rep.drawn += 1;
             if rep.first_draw_pipeline.is_none() {
                 rep.first_draw_pipeline = Some(key.clone());

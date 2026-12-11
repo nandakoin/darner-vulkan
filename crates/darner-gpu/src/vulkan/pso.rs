@@ -143,6 +143,14 @@ struct PsoKey {
 struct CachedPipe {
     pipeline: Graphics,
     layout: descriptor::Layout,
+    /// This pipeline's allocated descriptor sets (pool-owned,
+    /// process-lifetime like the pipeline itself).
+    pool: descriptor::Pool,
+    sets: [vk::DescriptorSet; 3],
+    /// Sets the consumer binds per draw: bit0 = set 0 (only when the
+    /// layout declares immutable samplers), bit2 = heap set 2.
+    /// Set 1 joins when shadow writes land (binding rung B3).
+    bind_mask: u32,
 }
 
 static PIPES: LazyLock<Mutex<HashMap<PsoKey, CachedPipe>>> =
@@ -193,7 +201,7 @@ pub(crate) fn guest_pipeline(
     topology: u32,
     strides: &[(u32, u32)],
     present_format: vk::Format,
-) -> Result<(vk::Pipeline, vk::PipelineLayout, u32), PsoRefusal> {
+) -> Result<(vk::Pipeline, vk::PipelineLayout, u32, [vk::DescriptorSet; 3], u32), PsoRefusal> {
     let key_label = format!("vertex:{vs_hash} pixel:{ps_hash}");
     match make(
         runtime,
@@ -221,7 +229,7 @@ fn make(
     topology: u32,
     strides: &[(u32, u32)],
     present_format: vk::Format,
-) -> Result<(vk::Pipeline, vk::PipelineLayout, u32), PsoRefusal> {
+) -> Result<(vk::Pipeline, vk::PipelineLayout, u32, [vk::DescriptorSet; 3], u32), PsoRefusal> {
     // 4 = TRIANGLE_LIST (purple census). 17 refuses named: guest 17 is
     // Xbox RECTANGLES (draw.rs RECTANGLES=17; the D3D12 host completes
     // rects CPU-side via primitive.rs expand_rects before host topology
@@ -289,6 +297,8 @@ fn make(
                 cached.pipeline.pipeline(),
                 cached.layout.pipeline_layout(),
                 range,
+                cached.sets,
+                cached.bind_mask,
             ));
         }
     }
@@ -500,20 +510,52 @@ fn make(
         depth,
         samples: vk::SampleCountFlags::TYPE_1,
     };
-    let Some(pipeline) = pipeline::create(runtime, &layout, &info) else {
+    let Some(mut pipeline) = pipeline::create(runtime, &layout, &info) else {
         // SAFETY: nothing uses the layout.
         unsafe { layout.destroy(runtime) };
         return Err(PsoRefusal::CreationRefused);
     };
+    // Descriptor sets for this pipeline (allocated after creation, so
+    // a refused creation leaks no pool): set 0 only when the layout
+    // declares immutable samplers, set 2 (heaps) always; set 1 binds
+    // when shadow writes land (B3).
+    let Some(pool) = descriptor::Pool::new(runtime, 1) else {
+        // SAFETY: nothing submitted yet.
+        unsafe {
+            pipeline.destroy(runtime);
+            layout.destroy(runtime);
+        }
+        return Err(PsoRefusal::LayoutFailed(
+            "descriptor pool could not be made".into(),
+        ));
+    };
+    let Some(sets) = pool.allocate(runtime, &layout) else {
+        // SAFETY: nothing submitted yet.
+        unsafe {
+            pipeline.destroy(runtime);
+            layout.destroy(runtime);
+        }
+        return Err(PsoRefusal::LayoutFailed(
+            "descriptor sets could not be allocated".into(),
+        ));
+    };
+    let bind_mask = (if samplers > 0 { 1 } else { 0 }) | 0b100;
     let range = push_range_of(&layout);
     let out = (
         pipeline.pipeline(),
         layout.pipeline_layout(),
         range,
+        sets,
+        bind_mask,
     );
     let mut held = PIPES.lock().unwrap_or_else(|e| e.into_inner());
-    held.entry(key)
-        .or_insert(CachedPipe { pipeline, layout });
+    held.entry(key).or_insert(CachedPipe {
+        pipeline,
+        layout,
+        pool,
+        sets,
+        bind_mask,
+    });
     Ok(out)
 }
 

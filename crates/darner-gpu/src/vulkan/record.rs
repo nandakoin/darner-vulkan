@@ -96,6 +96,30 @@ pub(crate) fn bind_roots(
     }
 }
 
+/// Binds descriptor sets starting at `first_set` (graphics point).
+/// The caller binds only the sets the layout declares for this draw
+/// (immutable samplers + heaps in v1; roots join when shadow writes
+/// land).
+pub(crate) fn bind_descriptor_set(
+    runtime: &Runtime,
+    cmd: vk::CommandBuffer,
+    pipeline_layout: vk::PipelineLayout,
+    first_set: u32,
+    sets: &[vk::DescriptorSet],
+) {
+    // SAFETY: `cmd` is recording and the sets/layout are alive.
+    unsafe {
+        runtime.device().cmd_bind_descriptor_sets(
+            cmd,
+            vk::PipelineBindPoint::GRAPHICS,
+            pipeline_layout,
+            first_set,
+            sets,
+            &[],
+        )
+    };
+}
+
 /// Pushes the root constants (`b0 space0`), the D3D12 root constants block.
 ///
 /// `bytes` is the user data, little-endian as the title wrote it, written
