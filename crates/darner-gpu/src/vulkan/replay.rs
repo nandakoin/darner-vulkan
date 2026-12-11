@@ -898,6 +898,24 @@ fn b3_images_on() -> bool {
     ON.load(Ordering::Relaxed)
 }
 
+/// Heap-buffer-fill bisect toggle (`DARNER_VULKAN_B3_BUFFERS=0`
+/// disables the HEAP_VIEWS fills; paired with `B3_IMAGES`/`B3_LIST`
+/// to isolate the early device-lost at purple transition).
+fn b3_buffers_on() -> bool {
+    static INIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+    if !INIT.load(Ordering::Relaxed) {
+        if matches!(
+            std::env::var("DARNER_VULKAN_B3_BUFFERS").as_deref(),
+            Ok("0" | "false" | "off" | "no")
+        ) {
+            ON.store(false, Ordering::Relaxed);
+        }
+        INIT.store(true, Ordering::Relaxed);
+    }
+    ON.load(Ordering::Relaxed)
+}
+
 /// `DARNER_VULKAN_TRACE_IMAGES=1`: one log line per mirrored texture
 /// (dims/format/detiled nonzero bytes/upload result) — the
 /// black-screen data-side discriminator for the heap image fills.
@@ -2357,6 +2375,7 @@ fn record_draw(
             // per execute: guest CBV/SRV/UAV heap buffer records into
             // set-2 HEAP_VIEWS slots.
             if bind_mask & 4 != 0
+                && b3_buffers_on()
                 && let Some(h) = state.heaps.first().copied()
                 && !heap_done.contains(&(key.clone(), h))
             {
