@@ -191,6 +191,7 @@ mod op {
     pub const CONSTANT: u32 = 43;
     pub const CONSTANT_COMPOSITE: u32 = 44;
     pub const CONSTANT_NULL: u32 = 46;
+    pub const UNDEF: u32 = 1;
     pub const FUNCTION: u32 = 54;
     pub const FUNCTION_PARAMETER: u32 = 55;
     pub const FUNCTION_END: u32 = 56;
@@ -1640,23 +1641,35 @@ pub(crate) fn write(
         // crash on it. `OpConstantNull` is the SPIR-V form for any constant
         // whose type is a pointer, regardless of which `Const` variant it is.
         if let Some(TypeDef::Ptr(_, space)) = module.types.get(ty.0 as usize) {
-            // spirv-val rejects `OpConstantNull` for some pointer classes but
-            // not others — measured, not guessed: Private and Workgroup nulls
-            // validate (2,863 corpus Ps modules carry Private pointer nulls
-            // and are valid, run 6); UniformConstant is rejected ("Instruction
-            // may only return a logical pointer in the StorageBuffer or
-            // Workgroup storage classes" — in-game class 5, `%72 =
-            // OpConstantNull %_ptr_UniformConstant__struct_31`, under the old
-            // scope-number mapping). `storage_class` today produces only
-            // Private/Workgroup, so this guard is unreachable now; it exists
-            // so a future mapping change refuses named instead of emitting
-            // INVALID SPIR-V. See `pointer_null_class_legal`.
+            // `OpConstantNull` may only return a logical pointer in the
+            // StorageBuffer or Workgroup storage classes (with the
+            // variable-pointers capabilities) — upstream spirv-val's
+            // `ValidateLogicalPointerReturns`. Private (space 0, the
+            // corpus's 2,863 Ps modules) is INVALID there; our
+            // spirv-tools 0.13.3 predates that validator file and accepted
+            // them, which is the whole game-vs-corpus class-5 divergence.
+            // See `pointer_null_class_legal` and the `OpUndef` arm below.
             if !pointer_null_class_legal(storage_class(*space)) {
-                return Err(Unwritable::Unsupported(
-                    "a pointer constant in a storage class that cannot hold a logical null",
-                ));
+                // `OpConstantNull` returning a pointer in a class other
+                // than Workgroup/StorageBuffer is INVALID under the
+                // logical-pointer-returns rule (upstream
+                // `validate_logical_pointers.cpp`, absent from our
+                // spirv-tools 0.13.3 — which is why the corpus gate
+                // accepted these modules while the Vulkan validation
+                // layer, api 1.4.370, rejected them in-game: class 5,
+                // `%93 = OpConstantNull %_ptr_Private__struct_35`).
+                // `OpUndef` of the same pointer type is exempt from that
+                // rule ("Core spec bugs" carve-out) and is the correct
+                // rendering of a DXIL `undef` pointer constant, which is
+                // what these are: function-declaration nulls, never
+                // dereferenced (measured: unreferenced in
+                // `d166-VS`/`edc1-PS` corpus words). Emit `OpUndef`
+                // instead of refusing — a clean refusal would drop every
+                // shader carrying one of these dead constants.
+                w.result(op::UNDEF, ty_id, id, &[]);
+            } else {
+                w.result(op::CONSTANT_NULL, ty_id, id, &[]);
             }
-            w.result(op::CONSTANT_NULL, ty_id, id, &[]);
             continue;
         }
         match c {
@@ -5280,19 +5293,20 @@ fn storage_class(space: u32) -> u32 {
 
 /// Whether `OpConstantNull` may return a pointer of this storage class.
 ///
-/// Measured with spirv-val (Vulkan 1.3), not guessed: Private and Workgroup
-/// validate — 2,863 corpus Ps modules carry Private-class pointer nulls and
-/// are valid at run 6, and a Workgroup null validates in
-/// `a_pointer_constant_in_a_private_class_refuses`. UniformConstant is
-/// rejected ("Instruction may only return a logical pointer in the
-/// StorageBuffer or Workgroup storage classes … %_ptr_UniformConstant_…"),
-/// which is what in-game class 5 was under the old scope-number mapping.
-/// StorageBuffer is legal by the same message. Every other class is refused
-/// conservatively: `storage_class` produces only Private/Workgroup today, so
-/// an unlisted class here means the mapping changed and the emission must be
-/// re-proven before it ships.
+/// The rule is upstream spirv-val's `ValidateLogicalPointerReturns`
+/// (`validate_logical_pointers.cpp`): `OpConstantNull` is in the
+/// capability-gated group, legal only for StorageBuffer with
+/// `VariablePointersStorageBuffer` or Workgroup with `VariablePointers`.
+/// Private is therefore **always** INVALID there — including the
+/// 2,863 corpus Ps modules carrying Private nulls that "validated" at
+/// run 6, because our spirv-tools 0.13.3 validator predates that file
+/// (its `ValidateConstantNull` checks nullability only). The in-game
+/// layer (api 1.4.370) rejected the same words (class 5). Classes
+/// outside the legal set emit `OpUndef` instead (exempt from the rule);
+/// see the emission site. `storage_class` produces only
+/// Private/Workgroup today, so the illegal arm is the Private case.
 fn pointer_null_class_legal(class: u32) -> bool {
-    matches!(class, SC_PRIVATE | SC_WORKGROUP | SC_STORAGE_BUFFER)
+    matches!(class, SC_WORKGROUP | SC_STORAGE_BUFFER)
 }
 
 /// The execution model for a stage.
@@ -5861,23 +5875,22 @@ mod tests {
     }
 
     /// A pointer-typed constant (`OpConstantNull`) in a storage class
-    /// spirv-val rejects must refuse named; in the classes it accepts it
-    /// emits and validates. Measured with spirv-val (Vulkan 1.3):
-    /// Private ✓ (2,863 corpus Ps modules carry Private pointer nulls and
-    /// are valid at run 6 — refusing them, as an earlier version of this
-    /// guard did, collapsed the corpus by 1,387 Ps), Workgroup ✓,
-    /// UniformConstant ✗ (in-game class 5: `%72 = OpConstantNull
-    /// %_ptr_UniformConstant__struct_31` under the old scope-number mapping,
-    /// `vkCreateShaderModule` x3 at `efa4a8e`). `storage_class` produces only
-    /// Private/Workgroup today, so the illegal arm is unreachable through
-    /// `ptr_in`; it is pinned by the predicate assert below, and the two
-    /// reachable arms are pinned by real modules validating.
+    /// `OpConstantNull` of a pointer in a class the logical-pointer-returns
+    /// rule rejects (Private — the corpus's 2,863 Ps modules, class 5
+    /// in-game) must emit `OpUndef` of the same type instead: exempt from
+    /// the rule, valid under both validators, and the correct rendering of
+    /// a DXIL `undef` pointer constant. Workgroup/StorageBuffer keep
+    /// `OpConstantNull`. Our spirv-tools 0.13.3 validator lacks the rule
+    /// entirely, so the opcode scan below is what pins the fix — the
+    /// validate call alone would pass either way.
     #[test]
     fn a_pointer_constant_in_a_private_class_refuses() {
-        // The predicate encodes the spirv-val-probed legal set. UniformConstant
-        // is the in-game class-5 rejection; every class the emitter cannot
-        // produce today is refused until re-proven.
-        assert!(pointer_null_class_legal(SC_PRIVATE));
+        // The predicate encodes the upstream legal set (StorageBuffer +
+        // VariablePointersStorageBuffer, Workgroup + VariablePointers).
+        // Private is NOT legal: that was the class-5 bug — `spirv-tools`
+        // 0.13.3 accepted Private nulls, the validation layer (1.4.370)
+        // rejected them.
+        assert!(!pointer_null_class_legal(SC_PRIVATE));
         assert!(pointer_null_class_legal(SC_WORKGROUP));
         assert!(pointer_null_class_legal(SC_STORAGE_BUFFER));
         assert!(!pointer_null_class_legal(SC_UNIFORM_CONSTANT));
@@ -5922,7 +5935,8 @@ mod tests {
                 panic!("spirv-val rejected the {what} pointer-null module: {e}");
             }
         }
-        // Private class (space 0): the corpus shape — emits and validates.
+        // Private class (space 0): the corpus shape — must emit OpUndef,
+        // never OpConstantNull, and validate under both validators.
         let m = module_with_ptr_const(0);
         let flow = structure(&program());
         assert!(flow.refused.is_none(), "the block structures: {:?}", flow.refused);
@@ -5940,6 +5954,22 @@ mod tests {
             .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
             .collect();
         validate(&words, "private");
+        // Opcode scan: no OpConstantNull (46) anywhere; at least one OpUndef
+        // (1) of a pointer type. 0.13.3's validator cannot see the bug this
+        // fixed, so the words themselves are the assertion.
+        let mut saw_undef = false;
+        let mut i = 5usize;
+        while i < words.len() {
+            let w0 = words[i];
+            let op = w0 & 0xffff;
+            let count = (w0 >> 16) as usize;
+            assert_ne!(op, 46, "no OpConstantNull in a Private pointer module");
+            if op == 1 {
+                saw_undef = true;
+            }
+            i += count.max(1);
+        }
+        assert!(saw_undef, "the Private pointer constant emits OpUndef");
         // Workgroup class (space 3, LDS): legal — emits and validates.
         let m = module_with_ptr_const(3);
         let flow = structure(&program());
