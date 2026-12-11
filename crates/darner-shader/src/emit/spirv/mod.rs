@@ -112,6 +112,41 @@ pub(crate) fn translate_module(
     }
 }
 
+/// One statically-used vertex-input scalar: an `Input` variable carrying a
+/// `Location` decoration, reached by a `loadInput` (the writer declares a
+/// variable only for a (element, rowindex, col) a load names — there are no
+/// dead `Location` inputs in our modules, so this list *is* the used set;
+/// see `vertex_input_count`'s note). One entry per scalar variable:
+/// components of one recorded D3D12 element appear as one entry each at the
+/// same location with increasing `component` (0 when the `Component`
+/// decoration is absent).
+///
+/// The host's zero-fill follow-up (synthetic attributes for used locations
+/// the recorded layout lacks, over a dummy binding) needs exactly this: the
+/// used location set plus each scalar's kind, not a raw count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct VertexInput {
+    pub location: u32,
+    pub component: u32,
+    pub kind: ScalarKind,
+}
+
+/// The scalar type of an I/O variable's pointee, read off the emitted
+/// words: `OpTypeFloat` width, `OpTypeInt` (width, signedness), or
+/// `OpTypeBool`. The factory maps it to a `VkFormat` for the synthetic
+/// zero-fill attributes. (Our writer currently emits only f32, i32-as-
+/// unsigned, and bool pointees for I/O variables — `io_scalar_ty` — but the
+/// scan reports whatever the words say, so a future f16/int16 input flows
+/// through without a meta change.)
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ScalarKind {
+    Float(u32),
+    Int(u32, bool),
+    Bool,
+    #[default]
+    Unknown,
+}
+
 /// What the host's pipeline factory needs to know about a module that the
 /// DXIL-side lists on [`super::HostShader`] do not carry: the typed texture
 /// UAV slots (for `root_uav_images`), how many vertex inputs the VS declares
@@ -126,7 +161,20 @@ pub struct ShaderMeta {
     pub texture_uav_slots: Vec<u32>,
     /// `Input` variables carrying a `Location` decoration (built-in inputs
     /// such as `VertexIndex` carry `BuiltIn` instead and are not counted).
+    ///
+    /// Semantics (DS1 `MSG-1905` ask): this is the **statically-used** set,
+    /// not "everything decorated incl. dead". The writer declares an input
+    /// variable only for an (element, rowidx, col) triple a `loadInput`
+    /// actually names (`writer.rs` I/O pre-scan), so there are no dead
+    /// location inputs to inflate the count. The purple VS (`d166…`) counts
+    /// 12 against a 3-element recorded layout because the 12 are scalar
+    /// components the guest reads (`loadInput` names 12 (row, col) triples);
+    /// the recorded elements cover several of them at once. For the set of
+    /// used locations + kinds, use [`ShaderMeta::vertex_inputs`].
     pub vertex_input_count: u32,
+    /// The used vertex-input scalars (location, component, kind), sorted.
+    /// Empty for non-VS stages and for VS stages with only built-in inputs.
+    pub vertex_inputs: Vec<VertexInput>,
     /// `Output` variables carrying a `Location` decoration. `FragDepth`
     /// carries `BuiltIn` and is not counted.
     pub colour_outputs: u32,
@@ -138,7 +186,12 @@ pub fn shader_meta(spirv: &[u8]) -> ShaderMeta {
     // SPIR-V numbers (spirv.hpp), mirrored from writer.rs `op`/`dec`.
     const OP_VARIABLE: u32 = 59;
     const OP_DECORATE: u32 = 71;
+    const OP_TYPE_FLOAT: u32 = 22;
+    const OP_TYPE_INT: u32 = 21;
+    const OP_TYPE_BOOL: u32 = 20;
+    const OP_TYPE_POINTER: u32 = 23;
     const DEC_LOCATION: u32 = 30;
+    const DEC_COMPONENT: u32 = 29;
     const DEC_BINDING: u32 = 33;
     const DEC_DESCRIPTOR_SET: u32 = 34;
     const SC_UNIFORM_CONSTANT: u32 = 0;
@@ -156,9 +209,18 @@ pub fn shader_meta(spirv: &[u8]) -> ShaderMeta {
         .collect();
     // Variable id -> storage class; decorated id -> (location, binding, set).
     let mut class_of: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
-    let mut location_of: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut location_of: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+    let mut component_of: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
     let mut binding_of: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
     let mut set_of: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+    // Type id -> pointee scalar kind (for pointer types: the pointee kind;
+    // for a var's result type that is the pointee). Walking both directions
+    // so section order (types before decorations before variables) is free.
+    let mut pointee_of: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+    let mut kind_of: std::collections::HashMap<u32, ScalarKind> =
+        std::collections::HashMap::new();
+    // Variable id -> its result type id (the OpTypePointer).
+    let mut var_ty_of: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
     let mut i = 5usize; // skip the header
     while i < words.len() {
         let word0 = words[i];
@@ -171,11 +233,15 @@ pub fn shader_meta(spirv: &[u8]) -> ShaderMeta {
         match opcode {
             OP_VARIABLE if ops.len() >= 3 => {
                 // [result type, result id, storage class, ...]
+                var_ty_of.insert(ops[1], ops[0]);
                 class_of.insert(ops[1], ops[2]);
             }
             OP_DECORATE if ops.len() >= 3 => match ops[1] {
                 DEC_LOCATION => {
-                    location_of.insert(ops[0]);
+                    location_of.insert(ops[0], ops[2]);
+                }
+                DEC_COMPONENT => {
+                    component_of.insert(ops[0], ops[2]);
                 }
                 DEC_BINDING => {
                     binding_of.insert(ops[0], ops[2]);
@@ -185,14 +251,40 @@ pub fn shader_meta(spirv: &[u8]) -> ShaderMeta {
                 }
                 _ => {}
             },
+            OP_TYPE_POINTER if ops.len() >= 3 => {
+                // [result id, storage class, pointee type id, ...]
+                pointee_of.insert(ops[0], ops[2]);
+            }
+            OP_TYPE_FLOAT if ops.len() >= 2 => {
+                kind_of.insert(ops[0], ScalarKind::Float(ops[1]));
+            }
+            OP_TYPE_INT if ops.len() >= 3 => {
+                kind_of.insert(ops[0], ScalarKind::Int(ops[1], ops[2] != 0));
+            }
+            OP_TYPE_BOOL if ops.len() >= 1 => {
+                kind_of.insert(ops[0], ScalarKind::Bool);
+            }
             _ => {}
         }
         i += count;
     }
     for (id, class) in &class_of {
         match *class {
-            SC_INPUT if location_of.contains(id) => meta.vertex_input_count += 1,
-            SC_OUTPUT if location_of.contains(id) => meta.colour_outputs += 1,
+            SC_INPUT if location_of.contains_key(id) => {
+                meta.vertex_input_count += 1;
+                let kind = var_ty_of
+                    .get(id)
+                    .and_then(|ptr| pointee_of.get(ptr))
+                    .and_then(|pointee| kind_of.get(pointee))
+                    .copied()
+                    .unwrap_or_default();
+                meta.vertex_inputs.push(VertexInput {
+                    location: *location_of.get(id).unwrap_or(&0),
+                    component: component_of.get(id).copied().unwrap_or(0),
+                    kind,
+                });
+            }
+            SC_OUTPUT if location_of.contains_key(id) => meta.colour_outputs += 1,
             SC_UNIFORM_CONSTANT => {
                 if set_of.get(id) == Some(&SET_ROOTS) {
                     if let Some(&b) = binding_of.get(id) {
@@ -207,6 +299,7 @@ pub fn shader_meta(spirv: &[u8]) -> ShaderMeta {
     }
     meta.texture_uav_slots.sort_unstable();
     meta.texture_uav_slots.dedup();
+    meta.vertex_inputs.sort_unstable();
     meta
 }
 
@@ -2667,7 +2760,7 @@ pub(crate) fn barrier_compute() -> Result<Vec<u8>, writer::Unwritable> {
 
 #[cfg(test)]
 mod meta_tests {
-    use super::shader_meta;
+    use super::{shader_meta, ScalarKind, VertexInput};
 
     fn words_to_bytes(words: &[u32]) -> Vec<u8> {
         words.iter().flat_map(|w| w.to_le_bytes()).collect()
@@ -2717,10 +2810,35 @@ mod meta_tests {
         words.extend(inst(OP_DECORATE, &[15, DEC_BINDING, 3075]));
         words.extend(inst(OP_DECORATE, &[16, DEC_BINDING, 2048]));
         words.extend(inst(OP_DECORATE, &[17, DEC_BINDING, 3075]));
+        // The fixture's OP_VARIABLEs all name result type 2, so %2 is the
+        // pointer type; make its pointee the f32 type (%20), and give %11 a
+        // Component 1 (second scalar of location 2). Type words are appended
+        // after the variables on purpose — the scan is order-free.
+        const OP_TYPE_FLOAT: u32 = 22;
+        const OP_TYPE_POINTER: u32 = 23;
+        const DEC_COMPONENT: u32 = 29;
+        words.extend(inst(OP_TYPE_FLOAT, &[20, 32])); // %20 = float 32
+        words.extend(inst(OP_TYPE_POINTER, &[2, 1, 20])); // %2 = ptr Input %20
+        words.extend(inst(OP_DECORATE, &[11, DEC_COMPONENT, 1]));
         let meta = shader_meta(&words_to_bytes(&words));
         assert_eq!(meta.vertex_input_count, 2);
         assert_eq!(meta.colour_outputs, 1);
         assert_eq!(meta.texture_uav_slots, vec![3]);
+        assert_eq!(
+            meta.vertex_inputs,
+            vec![
+                VertexInput {
+                    location: 0,
+                    component: 0,
+                    kind: ScalarKind::Float(32),
+                },
+                VertexInput {
+                    location: 2,
+                    component: 1,
+                    kind: ScalarKind::Float(32),
+                },
+            ]
+        );
         // Empty / malformed input gives zero meta, never a panic.
         assert_eq!(shader_meta(&[]), Default::default());
         assert_eq!(shader_meta(&[1, 2, 3]), Default::default());
