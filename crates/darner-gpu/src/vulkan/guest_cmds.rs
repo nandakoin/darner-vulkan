@@ -84,8 +84,10 @@ pub enum Record {
     /// handle (0: none). The replay consumer maps the handles to the images
     /// the host made for them and begins a dynamic-rendering pass.
     SetRenderTargets { rtvs: Vec<u64>, dsv: u64 },
-    /// `IASetPrimitiveTopology`: the D3D12 topology enum (0..=12). The
-    /// consumer maps it to `VkPrimitiveTopology` at replay.
+    /// `IASetPrimitiveTopology`: the guest topology enum verbatim
+    /// (two conventions in one title: Xbox 4 and PC 17 both mean
+    /// TRIANGLE_LIST — see pso.rs topology table). The consumer maps
+    /// it to `VkPrimitiveTopology` at replay, refusing unmapped values.
     SetPrimitiveTopology { topology: u32 },
     /// `SetDescriptorHeaps`: the heap handles in argument order. The
     /// replay consumer maps the address space to descriptor sets at

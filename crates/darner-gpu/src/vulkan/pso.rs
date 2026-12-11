@@ -224,15 +224,16 @@ fn make(
     present_format: vk::Format,
 ) -> Result<(vk::Pipeline, vk::PipelineLayout, u32), PsoRefusal> {
     // ---- topology (guest value -> Vk) ----
-    // 4 = TRIANGLE_LIST (purple census). 17 (loading draw) refuses
-    // named: Claude MSG-2300 hypothesis is RECTLIST (AMD console
-    // primitive numbering 0x11), which Vulkan has no equivalent for,
-    // pending DS2 verification from vertex data/GDK headers.
+    // 4 = Xbox TRIANGLELIST, 17 = PC D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST:
+    // the recorder copies the guest enum verbatim (guest_cmds doc) and
+    // draw.rs passes the same value to D3D12 unchanged, where 17 renders
+    // correctly today (DS2 MSG-1830, in-tree evidence). Two guest code
+    // paths, two conventions, one Vulkan topology.
     let vk_topology = match topology {
         1 => vk::PrimitiveTopology::POINT_LIST,
         2 => vk::PrimitiveTopology::LINE_LIST,
         3 => vk::PrimitiveTopology::LINE_STRIP,
-        4 => vk::PrimitiveTopology::TRIANGLE_LIST,
+        4 | 17 => vk::PrimitiveTopology::TRIANGLE_LIST,
         5 => vk::PrimitiveTopology::TRIANGLE_STRIP,
         other => return Err(PsoRefusal::TopologyUnsupported(other)),
     };
