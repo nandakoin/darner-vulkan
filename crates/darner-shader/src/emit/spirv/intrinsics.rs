@@ -52,6 +52,12 @@ pub(crate) enum Handle {
     RootSrv(u32),
     /// `space1 u<i>`: the root UAV at root parameter `i`.
     RootUav(u32),
+    /// `s<n> space0`: the immediate sampler at static index `n`. The host
+    /// binds all of them as one immutable array (set 0 binding 0,
+    /// `descriptor.rs`), so every `StaticSampler(n)` reaches that one array
+    /// variable through a constant access chain, unlike the per-resource
+    /// variables above.
+    StaticSampler(u32),
     /// A handle this module does not decode yet, named for the refusal.
     Unknown(&'static str),
 }
@@ -112,7 +118,7 @@ pub(crate) fn decode_binding(
         (1, 0) => Handle::RootSrv(index as u32),
         (1, 1) => Handle::RootUav(index as u32),
         // s<n> space0: an immediate sampler, which the host binds at set 0.
-        (0, 3) => Handle::Unknown("immediate sampler"),
+        (0, 3) => Handle::StaticSampler(index as u32),
         _ => Handle::Unknown("a handle binding this module does not decode"),
     }
 }

@@ -12,6 +12,7 @@
 //! | Handle | Set | Binding | Type |
 //! |---|---|---|---|
 //! | `UserData` (`b0 space0`) | — | — | `PushConstant` block of `i32` |
+//! | `StaticSampler(n)` (`s<n> space0`) | 0 | 0 (array) | immutable `OpTypeSampler` array, host count |
 //! | `RootCbv(i)` | 1 | `i` | `Uniform` block of `i32` |
 //! | `RootSrv(i)` | 1 | `1024 + i` | `StorageBuffer` runtime array of `i32` |
 //! | `RootUav(i)` | 1 | `2048 + i` | `StorageBuffer` runtime array of `i32` |
@@ -106,10 +107,14 @@ impl Bindings {
 /// have no set or binding).
 pub(crate) fn set_binding(handle: Handle) -> Option<(u32, u32)> {
     const SET_ROOTS: u32 = 1;
+    const SET_SAMPLERS: u32 = 0;
     const ROOT_SRV_BASE: u32 = 1024;
     const ROOT_UAV_BASE: u32 = 2048;
     match handle {
         Handle::UserData => None,
+        // Every immediate sampler shares the one set-0 array variable; the
+        // index `n` is an access-chain selector, not a binding.
+        Handle::StaticSampler(_) => Some((SET_SAMPLERS, 0)),
         Handle::RootCbv(i) => Some((SET_ROOTS, i)),
         Handle::RootSrv(i) => Some((SET_ROOTS, ROOT_SRV_BASE + i)),
         Handle::RootUav(i) => Some((SET_ROOTS, ROOT_UAV_BASE + i)),

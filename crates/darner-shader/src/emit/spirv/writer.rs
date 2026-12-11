@@ -432,6 +432,9 @@ const BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID: u32 = 41;
 /// Both numbers taken from the assembler.
 const BUILTIN_WORKGROUP_ID: u32 = 26;
 const BUILTIN_LOCAL_INVOCATION_ID: u32 = 27;
+/// `BuiltIn HelperInvocation` (23, spirv.hpp): whether the fragment
+/// invocation is a helper invocation (`isHelperLane.i1`, fragment only).
+const BUILTIN_HELPER_INVOCATION: u32 = 23;
 
 /// The descriptor set that holds the bindless heaps (`descriptor.rs`'s
 /// `SET_HEAPS`), and the bindings inside it: the buffer heap (`HEAP_VIEWS` = 0,
@@ -552,12 +555,19 @@ pub(crate) enum Stage {
 /// calls index into (the lowering's `Parts`): `loadInput`'s first operand is
 /// the **element index**, not a location, so the writer resolves each element
 /// to its register row, system-value built-in, and interpolation here.
+///
+/// `static_samplers` is the number of immediate samplers (`s<n>`) the stage
+/// declares (`HostShader.samplers.len()`): the host builds set 0 binding 0 as
+/// an immutable sampler array of exactly that length (`descriptor.rs`), so
+/// the shader's `OpTypeArray` must match it or the layout and the shader
+/// disagree. Zero when the shader uses no immediate sampler.
 pub(crate) fn write(
     module: &crate::emit::bitcode::View<'_>,
     flow: &Flow,
     stage: Stage,
     inputs: &[crate::emit::container::SigElement],
     outputs: &[crate::emit::container::SigElement],
+    static_samplers: u32,
 ) -> Result<Vec<u8>, Unwritable> {
     if let Some(refusal) = &flow.refused {
         return Err(Unwritable::Unstructured(refusal.clone()));
@@ -784,6 +794,11 @@ pub(crate) fn write(
     // ids with the variable ids, and frees nothing, because a handle
     // instruction never wrote a value.
     let mut bindings = super::bindings::Bindings::default();
+    // The one shared immediate-sampler array variable, when any `s<n>` handle
+    // appears. Every static-sampler handle instruction instead keeps its own
+    // fresh id (the `createHandleFromBinding` arm emits a constant access
+    // chain into this variable), mirroring a heap sampler handle.
+    let mut static_sampler_var: Option<Id> = None;
     {
         let scanned = super::bindings::Bindings::scan(module);
         // Distinct resources, in a stable order, so the module is deterministic.
@@ -791,6 +806,27 @@ pub(crate) fn write(
         for (inst, handle) in scanned {
             if let super::intrinsics::Handle::Unknown(why) = handle {
                 return Err(Unwritable::Unsupported(why));
+            }
+            if let super::intrinsics::Handle::StaticSampler(n) = handle {
+                // `n` past the host's declared array refuses by name here (the
+                // earliest point the count and the index are both known):
+                // an array smaller than the index is INVALID, a larger one
+                // disagrees with the pipeline layout the host builds.
+                if n >= static_samplers {
+                    return Err(Unwritable::Unsupported(
+                        "an immediate sampler past the declared sampler count",
+                    ));
+                }
+                if static_sampler_var.is_none() {
+                    let id = ids.take();
+                    static_sampler_var = Some(id);
+                    declared.push((handle, id, inst as u32));
+                }
+                inst_ids[inst] = ids.take();
+                bindings
+                    .by_handle
+                    .insert(inst as u32, inst_ids[inst]);
+                continue;
             }
             let var = declared.iter().find(|(h, _, _)| *h == handle).map(|&(_, id, _)| id);
             let var_id = match var {
@@ -1087,6 +1123,11 @@ pub(crate) fn write(
     let mut wave_lane_id = false;
     let mut want_group_id = false;
     let mut want_local_id = false;
+    // `isHelperLane.i1` needs the `BuiltIn HelperInvocation` variable, a
+    // fragment-only input. The lowering emits it only for pixel shaders; a
+    // non-fragment use is refused by name in the arm instead of declaring a
+    // variable spirv-val would reject in this stage.
+    let mut want_helper = false;
     // A `makeDouble`/`splitDouble`/`waveActiveOp.f64` needs the module's 64-bit
     // float and a `uvec2` to bitcast between it and its two 32-bit words.
     let mut f64_result = false;
@@ -1130,6 +1171,9 @@ pub(crate) fn write(
             }
             if name.starts_with("getDimensions") {
                 want_image_query = true;
+            }
+            if name.starts_with("isHelperLane") && matches!(stage, Stage::Fragment) {
+                want_helper = true;
             }
         }
     }
@@ -1223,6 +1267,7 @@ pub(crate) fn write(
     let lane_var_id = if wave_lane_id { ids.take() } else { 0 };
     let group_var_id = if want_group_id { ids.take() } else { 0 };
     let local_var_id = if want_local_id { ids.take() } else { 0 };
+    let helper_var_id = if want_helper { ids.take() } else { 0 };
     // `unary.f32` lowers to `GLSL.std.450` extended instructions (SPIR-V has no
     // core `OpFAbs`/`OpSqrt`/…). The import's id is allocated here, before the
     // module is written, because `OpExtInstImport` precedes the entry point.
@@ -1437,7 +1482,7 @@ pub(crate) fn write(
     // then the name words, then any interface variables. SPIR-V 1.3 lists
     // Input and Output variables in the interface; descriptor variables
     // (Uniform, StorageBuffer) are listed only from 1.4.
-    let builtin_count = [wave_lane_id, want_group_id, want_local_id]
+    let builtin_count = [wave_lane_id, want_group_id, want_local_id, want_helper]
         .iter()
         .filter(|&&b| b)
         .count();
@@ -1455,6 +1500,9 @@ pub(crate) fn write(
     }
     if want_local_id {
         w.word(local_var_id);
+    }
+    if want_helper {
+        w.word(helper_var_id);
     }
     for &id in &input_var_ids {
         w.word(id);
@@ -2004,6 +2052,43 @@ pub(crate) fn write(
                 // array is the layout. A `Uniform` block with a runtime array
                 // must use the `BufferBlock` decoration, not `Block` (Vulkan
                 // rule VUID-04680); `StorageBuffer` uses `Block`.
+                // The immediate samplers: one immutable `OpTypeSampler`
+                // array at set 0 binding 0, sized to what the host declares
+                // (the `static_samplers` parameter, from
+                // `HostShader.samplers.len()`), matching `descriptor.rs`'s
+                // set-0 layout. The sampler type is shared with the heap
+                // block below when both appear. Index constants for every
+                // declared slot are module constants (an access chain in the
+                // body cannot create one), made here for the
+                // `createHandleFromBinding` arm.
+                super::intrinsics::Handle::StaticSampler(_) => {
+                    let samp_ty = match res.sampler_ty {
+                        Some(t) => t,
+                        None => {
+                            let t = ids.take();
+                            w.inst(op::TYPE_SAMPLER, &[t]);
+                            res.sampler_ty = Some(t);
+                            t
+                        }
+                    };
+                    let len = const_u32(&mut w, &mut ids, i32_id, static_samplers);
+                    let arr = ids.take();
+                    w.inst(op::TYPE_ARRAY, &[arr, samp_ty, len]);
+                    let ptr = ids.take();
+                    w.inst(op::TYPE_POINTER, &[ptr, SC_UNIFORM_CONSTANT, arr]);
+                    w.inst(op::VARIABLE, &[ptr, var.id, SC_UNIFORM_CONSTANT]);
+                    if let Some((set, binding)) = super::bindings::set_binding(var.handle) {
+                        decos.inst(op::DECORATE, &[var.id, dec::DESCRIPTOR_SET, set]);
+                        decos.inst(op::DECORATE, &[var.id, dec::BINDING, binding]);
+                    }
+                    let elem_ptr = ids.take();
+                    w.inst(op::TYPE_POINTER, &[elem_ptr, SC_UNIFORM_CONSTANT, samp_ty]);
+                    res.static_sampler_var = Some(var.id);
+                    res.static_sampler_elem_ptr = Some(elem_ptr);
+                    res.static_sampler_consts = (0..static_samplers)
+                        .map(|n| const_u32(&mut w, &mut ids, i32_id, n))
+                        .collect();
+                }
                 super::intrinsics::Handle::RootCbv(_) => {
                     let arr = ids.take();
                     w.inst(op::TYPE_RUNTIME_ARRAY, &[arr, i32_id]);
@@ -2138,8 +2223,16 @@ pub(crate) fn write(
             // are therefore two heaps, combined per sample with
             // `OpSampledImage` (86). Declared only when the shader samples,
             // like the image heap.
-            let samp_ty = ids.take();
-            w.inst(op::TYPE_SAMPLER, &[samp_ty]);
+            // Shared with the immediate-sampler declaration above when the
+            // shader uses both paths (one OpTypeSampler type per module).
+            let samp_ty = match res.sampler_ty {
+                Some(t) => t,
+                None => {
+                    let t = ids.take();
+                    w.inst(op::TYPE_SAMPLER, &[t]);
+                    t
+                }
+            };
             let samp_arr = ids.take();
             w.inst(op::TYPE_RUNTIME_ARRAY, &[samp_arr, samp_ty]);
             let samp_ptr = ids.take();
@@ -2214,6 +2307,20 @@ pub(crate) fn write(
         decos.inst(op::DECORATE, &[lane_var_id, DEC_BUILTIN, BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID]);
         res.lane_var = Some(lane_var_id);
         res.lane_ty = Some(lane_ty);
+    }
+
+    // The helper-invocation variable, when the fragment shader reads
+    // `isHelperLane.i1`: a `bool` in the `Input` storage class, decorated
+    // `BuiltIn HelperInvocation`. Its id was allocated before the entry
+    // point (so the interface could name it); type, pointer and variable
+    // are declared here, in the type section.
+    if want_helper {
+        let bool_ty = res.bool_ty.ok_or(Unwritable::Intrinsic)?;
+        let ptr = ids.take();
+        w.inst(op::TYPE_POINTER, &[ptr, SC_INPUT, bool_ty]);
+        w.inst(op::VARIABLE, &[ptr, helper_var_id, SC_INPUT]);
+        decos.inst(op::DECORATE, &[helper_var_id, DEC_BUILTIN, BUILTIN_HELPER_INVOCATION]);
+        res.helper_var = Some(helper_var_id);
     }
 
     // The compute thread-id built-ins, when the shader reads them. Both are a
@@ -3381,7 +3488,31 @@ fn emit_intrinsic(
             Ok(())
         }
 
-        "createHandleFromBinding" | "annotateHandle" => Ok(()),
+        // A binding handle needs no body instruction for push/CBV/SRV/UAV:
+        // pass 2b made the handle's value the variable itself. An immediate
+        // sampler (`StaticSampler(n)`) is the exception: all of them share
+        // the one set-0 array variable, so the handle becomes a constant
+        // access chain into it (like a heap sampler handle), and the sample
+        // that consumes it loads the sampler through the chain. `_id` is
+        // the fresh id pass 2b allocated for this instruction.
+        "createHandleFromBinding" => {
+            if let super::intrinsics::Handle::StaticSampler(n) =
+                super::intrinsics::decode_binding(module, ops)
+            {
+                let var = res.static_sampler_var.ok_or(Unwritable::Intrinsic)?;
+                let ptr = res
+                    .static_sampler_elem_ptr
+                    .ok_or(Unwritable::Intrinsic)?;
+                let idx = res
+                    .static_sampler_consts
+                    .get(n as usize)
+                    .copied()
+                    .ok_or(Unwritable::Intrinsic)?;
+                w.result(op::ACCESS_CHAIN, ptr, _id, &[var, idx]);
+            }
+            Ok(())
+        }
+        "annotateHandle" => Ok(()),
 
         // The instruction intrinsics: `binary.<ty>(opcode, a, b)`. The DXIL
         // opcode picks the SPIR-V opcode, and the instruction's result type
@@ -3816,6 +3947,19 @@ fn emit_intrinsic(
             let var = res.lane_var.ok_or(Unwritable::Intrinsic)?;
             let lane_ty = res.lane_ty.ok_or(Unwritable::Intrinsic)?;
             w.result(op::LOAD, lane_ty, _id, &[var]);
+            Ok(())
+        }
+
+        // `isHelperLane.i1`: a load of the `BuiltIn HelperInvocation`
+        // variable declared in the type section. Fragment stages only —
+        // the variable is never declared for another stage, so a missing
+        // variable here means the stage is wrong, named, not INVALID.
+        "isHelperLane.i1" => {
+            let var = res.helper_var.ok_or(Unwritable::Unsupported(
+                "isHelperLane outside a fragment shader",
+            ))?;
+            let bool_ty = res.bool_ty.ok_or(Unwritable::Intrinsic)?;
+            w.result(op::LOAD, bool_ty, _id, &[var]);
             Ok(())
         }
 
@@ -4642,6 +4786,19 @@ struct Res {
     sampler_elem_ptr: Option<Id>,
     /// The `OpTypeSampler` id, the result type of a load from the sampler heap.
     sampler_ty: Option<Id>,
+    /// The shared immediate-sampler array variable (set 0 binding 0), when
+    /// the shader uses an `s<n>` handle.
+    static_sampler_var: Option<Id>,
+    /// The `OpTypePointer UniformConstant OpTypeSampler` type an access
+    /// chain into the immediate-sampler array yields.
+    static_sampler_elem_ptr: Option<Id>,
+    /// The i32 constant of each declared immediate-sampler index, by index:
+    /// access-chain selectors made in the type section (a body cannot
+    /// create a constant).
+    static_sampler_consts: Vec<Id>,
+    /// The `BuiltIn HelperInvocation` input variable (`isHelperLane.i1`,
+    /// fragment only), when the shader reads it.
+    helper_var: Option<Id>,
     /// The single heap `(Dim, arrayed)` when the shader samples one dimension
     /// (kept for the coordinate-width arms that read it; they resolve per
     /// handle via `image_heaps` when a shader samples several).
@@ -5326,6 +5483,7 @@ mod tests {
             Stage::Compute { threads: [1, 1, 1] },
             &[],
             &[],
+            0,
         );
         assert!(
             result.is_err(),
@@ -5430,6 +5588,7 @@ mod tests {
             Stage::Compute { threads: [1, 1, 1] },
             &[],
             &[],
+            0,
         )
         .expect("the edge-block selection writes");
         let words: Vec<u32> = bytes
@@ -5519,6 +5678,7 @@ mod tests {
             Stage::Compute { threads: [1, 1, 1] },
             &[],
             &[],
+            0,
         );
         assert!(
             result.is_err(),
@@ -5587,6 +5747,7 @@ mod tests {
             Stage::Compute { threads: [1, 1, 1] },
             &[],
             &[],
+            0,
         ) {
             Err(e) => assert_eq!(
                 e,
@@ -5693,6 +5854,7 @@ mod tests {
                 Stage::Compute { threads: [1, 1, 1] },
                 &[],
                 &[],
+                0,
             ),
             Err(Unwritable::Unsupported("a value operand with no SPIR-V id"))
         );
@@ -5770,6 +5932,7 @@ mod tests {
             Stage::Compute { threads: [1, 1, 1] },
             &[],
             &[],
+            0,
         )
         .expect("a private pointer null writes");
         let words: Vec<u32> = bytes
@@ -5786,6 +5949,7 @@ mod tests {
             Stage::Compute { threads: [1, 1, 1] },
             &[],
             &[],
+            0,
         )
         .expect("a workgroup pointer null writes");
         let words: Vec<u32> = bytes
@@ -5810,6 +5974,7 @@ mod tests {
             },
             &[],
             &[],
+            0,
         )
         .expect("a straight-line program writes");
 
@@ -5864,6 +6029,7 @@ mod tests {
             },
             &[],
             &[],
+            0,
         )
         .expect("writes");
 
@@ -6114,6 +6280,60 @@ mod tests {
         validator
             .validate(&words, None)
             .expect("the barrier module must be valid SPIR-V");
+    }
+
+    /// A sample through an **immediate sampler** (`s<n>` space0) is valid
+    /// SPIR-V: set 0 binding 0 immutable `OpTypeSampler` array of the host's
+    /// declared count, loaded through a constant access chain and combined
+    /// with the heap image via `OpSampledImage` (carousel pixels
+    /// `3bfe730f…`/`f9bf13c6…`, DS1 MSG-1835).
+    #[test]
+    fn a_sample_through_an_immediate_sampler_is_valid_spirv() {
+        let bytes = super::super::sample_static_sampler_compute([1, 1, 1], 1, 2)
+            .expect("a static-sampler sample within the declared count writes");
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let validator = spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_3));
+        use spirv_tools::val::Validator;
+        match validator.validate(&words, None) {
+            Ok(()) => println!("spirv-val: the static-sampler module is valid"),
+            Err(e) => panic!("spirv-val rejected the static-sampler module: {e}"),
+        }
+    }
+
+    /// An immediate sampler index past the host's declared count refuses by
+    /// name: emitting an array smaller than the index would be INVALID
+    /// SPIR-V, and a larger one would disagree with the pipeline layout.
+    #[test]
+    fn a_static_sampler_past_the_declared_count_refuses() {
+        let err = super::super::sample_static_sampler_compute([1, 1, 1], 3, 2)
+            .expect_err("s3 with a declared count of 2 must refuse");
+        let text = format!("{err:?}");
+        assert!(
+            text.contains("immediate sampler"),
+            "refusal names its cause, got: {text}"
+        );
+    }
+
+    /// `isHelperLane.i1` in a fragment shader is valid SPIR-V: a load of the
+    /// `BuiltIn HelperInvocation` (23) input variable (carousel pixel
+    /// `a1f23b17…`, DS1 MSG-1835).
+    #[test]
+    fn the_helper_lane_module_is_valid_spirv() {
+        let bytes = super::super::helper_lane_fragment()
+            .expect("a fragment isHelperLane module writes");
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let validator = spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_3));
+        use spirv_tools::val::Validator;
+        match validator.validate(&words, None) {
+            Ok(()) => println!("spirv-val: the helper-lane module is valid"),
+            Err(e) => panic!("spirv-val rejected the helper-lane module: {e}"),
+        }
     }
 
     /// The `sampleLevel` module is valid SPIR-V: `OpImageSampleExplicitLod`
@@ -6846,6 +7066,7 @@ mod tests {
             },
             &[],
             &[],
+            0,
         );
         assert!(
             matches!(result, Err(Unwritable::Unstructured(Refusal::Indirect { .. }))),
@@ -6912,7 +7133,7 @@ mod tests {
         } else {
             Stage::Vertex
         };
-        write(&module.view(), &flow, stage, ins, outs).map_err(|e| format!("{e:?}"))
+        write(&module.view(), &flow, stage, ins, outs, 0).map_err(|e| format!("{e:?}"))
     }
 
     /// A `loadInput.f32` as the lowering emits it: opcode prepended by
