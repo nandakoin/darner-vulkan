@@ -338,6 +338,27 @@ pub struct HostShader {
     pub root_uavs: Vec<u8>,
     /// Heap descriptors that can be selected from root state at bind time.
     pub root_indexed_views: Vec<crate::resource::RootIndexedView>,
+    /// The descriptor tables this shader reads, as the guest root signature
+    /// declares them: one entry per root parameter that is a table
+    /// (`RootType::Table`), in root-parameter order, each carrying its
+    /// ranges in guest order. Derived from [`crate::native::NativeProgram`]'s
+    /// `used` ranges (what the program actually reads); ranges of a root
+    /// type that are not `Table` (`Descriptor`, heaps) are not included —
+    /// direct roots are [`HostShader::root_cbvs`]/`root_srvs`/`root_uavs`
+    /// and heap-indexed views are [`HostShader::root_indexed_views`].
+    ///
+    /// The host uses this for B3 stage-2 shadow writes: when the guest binds
+    /// a table (`SetGraphicsRootDescriptorTable` / `SetComputeRootDescriptorTable`),
+    /// each range maps to a set-1 binding starting at the kind's host base
+    /// plus `first` (the guest register number — see [`TableBinding`]).
+    /// The guest table's size is known only from the bound heap handle, so
+    /// this carries the ranges, not a fabricated count: the host resolves
+    /// each range's descriptor count from the distance to the next range's
+    /// `table_offset_dwords` (and, for the last range, the bound table's
+    /// size) at draw time. Sampler table ranges are included (`kind` =
+    /// `Sampler`): the title declares them in the same root layout, and the
+    /// host decides per range whether it shadows them.
+    pub table_bindings: Vec<(u8, Vec<TableBinding>)>,
     /// Table descriptors (root parameter, dword in the table), in order,
     /// whose buffer the shader moves sixteen bits a channel through as
     /// unsigned integers, through an unsigned handle: every access through
@@ -390,6 +411,122 @@ pub struct HostShader {
     /// succeeded (or when the `vulkan` feature is off, in which case there was
     /// nothing to translate).
     pub spirv_error: Option<String>,
+}
+
+/// One range of a guest descriptor table, exactly as the guest root
+/// signature declares it (`UsedResource`): descriptors of `kind` whose
+/// first entry sits at guest register `first` (`b`/`t`/`u`/`s` number) and
+/// at dword `table_offset_dwords` within the table. This is the guest
+/// coordinate; the host's set-1 binding for the range is the kind's host
+/// base plus `first` (CBV `i`, SRV `1024 + i`, buffer UAV `2048 + i`,
+/// typed-texture UAV `3072 + i` — owned by `darner-gpu`'s
+/// `vulkan/descriptor.rs`, which applies the base; this type carries the
+/// register so the emitter never hard-codes host bases).
+///
+/// The range's descriptor *count* is not stored in the guest record:
+/// consecutive ranges in the same table are `next.table_offset_dwords -
+/// table_offset_dwords` dwords apart, each descriptor `dwords` dwords, so
+/// a span is that distance divided by `dwords`; the last range's count
+/// comes from the bound table's size, which only the draw knows. `stride`
+/// is the element byte-stride the program reads through the view, not a
+/// descriptor count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TableBinding {
+    pub kind: crate::native::ResourceType,
+    /// Shader register of the first descriptor in the range (`b`/`t`/`u`/`s`
+    /// number, `UsedResource::lower_bound`). The host set-1 binding is this
+    /// plus the kind's base.
+    pub first: u32,
+    /// Dword offset of the range's first descriptor within its table
+    /// (`UsedResource::table_offset_dwords`).
+    pub table_offset_dwords: u32,
+    /// Size of one descriptor in the table, in dwords (4 or 8,
+    /// `UsedResource::dwords`).
+    pub dwords: u8,
+    /// Element byte-stride the program reads through views of this range
+    /// (`UsedResource::stride`); 0 when the range declares none.
+    pub stride: u32,
+}
+
+/// The table ranges of `native`, grouped by root parameter in the order the
+/// guest root signature declares them, each group in guest range order.
+/// Only ranges whose root type is `Table` appear; direct-descriptor and
+/// heap roots are excluded (see [`HostShader::table_bindings`]).
+fn table_bindings_of(native: &crate::NativeProgram) -> Vec<(u8, Vec<TableBinding>)> {
+    use crate::native::RootType;
+    let mut out: Vec<(u8, Vec<TableBinding>)> = Vec::new();
+    for r in &native.used {
+        if r.root != RootType::Table {
+            continue;
+        }
+        let tb = TableBinding {
+            kind: r.kind,
+            first: r.lower_bound,
+            table_offset_dwords: r.table_offset_dwords,
+            dwords: r.dwords,
+            stride: r.stride,
+        };
+        match out.iter_mut().find(|(slot, _)| *slot == r.slot) {
+            Some((_, group)) => group.push(tb),
+            None => out.push((r.slot, vec![tb])),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod table_bindings_tests {
+    use super::{table_bindings_of, TableBinding};
+    use crate::native::{HwStage, NativeProgram, ResourceType, RootType, StageIo, UsedResource};
+
+    fn used(kind: ResourceType, root: RootType, slot: u8, off: u32, lo: u32, stride: u32, dw: u8) -> UsedResource {
+        UsedResource {
+            kind,
+            root,
+            table_offset_dwords: off,
+            lower_bound: lo,
+            stride,
+            dwords: dw,
+            user_data: 8,
+            slot,
+        }
+    }
+
+    #[test]
+    fn only_table_ranges_grouped_by_slot_in_guest_order() {
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 0,
+            layout: Vec::new(),
+            used: vec![
+                used(ResourceType::Cbv, RootType::Table, 0, 0, 27, 0, 4),
+                used(ResourceType::Srv, RootType::Descriptor, 1, 0, 3, 16, 4),
+                used(ResourceType::Uav, RootType::Table, 0, 4, 0, 32, 8),
+                used(ResourceType::Sampler, RootType::SamplerHeap, 2, 0, 0, 0, 4),
+                used(ResourceType::Srv, RootType::Table, 3, 8, 5, 0, 4),
+            ],
+            io: StageIo::None,
+            code: Vec::new(),
+        };
+        let out = table_bindings_of(&native);
+        assert_eq!(
+            out,
+            vec![
+                (
+                    0,
+                    vec![
+                        TableBinding { kind: ResourceType::Cbv, first: 27, table_offset_dwords: 0, dwords: 4, stride: 0 },
+                        TableBinding { kind: ResourceType::Uav, first: 0, table_offset_dwords: 4, dwords: 8, stride: 32 },
+                    ]
+                ),
+                (
+                    3,
+                    vec![TableBinding { kind: ResourceType::Srv, first: 5, table_offset_dwords: 8, dwords: 4, stride: 0 }]
+                ),
+            ]
+        );
+    }
 }
 
 /// The entry of [`HostShader::slot_views`] that stands for every entry of
@@ -485,6 +622,7 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         root_srvs: Vec::new(),
         root_uavs: Vec::new(),
         root_indexed_views: Vec::new(),
+        table_bindings: Vec::new(),
         half_views: Vec::new(),
         half_accesses: 0,
         constant_reads: Vec::new(),
@@ -1161,6 +1299,7 @@ fn emit_program(
         root_srvs: l.root_srvs,
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
+        table_bindings: table_bindings_of(native),
         half_views: l.half_views,
         half_accesses: l.half_accesses,
         lds_meetings: l.lds_meetings,

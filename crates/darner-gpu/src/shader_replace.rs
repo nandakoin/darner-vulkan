@@ -780,6 +780,28 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
     if darner_shader::spill::is_spilled(native) {
         return refuse("the program does not translate and has a spilled user-data table".to_owned());
     }
+    fn replacement_table_bindings(
+        native: &NativeProgram,
+    ) -> Vec<(u8, Vec<darner_shader::emit::TableBinding>)> {
+        let mut out: Vec<(u8, Vec<darner_shader::emit::TableBinding>)> = Vec::new();
+        for r in &native.used {
+            if r.root != RootType::Table {
+                continue;
+            }
+            let tb = darner_shader::emit::TableBinding {
+                kind: r.kind,
+                first: r.lower_bound,
+                table_offset_dwords: r.table_offset_dwords,
+                dwords: r.dwords,
+                stride: r.stride,
+            };
+            match out.iter_mut().find(|(slot, _)| *slot == r.slot) {
+                Some((_, group)) => group.push(tb),
+                None => out.push((r.slot, vec![tb])),
+            }
+        }
+        out
+    }
     let mut host = HostShader {
         stage: native.stage,
         dxil: Vec::new(),
@@ -790,6 +812,7 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
         root_srvs: Vec::new(),
         root_uavs: Vec::new(),
         root_indexed_views: Vec::new(),
+        table_bindings: replacement_table_bindings(native),
         half_views: Vec::new(),
         half_accesses: 0,
         lds_meetings: [0; 2],

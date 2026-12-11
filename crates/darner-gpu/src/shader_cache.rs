@@ -342,7 +342,46 @@ fn encode(s: &HostShader) -> Vec<u8> {
             out.extend(why.as_bytes());
         }
     }
+    // The guest table ranges (B3 stage 2, DS1): appended after the SPIR-V
+    // tail under the same fingerprint rule above.
+    word(&mut out, s.table_bindings.len() as u32);
+    for &(slot, ref ranges) in &s.table_bindings {
+        word(&mut out, u32::from(slot));
+        word(&mut out, ranges.len() as u32);
+        for b in ranges {
+            word(&mut out, resource_kind_word(b.kind));
+            word(&mut out, b.first);
+            word(&mut out, b.table_offset_dwords);
+            word(&mut out, u32::from(b.dwords));
+            word(&mut out, b.stride);
+        }
+    }
     out
+}
+
+fn resource_kind_word(kind: darner_shader::native::ResourceType) -> u32 {
+    use darner_shader::native::ResourceType;
+    match kind {
+        ResourceType::Srv => 0,
+        ResourceType::Sampler => 1,
+        ResourceType::Cbv => 2,
+        ResourceType::Uav => 3,
+        ResourceType::Other(n) => 0x100 | u32::from(n),
+    }
+}
+
+fn resource_kind(word: u32) -> Option<darner_shader::native::ResourceType> {
+    use darner_shader::native::ResourceType;
+    match word {
+        0 => Some(ResourceType::Srv),
+        1 => Some(ResourceType::Sampler),
+        2 => Some(ResourceType::Cbv),
+        3 => Some(ResourceType::Uav),
+        n if n & 0xffffff00 == 0x100 => {
+            u8::try_from(n & 0xff).ok().map(ResourceType::Other)
+        }
+        _ => None,
+    }
 }
 
 fn decode(bytes: &[u8]) -> Option<HostShader> {
@@ -433,6 +472,23 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         1 => Some(String::from_utf8(r.list()?).ok()?),
         _ => return None,
     };
+    let n = r.word()? as usize;
+    let mut table_bindings = Vec::with_capacity(n.min(64));
+    for _ in 0..n {
+        let slot = u8::try_from(r.word()?).ok()?;
+        let m = r.word()? as usize;
+        let mut ranges = Vec::with_capacity(m.min(256));
+        for _ in 0..m {
+            ranges.push(darner_shader::emit::TableBinding {
+                kind: resource_kind(r.word()?)?,
+                first: r.word()?,
+                table_offset_dwords: r.word()?,
+                dwords: u8::try_from(r.word()?).ok()?,
+                stride: r.word()?,
+            });
+        }
+        table_bindings.push((slot, ranges));
+    }
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -443,6 +499,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         root_srvs,
         root_uavs,
         root_indexed_views,
+        table_bindings,
         half_views,
         half_accesses,
         lds_meetings,
@@ -476,6 +533,7 @@ mod tests {
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
                 root_indexed_views: Vec::new(),
+                table_bindings: Vec::new(),
                 half_views: Vec::new(),
                 half_accesses: 0,
                 lds_meetings: [0; 2],
