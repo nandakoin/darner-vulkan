@@ -388,11 +388,30 @@ mod tests {
         ) else {
             return;
         };
+        // The fence the frame submit signals: the host waits THIS, because
+        // `vkWaitSemaphores` accepts only timeline semaphores and `done`
+        // is binary -- waiting `done` that way synchronises nothing, and
+        // destroying the pool/semaphores right after is use-after-free on
+        // the GPU timeline (the driver faults later, in the next test).
+        let fence = match unsafe {
+            device.create_fence(&vk::FenceCreateInfo::default(), None)
+        } {
+            Ok(fence) => fence,
+            Err(_) => {
+                // SAFETY: nothing uses the semaphores.
+                unsafe {
+                    device.destroy_semaphore(ready, None);
+                    device.destroy_semaphore(done, None);
+                }
+                return;
+            }
+        };
         let Some(mut pool) = Pool::new(runtime, Family::Graphics) else {
-            // SAFETY: nothing uses the semaphores.
+            // SAFETY: nothing uses the semaphores or the fence.
             unsafe {
                 device.destroy_semaphore(ready, None);
                 device.destroy_semaphore(done, None);
+                device.destroy_fence(fence, None);
             }
             return;
         };
@@ -421,6 +440,7 @@ mod tests {
                 pool.destroy(runtime);
                 device.destroy_semaphore(ready, None);
                 device.destroy_semaphore(done, None);
+                device.destroy_fence(fence, None);
             }
             return;
         }
@@ -429,26 +449,26 @@ mod tests {
         let second = pool.begin(runtime).expect("a buffer");
         assert!(pool.end(runtime, second));
         assert!(
-            submit_frame(runtime, Family::Graphics, second, ready, done, vk::Fence::null()),
+            submit_frame(runtime, Family::Graphics, second, ready, done, fence),
             "the frame submit must queue"
         );
 
-        // The host waits for `done` — what present would do with the image. A
-        // wrong wait stage or a lost signal would hang here and fail the
-        // timeout rather than pass silently.
-        let wait = vk::SemaphoreWaitInfo::default()
-            .semaphores(std::slice::from_ref(&done))
-            .values(&[0u64]);
-        // SAFETY: binary semaphores, both live; the wait times out if the
-        // signal never lands.
-        let reached = unsafe { device.wait_semaphores(&wait, 5_000_000_000) };
-        assert_eq!(reached, Ok(()), "the frame's finished semaphore must be signalled");
+        // The host waits the fence the submit signalled — what present
+        // would do with the image. (`vkWaitSemaphores` on the binary
+        // `done` is invalid: timeline semaphores only. Waiting the fence
+        // also proves the priming submit done, since the second submit
+        // waited on its signal.)
+        // SAFETY: the fence is live; the wait times out if the submit
+        // never lands.
+        let reached = unsafe { device.wait_for_fences(&[fence], true, 5_000_000_000) };
+        assert_eq!(reached, Ok(()), "the frame submit must complete (fence signalled)");
 
-        // SAFETY: both submissions are done (the second's signal was waited on).
+        // SAFETY: both submissions are done (the fence was waited on).
         unsafe {
             pool.destroy(runtime);
             device.destroy_semaphore(ready, None);
             device.destroy_semaphore(done, None);
+            device.destroy_fence(fence, None);
         }
     }
 }

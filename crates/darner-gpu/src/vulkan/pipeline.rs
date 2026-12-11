@@ -710,6 +710,7 @@ mod tests {
     fn expected_word_count(opcode: u32) -> Option<usize> {
         Some(match opcode {
             17 => 2,  // OpCapability
+            16 => 3,  // OpExecutionMode (entry point, mode)
             14 => 3,  // OpMemoryModel
             19 => 2,  // OpTypeVoid
             20 => 2,  // OpTypeBool
@@ -724,7 +725,7 @@ mod tests {
             56 => 1,  // OpFunctionEnd
             59 => 3,  // OpVariable (type, id, storage class)
             61 => 4,  // OpLoad (type, id, pointer)
-            62 => 4,  // OpStore (pointer, object)
+            62 => 3,  // OpStore (pointer, object); +1 only with memory-access operands
             71 => 4,  // OpDecorate (target, decoration, value)
             169 => 6, // OpSelect (type, id, condition, a, b)
             170 => 5, // OpIEqual (type, id, a, b)
@@ -823,6 +824,20 @@ mod tests {
                         word_count >= 5,
                         "{name}: OpEntryPoint at {index} needs at least 5 words \
                          (model, id, name, null), saw {word_count}"
+                    );
+                } else if opcode == 59 {
+                    // OpVariable: 3 words, or 4 with an initializer id
+                    // (the fullscreen fixture's built-in variables).
+                    assert!(
+                        word_count == 3 || word_count == 4,
+                        "{name}: OpVariable at {index} must be 3 words (4 with initializer), saw {word_count}"
+                    );
+                } else if opcode == 80 {
+                    // OpCompositeConstruct: type, id, then one word per
+                    // constituent (4 in the fullscreen fixture).
+                    assert!(
+                        word_count >= 4,
+                        "{name}: OpCompositeConstruct at {index} needs at least 4 words, saw {word_count}"
                     );
                 } else {
                     let expected = expected_word_count(opcode);
