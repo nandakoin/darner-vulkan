@@ -120,6 +120,15 @@ pub(crate) struct Features {
     /// `VK_EXT_descriptor_buffer`: descriptors are written straight to GPU
     /// memory, no `vkUpdateDescriptorSets` in the draw path.
     pub(crate) descriptor_buffer: bool,
+    /// `VK_EXT_robustness2` (`VkPhysicalDeviceRobustness2FeaturesEXT`):
+    /// out-of-bounds buffer/image accesses and reads of unwritten
+    /// descriptors return zeros instead of hanging the GPU (the
+    /// purple-transition hang class, Claude MSG-0650). Each bit is
+    /// requested only when the card reported it; `null_descriptor` is
+    /// the bindless-heap one.
+    pub(crate) robust_buffer_access2: bool,
+    pub(crate) robust_image_access2: bool,
+    pub(crate) null_descriptor: bool,
     /// `VkPhysicalDeviceFeatures::shaderStorageImageWriteWithoutFormat`: a
     /// shader may write a storage image whose format it does not know.
     ///
@@ -422,6 +431,12 @@ impl Runtime {
         push(features.mesh_shader, c"VK_EXT_mesh_shader");
         // The present path: `super::swapchain`. Not core, so asked for here.
         push(features.swapchain, c"VK_KHR_swapchain");
+        push(
+            features.robust_buffer_access2
+                || features.robust_image_access2
+                || features.null_descriptor,
+            c"VK_EXT_robustness2",
+        );
         // NOTE: `VK_EXT_debug_utils` is NOT pushed here. It is an
         // instance-level extension (already requested in
         // `instance_extensions` when validation is on); listing it in
@@ -472,6 +487,13 @@ impl Runtime {
         let mut atomic_int64 = vk::PhysicalDeviceShaderAtomicInt64Features::default()
             .shader_buffer_int64_atomics(features.shader_int64_atomics)
             .shader_shared_int64_atomics(features.shader_int64_atomics);
+        // VK_EXT_robustness2: unwritten/OOB descriptor reads return
+        // zeros instead of hanging the GPU (Claude MSG-0650). Each bit
+        // was reported individually upstream; unset bits stay off.
+        let mut robustness2 = vk::PhysicalDeviceRobustness2FeaturesEXT::default()
+            .robust_buffer_access2(features.robust_buffer_access2)
+            .robust_image_access2(features.robust_image_access2)
+            .null_descriptor(features.null_descriptor);
         // Core 1.0 features live in `VkPhysicalDeviceFeatures2::features`, not
         // in a pNext struct. `shaderStorageImageWriteWithoutFormat` is what a
         // `textureStore` to a format-`Unknown` storage image needs -- the
@@ -510,7 +532,8 @@ impl Runtime {
             .push_next(&mut indexing)
             .push_next(&mut float16_int8)
             .push_next(&mut storage16)
-            .push_next(&mut atomic_int64);
+            .push_next(&mut atomic_int64)
+            .push_next(&mut robustness2);
 
         let priorities = [1.0f32; 3];
         let queue_creates: Vec<vk::DeviceQueueCreateInfo> = Family::ALL
@@ -817,6 +840,9 @@ unsafe fn read_features(
         // Core 1.2 (promoted) 64-bit atomics (`VK_KHR_shader_atomic_int64`):
         // buffer and shared bits, both needed for SPIR-V `Int64Atomics` (12).
         let mut atomic_int64 = vk::PhysicalDeviceShaderAtomicInt64Features::default();
+        // VK_EXT_robustness2 support bits (queried only when the
+        // extension is reported; stays zeroed otherwise).
+        let mut robustness2 = vk::PhysicalDeviceRobustness2FeaturesEXT::default();
         // `maxMemoryAllocationSize` (the cap the suballocator sizes its
         // blocks to) lives in `VkPhysicalDeviceMaintenance3Properties`, a 1.1
         // struct reached through the properties2 chain.
@@ -831,6 +857,9 @@ unsafe fn read_features(
             .push_next(&mut float16_int8)
             .push_next(&mut storage16)
             .push_next(&mut atomic_int64);
+        if has("VK_EXT_robustness2") {
+            features2 = features2.push_next(&mut robustness2);
+        }
         properties2 = properties2
             .push_next(&mut indexing_props)
             .push_next(&mut maintenance3);
@@ -884,6 +913,9 @@ unsafe fn read_features(
                 && indexing.descriptor_binding_uniform_buffer_update_after_bind == vk::TRUE
                 && indexing.descriptor_binding_storage_buffer_update_after_bind == vk::TRUE,
             descriptor_buffer: has("VK_EXT_descriptor_buffer"),
+            robust_buffer_access2: robustness2.robust_buffer_access2 == vk::TRUE,
+            robust_image_access2: robustness2.robust_image_access2 == vk::TRUE,
+            null_descriptor: robustness2.null_descriptor == vk::TRUE,
             ray_query: has("VK_KHR_acceleration_structure") && has("VK_KHR_ray_query"),
             mesh_shader: has("VK_EXT_mesh_shader"),
             swapchain: has("VK_KHR_swapchain"),
