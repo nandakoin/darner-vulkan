@@ -2816,15 +2816,18 @@ pub(crate) fn phi_missing_pred_compute() -> Result<Vec<u8>, writer::Unwritable> 
 /// The folded-selection shape: the program is a plain selection whose header
 /// claims a merge, but the module header now branches unconditionally
 /// (`prune()` folded its conditional). Writing `OpSelectionMerge` before
-/// `OpBranch` is INVALID SPIR-V; the writer must refuse by name instead
-/// (corpus: 113 modules, 89 Ps + 24 Cs, reached once the phi gate stopped
-/// refusing them earlier).
+/// `OpBranch` is INVALID SPIR-V; the writer emits no merge instruction for
+/// that header and the unconditional branch carries the fold (corpus
+/// exemplars: Ps byte 70000232, Cs byte 1229944).
 pub(crate) fn folded_selection_compute() -> Result<Vec<u8>, writer::Unwritable> {
     use crate::emit::bitcode::{Module, Term};
     use crate::emit::spirv::writer::{write, Stage};
     use crate::ir::{Block, Exit, Program};
 
     let mut m = Module::default();
+    let void = m.void();
+    let main_ty = m.func_ty(void, Vec::new());
+    m.function("main", main_ty, None, true);
     let entry = m.new_block();
     let arm = m.new_block();
     let merge = m.new_block();

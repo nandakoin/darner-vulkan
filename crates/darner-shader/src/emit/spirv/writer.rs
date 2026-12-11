@@ -2956,6 +2956,30 @@ pub(crate) fn write(
             .map(|(m, _)| m)
             .collect()
     };
+    // Folded selections: the structurer claims a merge for a program header
+    // whose lowered module block `prune()` already folded to an unconditional
+    // branch (`Br`/`Ret`). No selection remains in module space, and an
+    // `OpSelectionMerge` before `OpBranch`/`OpReturn` is INVALID SPIR-V, so
+    // the header emits no merge instruction at all. Unconditional branches
+    // need none; the arms' edges and the merge's phi predecessors are
+    // unchanged module-space facts (corpus exemplars: Ps byte 70000232, a
+    // redirected inner header, and Cs byte 1229944, a plain stale claim).
+    let folded_merges: std::collections::HashSet<usize> = flow
+        .nodes
+        .iter()
+        .enumerate()
+        .filter_map(|(program, node)| {
+            let mb = pmap(program);
+            if node.merge.is_some()
+                && node.continue_at.is_none()
+                && matches!(module.blocks[mb].term, Some(Term::Br(_) | Term::Ret))
+            {
+                Some(program)
+            } else {
+                None
+            }
+        })
+        .collect();
     let mut used_insts: std::collections::HashSet<u32> = std::collections::HashSet::new();
     {
         let mut note = |v: &V| {
@@ -3194,6 +3218,7 @@ pub(crate) fn write(
         // header names its synthetic join, so the real merge has one header.
         let mut emitted_merge_here = false;
         if node.continue_at.is_none()
+            && !folded_merges.contains(&b)
             && let Some(merge) = node.merge
         {
             let merge_id = if let Some(id) = join_ids.iter().find(|&&(j, _)| j == merge).map(|&(_, id)| id) {
@@ -3266,19 +3291,13 @@ pub(crate) fn write(
                 "a conditional branch with no merge block (both arms exit the function)",
             ));
         }
-        // The mirror: a merge instruction with an *unconditional* branch --
+        // The mirror: a claimed merge with an *unconditional* branch --
         // `prune()` folded the header's conditional to `Br`, leaving the
         // structurer's claim pointing at a merge no selection reaches, and
-        // `OpSelectionMerge` before `OpBranch` is INVALID SPIR-V. Refuse by
-        // name (corpus: 87 Ps).
-        if node.merge.is_some()
-            && node.continue_at.is_none()
-            && matches!(block.term, Some(Term::Br(_) | Term::Ret))
-        {
-            return Err(Unwritable::Unsupported(
-                "a selection merge whose header branch is unconditional",
-            ));
-        }
+        // `OpSelectionMerge` before `OpBranch` is INVALID SPIR-V. Those
+        // headers are in `folded_merges` and emitted no merge instruction
+        // above; remaining edge/phi facts are module-space, so an `OpBranch`
+        // carries the fold with no invented region.
         match block.term.expect("unterminated block") {
             Term::Ret => {
                 // Both-arms-exit arm: fall through to the header's
@@ -7306,18 +7325,27 @@ mod tests {
         );
     }
 
-    /// A structurer-claimed merge whose header the lowering made
-    /// unconditional refuses by name instead of emitting `OpSelectionMerge`
-    /// before `OpBranch` (INVALID SPIR-V; corpus: 113 modules).
+    /// A folded selection writes valid SPIR-V with no stale
+    /// `OpSelectionMerge` before the unconditional branch (corpus exemplars:
+    /// Ps byte 70000232, Cs byte 1229944).
     #[test]
-    fn a_folded_selection_refuses_by_name() {
-        let err = super::super::folded_selection_compute()
-            .expect_err("a folded selection must not write");
-        let text = format!("{err:?}");
+    fn a_folded_selection_is_valid_spirv() {
+        let bytes = super::super::folded_selection_compute()
+            .expect("a folded selection writes");
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
         assert!(
-            text.contains("a selection merge whose header branch is unconditional"),
-            "refusal names its cause, got: {text}"
+            !words.iter().any(|w| w & 0xffff == 245),
+            "no OpSelectionMerge (245) for a folded header"
         );
+        let validator = spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_3));
+        use spirv_tools::val::Validator;
+        match validator.validate(&words, None) {
+            Ok(()) => println!("spirv-val: the folded selection module is valid"),
+            Err(e) => panic!("spirv-val rejected the folded selection module: {e}"),
+        }
     }
 
     fn the_nan_compare_predicates_are_valid_spirv() {
