@@ -1786,31 +1786,24 @@ fn record_draw(
             if range > 0 {
                 let mut scratch = vec![0u8; range as usize];
                 if b3_push_on() {
-                    // Synthesized push block (user-data metadata):
-                    // Constants from recorded state, Table params as
-                    // list_base*8, rest zero.
-                    let mut synth = [0u32; 64];
+                    // Hybrid push (bisect verdict 16ce178): legacy
+                    // recorded-constants scratch is the base (proven
+                    // safe in run3); ONLY Table user-data dwords are
+                    // synthesized (list_base*8). Full synthesis
+                    // remapped PS constants through the VS-first union
+                    // and lost the device combined with the list buffer.
+                    let mut synth = *push_scratch;
                     for e in &user_data {
                         if (e.index as usize) >= 64 {
                             continue;
                         }
-                        synth[e.index as usize] = match e.root {
-                            darner_shader::native::RootType::Constants => state
-                                .root_constants
-                                .iter()
-                                .find(|(c, s, _, _)| !*c && *s == e.slot as u32)
-                                .and_then(|(_, _, vals, off)| {
-                                    vals.get(e.dword.saturating_sub(*off) as usize).copied()
-                                })
-                                .unwrap_or(0),
-                            darner_shader::native::RootType::Table => {
-                                list_bases.get(&e.slot).copied().map(|b| b * 8).unwrap_or(0)
-                            }
-                            _ => 0,
-                        };
+                        if e.root == darner_shader::native::RootType::Table {
+                            synth[e.index as usize] =
+                                list_bases.get(&e.slot).copied().map(|b| b * 8).unwrap_or(0);
+                        }
                     }
                     let n = (synth.len() * 4).min(scratch.len());
-                    // SAFETY: `synth` is a local [u32; 64] alive for the call.
+                    // SAFETY: synth is a local [u32; 64] alive for the call.
                     let src = unsafe {
                         std::slice::from_raw_parts(synth.as_ptr() as *const u8, n)
                     };
