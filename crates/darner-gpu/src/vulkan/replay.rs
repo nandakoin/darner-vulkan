@@ -1256,7 +1256,7 @@ fn record_draw(
         .vertex_buffers
         .iter()
         .enumerate()
-        .filter_map(|(slot, v)| v.map(|(_, stride, _)| (slot as u32, stride)))
+        .filter_map(|(slot, v)| v.map(|(_, _, stride)| (slot as u32, stride)))
         .collect();
     match super::pso::guest_pipeline(
         runtime,

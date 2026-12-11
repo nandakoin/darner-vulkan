@@ -478,9 +478,16 @@ impl Pool {
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::SAMPLER)
                 .descriptor_count(sets * samplers),
+            // Headroom past the heap array: one allocate() also draws
+            // set 1's root storage buffers (65536 heap + roots > 65536
+            // exact-fit pool -> the driver throws C++ across the FFI
+            // instead of returning OUT_OF_POOL_MEMORY, panicking in
+            // ash — measured in-game at df86589, guest_pipeline ->
+            // Pool::allocate). 1024 covers every root list a layout
+            // can declare (u8-indexed slots, four lists).
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::STORAGE_BUFFER)
-                .descriptor_count(sets * views),
+                .descriptor_count(sets * (views + 1024)),
             // The image heap (set 2, binding 2) is bare `SAMPLED_IMAGE`,
             // one per `ResourceDescriptorHeap` slot the title may sample
             // from; the sampler lives in the separate sampler heap.
