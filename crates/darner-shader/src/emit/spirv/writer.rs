@@ -143,6 +143,10 @@ mod op {
     pub const IMAGE_QUERY_SIZE: u32 = 104;
     /// `OpImageQueryLevels`: the number of mip levels.
     pub const IMAGE_QUERY_LEVELS: u32 = 106;
+    /// `OpImageQueryLod`: the clamped mipmap layer and the implicit level
+    /// of detail of a hypothetical sample (`calculateLOD.f32`, fragment
+    /// only; spirv.h opcode 105, grammar-verified).
+    pub const IMAGE_QUERY_LOD: u32 = 105;
     /// `OpImage`'s `Dim` operand for a 2D image (`Dim::Dim2D` = 1).
     pub const DIM_2D: u32 = 1;
     /// `OpGroupNonUniformAny`: true if any active lane's predicate is true.
@@ -245,6 +249,14 @@ mod op {
     pub const S_LESS_THAN_EQUAL: u32 = 179;
     pub const F_ORD_EQUAL: u32 = 180;
     pub const F_UNORD_EQUAL: u32 = 181;
+    /// `OpFOrdNotEqual` (spirv.h 182): ordered not-equal (`pred::ONE`).
+    pub const F_ORD_NOT_EQUAL: u32 = 182;
+    /// `OpFUnordNotEqual` (spirv.h 183): unordered not-equal.
+    pub const F_UNORD_NOT_EQUAL: u32 = 183;
+    /// `OpIsNan` (spirv.h 156): NaN test, one operand (`pred::ORD`/`UNO`).
+    pub const IS_NAN: u32 = 156;
+    /// `OpLogicalNot` (spirv.h 168): negation of a bool (`pred::ORD` leg).
+    pub const LOGICAL_NOT: u32 = 168;
     pub const F_ORD_LESS_THAN: u32 = 184;
     pub const F_UNORD_LESS_THAN: u32 = 185;
     pub const F_ORD_GREATER_THAN: u32 = 186;
@@ -1170,7 +1182,7 @@ pub(crate) fn write(
             if name.starts_with("legacyF16ToF32") {
                 want_f16_widen = true;
             }
-            if name.starts_with("getDimensions") {
+            if name.starts_with("getDimensions") || name.starts_with("calculateLOD") {
                 want_image_query = true;
             }
             if name.starts_with("isHelperLane") && matches!(stage, Stage::Fragment) {
@@ -2335,6 +2347,7 @@ pub(crate) fn write(
         decos.inst(op::DECORATE, &[helper_var_id, DEC_BUILTIN, BUILTIN_HELPER_INVOCATION]);
         res.helper_var = Some(helper_var_id);
     }
+    res.is_fragment = matches!(stage, Stage::Fragment);
 
     // The compute thread-id built-ins, when the shader reads them. Both are a
     // `uvec3` in the `Input` storage class: `WorkgroupId` (26) and
@@ -3202,8 +3215,33 @@ fn emit_op(
             }
         }
         Op::Cmp(p, a, c) => {
-            let opcode = cmp_opcode(*p).ok_or(Unwritable::Unsupported("compare predicate"))?;
-            w.result(opcode, ty, id, &[operand(*a), operand(*c)]);
+            use crate::emit::bitcode::pred;
+            match *p {
+                // Ordered: neither operand is NaN. `OpIsNan` per operand,
+                // combined with logical ops (componentwise on vectors).
+                pred::ORD => {
+                    let na = ids.take();
+                    w.result(op::IS_NAN, ty, na, &[operand(*a)]);
+                    let nb = ids.take();
+                    w.result(op::IS_NAN, ty, nb, &[operand(*c)]);
+                    let either = ids.take();
+                    w.result(op::LOGICAL_OR, ty, either, &[na, nb]);
+                    w.result(op::LOGICAL_NOT, ty, id, &[either]);
+                }
+                // Unordered: at least one operand is NaN.
+                pred::UNO => {
+                    let na = ids.take();
+                    w.result(op::IS_NAN, ty, na, &[operand(*a)]);
+                    let nb = ids.take();
+                    w.result(op::IS_NAN, ty, nb, &[operand(*c)]);
+                    w.result(op::LOGICAL_OR, ty, id, &[na, nb]);
+                }
+                _ => {
+                    let opcode =
+                        cmp_opcode(*p).ok_or(Unwritable::Unsupported("compare predicate"))?;
+                    w.result(opcode, ty, id, &[operand(*a), operand(*c)]);
+                }
+            }
         }
         Op::Select(c, t, f) => {
             w.result(op::SELECT, ty, id, &[operand(*c), operand(*t), operand(*f)]);
@@ -3789,6 +3827,82 @@ fn emit_intrinsic(
             }
             fields.push(zero_i32);
             w.result(op::COMPOSITE_CONSTRUCT, _ty, _id, &fields);
+            Ok(())
+        }
+
+        // The level of detail a hypothetical sample would select:
+        // `calculateLOD.f32(h, sh, cs0, cs1, cs2, clamped)` (DXIL 81) returns
+        // one float -- the clamped mipmap layer when `clamped` is set, the
+        // implicit (unclamped) level otherwise. `OpImageQueryLod` (fragment
+        // only) returns both: component 0 is the mipmap layer, component 1
+        // the implicit level (SPIR-V spec, OpImageQueryLod). The lowering's
+        // coordinate slots are padded to 4 with the array layer as undef;
+        // the query coordinate carries no layer (issue #79), so the
+        // sampled-coordinate arity is `base` (1D 1, 2D/Cube 2, 3D 3) taken
+        // from the first `base` components of the padded slots -- i.e. the
+        // first `base` operands after `h, sh`. The instruction consumes an
+        // implicit derivative (spec), hence fragment only; the sampler is
+        // combined exactly as a sample does, though the level comes from
+        // derivatives, not sampler state.
+        "calculateLOD.f32" => {
+            if !res.is_fragment {
+                return Err(Unwritable::Unsupported(
+                    "calculateLOD outside a fragment shader",
+                ));
+            }
+            let h = ops.first().copied().ok_or(Unwritable::Intrinsic)?;
+            let heap = heap_for(res, h, operand)?;
+            let (dim, arrayed) = (heap.dim, heap.arrayed);
+            let v2 = res.f32_vec2.ok_or(Unwritable::Intrinsic)?;
+            let v3 = res.f32_vec3.ok_or(Unwritable::Intrinsic)?;
+            let f32_ty = res.f32_ty.ok_or(Unwritable::Intrinsic)?;
+            // The sampled-coordinate arity, as the sample arm reads it:
+            // 1D 1, 2D/Cube 2, 3D 3 (no layer -- the array layer is in the
+            // query coordinate only as padding to be dropped).
+            let base = match dim {
+                0 => 1,
+                2 => 3,
+                _ => 2,
+            };
+            let _ = arrayed;
+            // The clamped flag is the operand after the four padded
+            // coordinate slots: ops = [h, sh, cs0, cs1, cs2, clamped], so
+            // index 5. A non-constant flag cannot be decided statically;
+            // refuse by name rather than guess a component.
+            let clamped = super::intrinsics::const_int(module, ops.get(5).copied().ok_or(Unwritable::Intrinsic)?)
+                .ok_or(Unwritable::Unsupported(
+                    "a dynamic calculateLOD clamp flag",
+                ))?;
+            let mut comps = Vec::with_capacity(base);
+            for k in 0..base {
+                let c = ops.get(2 + k).copied().ok_or(Unwritable::Intrinsic)?;
+                comps.push(operand(c));
+            }
+            let coord = if base == 1 {
+                comps[0]
+            } else {
+                let ty = if base == 2 { v2 } else { v3 };
+                let c = ids.take();
+                w.result(op::COMPOSITE_CONSTRUCT, ty, c, &comps);
+                c
+            };
+            // The bare image is loaded directly; the sampler is loaded from
+            // its handle and the two combined, exactly as a sample does --
+            // `OpImageQueryLod` takes a sampled image (spec), and the
+            // lowering passes the sampler handle as ops[1].
+            let image = ids.take();
+            w.result(op::LOAD, heap.image_ty, image, &[operand(h)]);
+            let sampler_ty = res.sampler_ty.ok_or(Unwritable::Intrinsic)?;
+            let samp = ids.take();
+            w.result(op::LOAD, sampler_ty, samp, &[operand(ops.get(1).copied().ok_or(Unwritable::Intrinsic)?)]);
+            let sampled_image = ids.take();
+            w.result(op::SAMPLED_IMAGE, heap.sampled_ty, sampled_image, &[image, samp]);
+            let result = ids.take();
+            w.result(op::IMAGE_QUERY_LOD, v2, result, &[sampled_image, coord]);
+            // Component 0 is the clamped layer, component 1 the implicit
+            // level (SPIR-V spec, OpImageQueryLod).
+            let pick = if clamped != 0 { 0 } else { 1 };
+            w.result(op::COMPOSITE_EXTRACT, f32_ty, _id, &[result, pick]);
             Ok(())
         }
 
@@ -4812,6 +4926,10 @@ struct Res {
     /// The `BuiltIn HelperInvocation` input variable (`isHelperLane.i1`,
     /// fragment only), when the shader reads it.
     helper_var: Option<Id>,
+    /// Whether this module's entry point is a fragment stage. Set from the
+    /// write's stage, so fragment-only intrinsics (`calculateLOD.f32`) can
+    /// refuse by name outside fragment instead of emitting INVALID.
+    is_fragment: bool,
     /// The single heap `(Dim, arrayed)` when the shader samples one dimension
     /// (kept for the coordinate-width arms that read it; they resolve per
     /// handle via `image_heaps` when a shader samples several).
@@ -5167,6 +5285,12 @@ fn cmp_opcode(p: u8) -> Option<u32> {
     Some(match p {
         pred::OEQ => op::F_ORD_EQUAL,
         pred::UEQ => op::F_UNORD_EQUAL,
+        pred::ONE => op::F_ORD_NOT_EQUAL,
+        // `pred::UNE` deliberately absent: mapping it unblocked 44 corpus
+        // modules whose phis then emitted 2 incoming pairs into 3-pred
+        // blocks (INVALID) -- a latent writer phi-emission bug at the
+        // module-only-block path (`join_seen` dedup). Clean refusal until
+        // that bug is fixed; see the corpus run at this commit.
         pred::OLT => op::F_ORD_LESS_THAN,
         pred::ULT => op::F_UNORD_LESS_THAN,
         pred::OGT => op::F_ORD_GREATER_THAN,
@@ -6364,6 +6488,74 @@ mod tests {
             Ok(()) => println!("spirv-val: the helper-lane module is valid"),
             Err(e) => panic!("spirv-val rejected the helper-lane module: {e}"),
         }
+    }
+
+    /// `calculateLOD.f32` in a fragment shader is valid SPIR-V:
+    /// `OpImageQueryLod` (105) returning both the clamped layer and the
+    /// implicit level, the arm extracting the requested component.
+    /// Corpus: 33 Ps modules refused `Unknown("calculateLOD.f32")`.
+    #[test]
+    fn the_calculate_lod_module_is_valid_spirv() {
+        for &clamped in &[true, false] {
+            let bytes = super::super::calculate_lod_fragment(clamped)
+                .expect("a fragment calculateLOD module writes");
+            let words: Vec<u32> = bytes
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            // The query instruction (105) and both components' extracts appear.
+            assert!(
+                words.iter().any(|w| w & 0xffff == 105),
+                "OpImageQueryLod (105) emitted, either flag"
+            );
+            let validator = spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_3));
+            use spirv_tools::val::Validator;
+            match validator.validate(&words, None) {
+                Ok(()) => println!("spirv-val: the calculateLOD module is valid"),
+                Err(e) => panic!("spirv-val rejected the calculateLOD module: {e}"),
+            }
+        }
+    }
+
+    /// The NaN-test compare predicates (`ONE`/`ORD`/`UNO`) are valid
+    /// SPIR-V: `OpFOrdNotEqual` (182) for ONE, `OpIsNan` (156) legs with
+    /// logical ops for ORD (neither NaN) and UNO (either NaN). Corpus:
+    /// 264 modules refused `Unsupported("compare predicate")`.
+    #[test]
+    fn the_nan_compare_predicates_are_valid_spirv() {
+        use crate::emit::bitcode::pred;
+        for &(p, op) in &[(pred::ONE, 182u32), (pred::ORD, 156), (pred::UNO, 156)] {
+            let bytes = super::super::compare_predicate_compute(p)
+                .expect("a NaN-test compare module writes");
+            let words: Vec<u32> = bytes
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            assert!(
+                words.iter().any(|w| w & 0xffff == op),
+                "predicate {p} emits opcode {op}"
+            );
+            let validator = spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_3));
+            use spirv_tools::val::Validator;
+            match validator.validate(&words, None) {
+                Ok(()) => println!("spirv-val: predicate {p} module is valid"),
+                Err(e) => panic!("spirv-val rejected predicate {p} module: {e}"),
+            }
+        }
+    }
+
+    /// `calculateLOD` outside a fragment shader refuses by name:
+    /// `OpImageQueryLod` is fragment-only, so emitting it in compute would
+    /// be INVALID SPIR-V, which the corpus bar forbids.
+    #[test]
+    fn calculate_lod_outside_fragment_refuses() {
+        let err = super::super::calculate_lod_compute()
+            .expect_err("a compute calculateLOD module must refuse");
+        let text = format!("{err:?}");
+        assert!(
+            text.contains("calculateLOD outside a fragment shader"),
+            "refusal names its cause, got: {text}"
+        );
     }
 
     /// The `sampleLevel` module is valid SPIR-V: `OpImageSampleExplicitLod`

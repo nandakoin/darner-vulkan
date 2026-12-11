@@ -2563,6 +2563,176 @@ pub fn helper_lane_fragment() -> Result<Vec<u8>, writer::Unwritable> {
     write(&m.view(), &flow, Stage::Fragment, &[], &[], 0)
 }
 
+/// A fragment module that queries the level of detail a hypothetical
+/// sample would select and writes the clamped layer to a root UAV:
+/// `u0[0] = calculateLOD(heap[0], s0, 0, 0, undef, true)`.
+///
+/// The lowering's operand shape (`lower.rs` op 81): `[h, sh]` + the four
+/// `make_coords` slots (the layer slot undef) + the clamped flag. This
+/// proves `calculateLOD.f32` lowers to `OpImageQueryLod` component 0
+/// (the clamped mipmap layer) in a fragment stage.
+pub(crate) fn calculate_lod_fragment(clamped: bool) -> Result<Vec<u8>, writer::Unwritable> {
+    use crate::emit::bitcode::{Attr, Cast, Module, Term};
+    use crate::emit::spirv::writer::{write, Stage};
+    use crate::ir::{Block, Exit, Program};
+
+    let mut s = crate::emit::shader::Shader::new(true);
+    let b = s.entry;
+    let zero = s.m.i32(0);
+    let image = s.heap_handle(b, zero, false, false, (2, 0));
+    let sampler = s.heap_handle(b, zero, true, false, (14, 0));
+    let u = s.m.f32(0.0f32.to_bits());
+    let fu = s.m.undef(s.t.f32);
+    let flag = s.m.bool(clamped);
+    // calculateLOD(h, sh, cs0, cs1, cs2, clamped): three coordinate slots
+    // before the flag in the lowering's call (cs[0..3]); the fourth padded
+    // slot never reaches the intrinsic, so ops[5] is the flag.
+    let lod = s.op(
+        b,
+        "calculateLOD.f32",
+        Attr::ReadOnly,
+        s.t.f32,
+        81,
+        &[image, sampler, u, u, fu, flag],
+    );
+    let bits = s.m.cast(b, Cast::Bitcast, lod, s.t.i32);
+    let uav = s.root_uav_handle(0);
+    let undef2 = s.m.undef(s.t.i32);
+    let all = s.m.i8(3);
+    let align = s.m.i32(4);
+    s.op(
+        b,
+        "rawBufferStore.i32",
+        Attr::NoUnwind,
+        s.t.void,
+        140,
+        &[uav, zero, undef2, bits, bits, bits, bits, all, align],
+    );
+    s.m.terminate(b, Term::Ret);
+
+    let m: Module = s.m;
+    let program = Program {
+        wave64: false,
+        vgprs: 4,
+        blocks: vec![Block {
+            offset: 0,
+            preds: Vec::new(),
+            phis: Vec::new(),
+            insts: Vec::new(),
+            exit: Exit::End,
+        }],
+        inputs: Vec::new(),
+    };
+    let flow = structure::structure(&program);
+    write(&m.view(), &flow, Stage::Fragment, &[], &[], 0)
+}
+
+/// A compute module that compares two floats with the given LLVM compare
+/// predicate and writes the result to a root UAV:
+/// `u0[0] = fcmp pred 1.0, 2.0 ? 1 : 0` (via a select).
+///
+/// Proves the writer's compare table covers the float predicates DXIL
+/// emits for NaN tests (`ONE`/`ORD`/`UNO`), which previously refused
+/// the whole module (`Unsupported("compare predicate")`, 264 corpus
+/// modules).
+pub(crate) fn compare_predicate_compute(pred: u8) -> Result<Vec<u8>, writer::Unwritable> {
+    use crate::emit::bitcode::{Attr, Cast, Module, Term};
+    use crate::emit::spirv::writer::{write, Stage};
+    use crate::ir::{Block, Exit, Program};
+
+    let mut s = crate::emit::shader::Shader::new(false);
+    let b = s.entry;
+    let zero = s.m.i32(0);
+    let one_f = s.m.f32(1.0f32.to_bits());
+    let two_f = s.m.f32(2.0f32.to_bits());
+    let hit = s.m.cmp(b, pred, one_f, two_f);
+    let as_i32 = s.m.cast(b, Cast::ZExt, hit, s.t.i32);
+    let uav = s.root_uav_handle(0);
+    let undef2 = s.m.undef(s.t.i32);
+    let all = s.m.i8(3);
+    let align = s.m.i32(4);
+    s.op(
+        b,
+        "rawBufferStore.i32",
+        Attr::NoUnwind,
+        s.t.void,
+        140,
+        &[uav, zero, undef2, as_i32, as_i32, as_i32, as_i32, all, align],
+    );
+    s.m.terminate(b, Term::Ret);
+
+    let m: Module = s.m;
+    let program = Program {
+        wave64: false,
+        vgprs: 4,
+        blocks: vec![Block {
+            offset: 0,
+            preds: Vec::new(),
+            phis: Vec::new(),
+            insts: Vec::new(),
+            exit: Exit::End,
+        }],
+        inputs: Vec::new(),
+    };
+    let flow = structure::structure(&program);
+    write(&m.view(), &flow, Stage::Compute { threads: [1, 1, 1] }, &[], &[], 0)
+}
+
+/// The same LOD query in a compute stage: `OpImageQueryLod` is fragment
+/// only, so the writer must refuse by name rather than emit INVALID.
+pub(crate) fn calculate_lod_compute() -> Result<Vec<u8>, writer::Unwritable> {
+    use crate::emit::bitcode::{Attr, Cast, Module, Term};
+    use crate::emit::spirv::writer::{write, Stage};
+    use crate::ir::{Block, Exit, Program};
+
+    let mut s = crate::emit::shader::Shader::new(false);
+    let b = s.entry;
+    let zero = s.m.i32(0);
+    let image = s.heap_handle(b, zero, false, false, (2, 0));
+    let sampler = s.heap_handle(b, zero, true, false, (14, 0));
+    let u = s.m.f32(0.0f32.to_bits());
+    let fu = s.m.undef(s.t.f32);
+    let flag = s.m.bool(true);
+    let lod = s.op(
+        b,
+        "calculateLOD.f32",
+        Attr::ReadOnly,
+        s.t.f32,
+        81,
+        &[image, sampler, u, u, fu, flag],
+    );
+    let bits = s.m.cast(b, Cast::Bitcast, lod, s.t.i32);
+    let uav = s.root_uav_handle(0);
+    let undef2 = s.m.undef(s.t.i32);
+    let all = s.m.i8(3);
+    let align = s.m.i32(4);
+    s.op(
+        b,
+        "rawBufferStore.i32",
+        Attr::NoUnwind,
+        s.t.void,
+        140,
+        &[uav, zero, undef2, bits, bits, bits, bits, all, align],
+    );
+    s.m.terminate(b, Term::Ret);
+
+    let m: Module = s.m;
+    let program = Program {
+        wave64: false,
+        vgprs: 4,
+        blocks: vec![Block {
+            offset: 0,
+            preds: Vec::new(),
+            phis: Vec::new(),
+            insts: Vec::new(),
+            exit: Exit::End,
+        }],
+        inputs: Vec::new(),
+    };
+    let flow = structure::structure(&program);
+    write(&m.view(), &flow, Stage::Compute { threads: [1, 1, 1] }, &[], &[], 0)
+}
+
 /// The body of the sample builders, with the sampler's heap index as a
 /// parameter.
 fn sample_variant_at(threads: [u32; 3], intrinsic: &'static str, sampler_index: u32) -> Vec<u8> {
