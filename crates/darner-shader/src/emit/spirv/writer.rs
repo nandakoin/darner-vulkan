@@ -448,6 +448,14 @@ const BUILTIN_LOCAL_INVOCATION_ID: u32 = 27;
 /// `BuiltIn HelperInvocation` (23, spirv.hpp): whether the fragment
 /// invocation is a helper invocation (`isHelperLane.i1`, fragment only).
 const BUILTIN_HELPER_INVOCATION: u32 = 23;
+/// `BuiltIn BaryCoordKHR` (5286) and `BaryCoordNoPerspKHR` (5287),
+/// spirv.hpp-verified: the perspective / no-perspective barycentric
+/// coordinates of `SV_Barycentrics` (kind 28) as one `vec3<f32>` input.
+const BUILTIN_BARY_COORD: u32 = 5286;
+const BUILTIN_BARY_COORD_NO_PERSP: u32 = 5287;
+/// `FragmentBarycentricKHR` capability (5284, spirv.hpp), required with the
+/// barycentric built-ins above.
+const CAP_FRAGMENT_BARYCENTRIC: u32 = 5284;
 
 /// The descriptor set that holds the bindless heaps (`descriptor.rs`'s
 /// `SET_HEAPS`), and the bindings inside it: the buffer heap (`HEAP_VIEWS` = 0,
@@ -1369,6 +1377,28 @@ pub(crate) fn write(
             }
         }
     }
+    // A rowless fragment `SV_Barycentrics` element is one vec3 built-in
+    // variable, even though the lowering loads its channels separately.
+    // Collapse its pre-scanned scalar entries to the first one before ID
+    // allocation: otherwise `OpEntryPoint` would list the later channel IDs
+    // while only the first is ever declared, leaving forward references.
+    if matches!(stage, Stage::Fragment) {
+        let mut seen_barycentric: Vec<u32> = Vec::new();
+        input_vars.retain(|iv| {
+            let Some(el) = inputs.get(iv.elem as usize) else {
+                return true;
+            };
+            if el.kind != 28 || el.row.is_some() {
+                return true;
+            }
+            if seen_barycentric.contains(&iv.elem) {
+                false
+            } else {
+                seen_barycentric.push(iv.elem);
+                true
+            }
+        });
+    }
     // Allocate variable ids for each input and output variable, before the
     // entry point (SPIR-V 1.3 lists Input/Output variables in the interface).
     let input_var_ids: Vec<Id> = input_vars.iter().map(|_| ids.take()).collect();
@@ -1537,6 +1567,24 @@ pub(crate) fn write(
             .any(|el| matches!(interp_decoration(el, stage), Ok(Some(d)) if d == dec::SAMPLE))
     {
         w.inst(op::CAPABILITY, &[CAP_SAMPLE_RATE_SHADING]);
+    }
+    // A rowless `SV_Barycentrics` input needs `FragmentBarycentricKHR` and
+    // the `SPV_KHR_fragment_shader_barycentric` extension naming it (the
+    // grammar associates both the capability and the KHR built-ins with
+    // that exact string; the shorter `SPV_KHR_fragment_barycentric` is not
+    // an associated extension and spirv-val rejects the capability).
+    let want_barycentric = stage == Stage::Fragment
+        && inputs
+            .iter()
+            .any(|el| el.kind == 28 && el.row.is_none() && matches!(el.interp, 2 | 4));
+    if want_barycentric {
+        w.inst(op::CAPABILITY, &[CAP_FRAGMENT_BARYCENTRIC]);
+        let ext = string_words("SPV_KHR_fragment_shader_barycentric");
+        let count = (1 + ext.len()) as u32;
+        w.word((count << 16) | op::EXTENSION);
+        for word in ext {
+            w.word(word);
+        }
     }
     // A descriptor-heap access chain is decorated `NonUniform` (see the
     // decoration block below), and that decoration requires this capability.
@@ -2580,6 +2628,59 @@ pub(crate) fn write(
             _ => return Err(Unwritable::Intrinsic),
         })
     }
+    // `SV_Barycentrics` (kind 28, rowless, fragment): one `vec3<f32>`
+    // variable per element, decorated with the barycentric built-in for its
+    // interpolation mode (perspective 2 -> BaryCoordKHR, linear 4 ->
+    // BaryCoordNoPerspKHR; the capability and extension are declared with
+    // the header above). The scalar io loop below skips these elements;
+    // a `loadInput` of one extracts the channel at the load site. Any other
+    // rowless kind-28 mode (centroid/sample evaluation points have no form
+    // on a built-in) refuses by name here.
+    if stage == Stage::Fragment {
+        let f32_ty = res.f32_ty.ok_or(Unwritable::Intrinsic)?;
+        let mut bary_vec3: Option<Id> = None;
+        for (ei, el) in inputs.iter().enumerate() {
+            if el.kind != 28 || el.row.is_some() {
+                continue;
+            }
+            let builtin = match el.interp {
+                2 => BUILTIN_BARY_COORD,
+                4 => BUILTIN_BARY_COORD_NO_PERSP,
+                _ => {
+                    return Err(Unwritable::Unsupported(
+                        "SV_Barycentrics with a centroid or sample evaluation point \
+                         (no SPIR-V built-in form)",
+                    ));
+                }
+            };
+            if el.comp != 9 || el.cols != 3 || el.col != 0 {
+                return Err(Unwritable::Unsupported(
+                    "SV_Barycentrics element that is not f32x3 at column 0",
+                ));
+            }
+            // The element's io var ids were allocated for the scalar loads;
+            // reuse the first one's id for the vec3 variable.
+            let var_id = match input_vars.iter().zip(input_var_ids.iter()).find(|(iv, _)| iv.elem == ei as u32) {
+                Some((_, &id)) => id,
+                None => continue,
+            };
+            let v3 = match bary_vec3 {
+                Some(v3) => v3,
+                None => {
+                    let v3 = ids.take();
+                    w.inst(op::TYPE_VECTOR, &[v3, f32_ty, 3]);
+                    bary_vec3 = Some(v3);
+                    v3
+                }
+            };
+            let ptr = ids.take();
+            w.inst(op::TYPE_POINTER, &[ptr, SC_INPUT, v3]);
+            w.inst(op::VARIABLE, &[ptr, var_id, SC_INPUT]);
+            decos.inst(op::DECORATE, &[var_id, dec::BUILT_IN, builtin]);
+            res.bary_vars.push((ei as u32, var_id, v3));
+        }
+    }
+
     // One scalar variable per (element, rowindex, col): `Component` is what
     // distinguishes elements packed into one register row (DS1 0610:
     // "you already do this ✓"), and a multi-row element gets one variable
@@ -2587,6 +2688,11 @@ pub(crate) fn write(
     let mut input_var_map: Vec<(u32, u32, u32, Id, Id)> = Vec::new();
     for (iv, &var_id) in input_vars.iter().zip(input_var_ids.iter()) {
         let el = &inputs[iv.elem as usize];
+        // Barycentrics are declared whole above; their scalar io vars are
+        // read through the vec3 (see the `loadInput` arm).
+        if stage == Stage::Fragment && el.kind == 28 && el.row.is_none() {
+            continue;
+        }
         let ty_id = io_scalar_ty(&res, &type_ids, module, el)?;
         let ptr = ids.take();
         w.inst(op::TYPE_POINTER, &[ptr, SC_INPUT, ty_id]);
@@ -3742,6 +3848,14 @@ fn emit_intrinsic(
                 .ok_or(Unwritable::Intrinsic)? as u32;
             let col = super::intrinsics::const_int(module, ops[2])
                 .ok_or(Unwritable::Intrinsic)? as u32;
+            // `SV_Barycentrics` is one vec3 built-in variable: load it whole
+            // and extract this channel. (rowidx is 0 for a rowless element.)
+            if let Some(&(_, var_id, vec3_ty)) = res.bary_vars.iter().find(|&&(e, _, _)| e == elem) {
+                let whole = ids.take();
+                w.result(op::LOAD, vec3_ty, whole, &[var_id]);
+                w.result(op::COMPOSITE_EXTRACT, _ty, _id, &[whole, col]);
+                return Ok(());
+            }
             let var_id = res
                 .input_vars
                 .iter()
@@ -5126,6 +5240,16 @@ fn emit_intrinsic(
             Ok(())
         }
 
+        // `attributeAtVertex(id, 0, col, k)`: vertex k's value of a
+        // constant-declared input, for computed-barycentric interpolation.
+        // SPIR-V has no per-vertex fetch in fragment (no interpolate
+        // instructions exist in the grammar -- verified against the unified
+        // spirv.core.grammar.json), so refuse by name rather than leaving
+        // the catch-all `Unknown` class.
+        "attributeAtVertex.f32" | "attributeAtVertex.i32" => Err(Unwritable::Unsupported(
+            "attributeAtVertex (no per-vertex fetch in SPIR-V fragment)",
+        )),
+
         _ => Err(Unwritable::Unknown(name.to_string())),
     }
 }
@@ -5249,6 +5373,11 @@ struct Res {
     /// The `BuiltIn HelperInvocation` input variable (`isHelperLane.i1`,
     /// fragment only), when the shader reads it.
     helper_var: Option<Id>,
+    /// The `SV_Barycentrics` (kind 28, rowless, fragment) `vec3<f32>` input
+    /// variables by element index, when declared. A scalar `loadInput` of
+    /// one loads the vec3 and extracts the channel (the built-ins are a
+    /// single variable, not per-component scalars).
+    bary_vars: Vec<(u32, Id, Id)>,
     /// Whether this module's entry point is a fragment stage. Set from the
     /// write's stage, so fragment-only intrinsics (`calculateLOD.f32`) can
     /// refuse by name outside fragment instead of emitting INVALID.
@@ -5504,6 +5633,20 @@ fn builtin_for(
         (13, Stage::Fragment, true) if el.row.is_none() => 17,
         // SV_Depth (PS out), rowless.
         (17, Stage::Fragment, false) if el.row.is_none() => 22,
+        // SV_Barycentrics (PS in), rowless: one vec3 variable, loaded whole
+        // and extracted per channel at the load site (see the input-variable
+        // declaration). Perspective modes are DXIL interp 2/3/6, linear
+        // modes 4/5/7 (lower.rs `interp_mode`); the corpus's 1,184 rowless
+        // elements are all mode 2. Centroid/sample evaluation points have
+        // no form on a built-in variable -- the KHR built-ins are always
+        // evaluated at the pixel center -- so those modes refuse by name at
+        // declaration rather than silently changing meaning.
+        (28, Stage::Fragment, true) if el.row.is_none() && el.interp == 2 => {
+            BUILTIN_BARY_COORD
+        }
+        (28, Stage::Fragment, true) if el.row.is_none() && el.interp == 4 => {
+            BUILTIN_BARY_COORD_NO_PERSP
+        }
         _ => return None,
     })
 }
@@ -6838,6 +6981,34 @@ mod tests {
                 Ok(()) => println!("spirv-val: the calculateLOD module is valid"),
                 Err(e) => panic!("spirv-val rejected the calculateLOD module: {e}"),
             }
+        }
+    }
+
+    /// A rowless `SV_Barycentrics` element declares as one `vec3<f32>`
+    /// `BaryCoordKHR` (5286) input under `FragmentBarycentricKHR` (5284),
+    /// and per-channel loads extract from it. Corpus: 1,184 Ps refused
+    /// `an input element with no row` on this shape.
+    #[test]
+    fn the_barycentric_module_is_valid_spirv() {
+        let bytes = super::super::barycentric_fragment()
+            .expect("a barycentric fragment module writes");
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        // BaryCoordKHR (5286) as a decoration operand, FragmentBarycentric
+        // (5284) as a capability, and the composite extracts (81).
+        assert!(words.iter().any(|&w| w == 5286), "BaryCoordKHR decoration");
+        assert!(words.iter().any(|&w| w == 5284), "FragmentBarycentricKHR capability");
+        assert!(
+            words.iter().any(|w| w & 0xffff == 81),
+            "OpCompositeExtract emitted"
+        );
+        let validator = spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_3));
+        use spirv_tools::val::Validator;
+        match validator.validate(&words, None) {
+            Ok(()) => println!("spirv-val: the barycentric module is valid"),
+            Err(e) => panic!("spirv-val rejected the barycentric module: {e}"),
         }
     }
 

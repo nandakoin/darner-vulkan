@@ -2563,6 +2563,81 @@ pub fn helper_lane_fragment() -> Result<Vec<u8>, writer::Unwritable> {
     write(&m.view(), &flow, Stage::Fragment, &[], &[], 0)
 }
 
+/// A fragment shader that reads channels 1 and 2 of a rowless
+/// `SV_Barycentrics` element (the lowering's `barycentric()` shape:
+/// `loadInput.f32` per channel) and stores them to a root UAV. Proves the
+/// kind-28 rowless element declares as one `vec3<f32>` `BaryCoordKHR` input
+/// (corpus: 1,184 Ps refused `an input element with no row`).
+pub(crate) fn barycentric_fragment() -> Result<Vec<u8>, writer::Unwritable> {
+    use crate::emit::bitcode::{Attr, Module, Term};
+    use crate::emit::container::SigElement;
+    use crate::emit::spirv::writer::{write, Stage};
+    use crate::ir::{Block, Exit, Program};
+
+    let mut s = crate::emit::shader::Shader::new(true);
+    let b = s.entry;
+    s.inputs.push(SigElement {
+        name: "SV_Barycentrics".into(),
+        index: 0,
+        kind: 28,
+        comp: 9,
+        interp: 2,
+        row: None,
+        col: 0,
+        cols: 3,
+        usage: 0,
+        half: false,
+    });
+    let uav = s.root_uav_handle(0);
+    let zero = s.m.i32(0);
+    let undef = s.m.undef(s.t.i32);
+    let mut vals = Vec::new();
+    for col in [1u8, 2u8] {
+        let colv = s.m.i8(col);
+        let v = s.op(
+            b,
+            "loadInput.f32",
+            Attr::ReadNone,
+            s.t.f32,
+            50,
+            &[zero, zero, colv, undef],
+        );
+        vals.push(v);
+    }
+    let all = s.m.i8(3);
+    let align = s.m.i32(4);
+    for (k, v) in vals.iter().enumerate() {
+        let off = s.m.i32(k as u32);
+        let bits = s.m.cast(b, crate::emit::bitcode::Cast::Bitcast, *v, s.t.i32);
+        s.op(
+            b,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            s.t.void,
+            140,
+            &[uav, off, bits, bits, bits, bits, all, align],
+        );
+    }
+    s.m.terminate(b, Term::Ret);
+
+    let inputs = s.inputs.clone();
+    let m: Module = s.m;
+    let program = Program {
+        wave64: false,
+        vgprs: 4,
+        blocks: vec![Block {
+            offset: 0,
+            preds: Vec::new(),
+            phis: Vec::new(),
+            insts: Vec::new(),
+            exit: Exit::End,
+        }],
+        inputs: Vec::new(),
+    };
+    let flow = structure::structure(&program);
+    write(&m.view(), &flow, Stage::Fragment, &inputs, &[], 0)
+}
+
 /// A fragment module that queries the level of detail a hypothetical
 /// sample would select and writes the clamped layer to a root UAV:
 /// `u0[0] = calculateLOD(heap[0], s0, 0, 0, undef, true)`.
