@@ -881,6 +881,36 @@ fn b3_list_on() -> bool {
     ON.load(Ordering::Relaxed)
 }
 
+/// Stage-3b texture-fill bisect toggle (`DARNER_VULKAN_B3_IMAGES=0`
+/// disables the mirrored-image fills; late device-lost attribution).
+fn b3_images_on() -> bool {
+    static INIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+    if !INIT.load(Ordering::Relaxed) {
+        if matches!(
+            std::env::var("DARNER_VULKAN_B3_IMAGES").as_deref(),
+            Ok("0" | "false" | "off" | "no")
+        ) {
+            ON.store(false, Ordering::Relaxed);
+        }
+        INIT.store(true, Ordering::Relaxed);
+    }
+    ON.load(Ordering::Relaxed)
+}
+
+/// `DARNER_VULKAN_TRACE_IMAGES=1`: one log line per mirrored texture
+/// (dims/format/detiled nonzero bytes/upload result) — the
+/// black-screen data-side discriminator for the heap image fills.
+fn trace_images_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        matches!(
+            std::env::var("DARNER_VULKAN_TRACE_IMAGES").as_deref(),
+            Ok(v) if !v.is_empty() && v != "0"
+        )
+    })
+}
+
 fn b3_push_on() -> bool {
     static INIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     static ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
@@ -1465,6 +1495,11 @@ fn make_mirrored_image(
     if !crate::texture::detile_into(&plane.layout, &tiled, linear.as_mut_ptr(), &[part]) {
         return None;
     }
+    let nonzero = if trace_images_on() {
+        linear.iter().filter(|b| **b != 0).count()
+    } else {
+        0
+    };
     // The image: typeless resources take the view's format (the one
     // format actually read); typed resources keep their own.
     let image_format = if super::format::is_typeless(res_format as i32) {
@@ -1508,6 +1543,12 @@ fn make_mirrored_image(
             &linear,
         )
     };
+    if trace_images_on() {
+        tracing::info!(
+            "vulkan: mirrored image ptr={ptr:p} {width}x{rows} dxgi={view_format} texel={texel_bytes} nonzero={nonzero}/{} uploaded={uploaded}",
+            linear.len()
+        );
+    }
     if !uploaded {
         return None;
     }
@@ -2158,6 +2199,7 @@ fn record_draw(
             // "#img" key keeps its once-per-heap gating separate from
             // the buffer fill's.
             if bind_mask & 4 != 0
+                && b3_images_on()
                 && let Some(h) = state.heaps.first().copied()
                 && !heap_done.contains(&(format!("{key}#img"), h))
             {
