@@ -881,6 +881,10 @@ pub fn execute(
     // path ignores this flag entirely â€” every resolvable draw records or
     // refuses by name (Answer2: an unrecorded draw must never hide).
     let mut recorded_first = false;
+    // The latest graphics root constants (values, dword offset),
+    // carried like other draw state and pushed at draw time with the
+    // drawing pipeline's own layout (see `record_draw`).
+    let mut pending_push: Option<(Vec<u32>, u32)> = None;
 
     let solid_on = solid_draw_asked();
     let suppressed = draws_suppressed();
@@ -931,41 +935,20 @@ pub fn execute(
                 offset,
                 ..
             } => {
-                // Replay root constants as push constants, in stream
-                // order, where the current pipeline's layout declares a
-                // push range covering the recorded bytes. Interim
-                // mapping: one range at offset 0 (per-parameter signature
-                // offsets are not recorded yet). Anything that does not
-                // fit is a named skip, never a clamped silent push.
-                if !computer && !suppressed && !values.is_empty()
-                    && let Some(key) = &state.pipeline
-                {
-                    match guest_layout(runtime, key) {
-                        Some((layout, range)) => {
-                            let off = offset * 4;
-                            let bytes = values.len() as u32 * 4;
-                            if range > 0 && off + bytes <= range {
-                                // SAFETY: `values` outlives this call (the
-                                // drained stream is owned by the caller for
-                                // the whole execute); u8 reads of u32 words
-                                // need no alignment. Host is LE x86/ARM64
-                                // matching the SPIR-V word order the recorder
-                                // captured dwords in.
-                                let raw = unsafe {
-                                    std::slice::from_raw_parts(
-                                        values.as_ptr() as *const u8,
-                                        bytes as usize,
-                                    )
-                                };
-                                super::record::push_constants(runtime, cmd, layout, off, raw);
-                                rep.pushes_replayed += 1;
-                                coverage::did(PUSH_REPLAYED);
-                            } else {
-                                coverage::skipped(PUSH_OUT_OF_RANGE);
-                            }
-                        }
-                        None => coverage::skipped(PUSH_NO_LAYOUT),
-                    }
+                // Carry the constants as draw state; the push itself
+                // happens in `record_draw` with the drawing pipeline's
+                // layout. Validation tracks push state per layout
+                // object, and one frame draws under two pipelines
+                // (loading + purple) with two layouts — a push at this
+                // stream position only ever satisfies one of them
+                // (observed: pushes_replayed=1/frame yet CmdDraw still
+                // reported push-not-called for the other layout).
+                // D3D12 semantics are state-based: set once, applies to
+                // every later draw until changed. Interim mapping: one
+                // range at offset 0 (per-parameter signature offsets
+                // are not recorded yet).
+                if !computer {
+                    pending_push = Some((values.clone(), *offset));
                 }
             }
             Record::ClearRtv { colour, .. } => {
@@ -1014,6 +997,7 @@ pub fn execute(
                     false,
                     solid_on,
                     cap_first_only,
+                    &pending_push,
                     &mut recorded_first,
                     &mut rep,
                 );
@@ -1046,6 +1030,7 @@ pub fn execute(
                     true,
                     solid_on,
                     cap_first_only,
+                    &pending_push,
                     &mut recorded_first,
                     &mut rep,
                 );
@@ -1077,6 +1062,7 @@ fn record_draw(
     indexed: bool,
     solid_on: bool,
     cap_first_only: bool,
+    pending_push: &Option<(Vec<u32>, u32)>,
     recorded_first: &mut bool,
     rep: &mut ExecReport,
 ) {
@@ -1138,6 +1124,37 @@ fn record_draw(
     // guest pair itself translates â€” see `guest_pipeline`.)
     match guest_pipeline(runtime, key) {
         Some(pipe) => {
+            // Push the carried root constants with THIS pipeline's
+            // layout before the draw (per-layout push tracking; see the
+            // SetRootConstants arm). Interim offset mapping: recorded
+            // dword offset within a single range at 0.
+            if let Some((vals, off_dwords)) = pending_push
+                && !vals.is_empty()
+            {
+                match guest_layout(runtime, key) {
+                    Some((layout, range)) => {
+                        let off = off_dwords * 4;
+                        let bytes = vals.len() as u32 * 4;
+                        if range > 0 && off + bytes <= range {
+                            // SAFETY: `vals` is owned by the caller's
+                            // pending state for the whole execute; u8
+                            // reads of u32 words need no alignment.
+                            let raw = unsafe {
+                                std::slice::from_raw_parts(
+                                    vals.as_ptr() as *const u8,
+                                    bytes as usize,
+                                )
+                            };
+                            super::record::push_constants(runtime, cmd, layout, off, raw);
+                            rep.pushes_replayed += 1;
+                            coverage::did(PUSH_REPLAYED);
+                        } else {
+                            coverage::skipped(PUSH_OUT_OF_RANGE);
+                        }
+                    }
+                    None => coverage::skipped(PUSH_NO_LAYOUT),
+                }
+            }
             super::record::bind_pipeline(runtime, cmd, pipe);
             super::record::set_viewport(
                 runtime,
