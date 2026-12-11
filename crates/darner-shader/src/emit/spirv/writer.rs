@@ -286,6 +286,9 @@ const MODEL_GL_FRAGMENT: u32 = 4;
 const MODEL_GL_VERTEX: u32 = 0;
 const MODE_LOCAL_SIZE: u32 = 17;
 const MODE_ORIGIN_UPPER_LEFT: u32 = 7;
+/// The `DepthReplacing` execution mode (spirv.hpp `ExecutionModeDepthReplacing`
+/// = 12), required when a fragment shader writes `BuiltIn FragDepth`.
+const MODE_DEPTH_REPLACING: u32 = 12;
 
 // Capabilities.
 const CAP_SHADER: u32 = 1;
@@ -412,6 +415,13 @@ const SC_PUSH_CONSTANT: u32 = 9;
 const SC_INPUT: u32 = 1;
 /// The `Output` storage class, used by pixel-shader output variables.
 const SC_OUTPUT: u32 = 3;
+/// The `Workgroup` storage class (spirv.hpp `StorageClassWorkgroup` = 4):
+/// group-shared memory (DXIL address space 3).
+const SC_WORKGROUP: u32 = 4;
+/// The `Private` storage class (6): a module-scope variable that is not a
+/// descriptor — the lowering's constant tables (DXIL space 0). `UniformConstant`
+/// (0) is for opaque handles only; a struct/array there is INVALID.
+const SC_PRIVATE: u32 = 6;
 
 /// The `BuiltIn` decoration and the `SubgroupLocalInvocationId` built-in it
 /// names: the lane's index within its subgroup (`waveGetLaneIndex`).
@@ -552,6 +562,12 @@ pub(crate) fn write(
     if let Some(refusal) = &flow.refused {
         return Err(Unwritable::Unstructured(refusal.clone()));
     }
+    // Program block -> module block. `block_map` is filled by the lowering;
+    // a hand-built module (tests) may leave it empty, in which case the two
+    // index spaces coincide. Every program-indexed lookup goes through this.
+    let pmap = |program: usize| -> usize {
+        module.block_map.get(program).copied().unwrap_or(program)
+    };
 
     let mut ids = Ids::new();
 
@@ -587,7 +603,10 @@ pub(crate) fn write(
     let mut inst_ids: Vec<Id> = vec![0; module.insts.len()];
     // First pass: structured blocks (in `flow.order`).
     for &b in &flow.order {
-        let mb = module.block_map.get(b).copied().unwrap_or(b);
+        if flow.redirect.iter().any(|r| r.join == b) {
+            continue; // a synthetic join has no module block to allocate from
+        }
+        let mb = pmap(b);
         let block = &module.blocks[mb];
         for &i in block.phis.iter().chain(&block.body) {
             let inst = &module.insts[i as usize];
@@ -603,10 +622,18 @@ pub(crate) fn write(
     // by structured blocks' terminators. Their instructions need ids too,
     // because their results may be referenced by phis or instructions in other
     // blocks. Without this, the referenced id is 0 or undefined.
+    //
+    // The set is built from *program* order entries only: synthetic join
+    // indices (>= the program block count) coincide numerically with
+    // module-only block indices when the lowering created extra blocks
+    // (`pmap` falls back to identity for them), so including them would
+    // wrongly claim those module blocks as structured and leave their
+    // labels and instruction ids unwritten -- undefined forward references.
     let in_order: std::collections::HashSet<usize> = flow
         .order
         .iter()
-        .map(|&b| module.block_map.get(b).copied().unwrap_or(b))
+        .filter(|&&b| !flow.redirect.iter().any(|r| r.join == b))
+        .map(|&b| pmap(b))
         .collect();
     for b in 0..module.blocks.len() {
         if in_order.contains(&b) {
@@ -617,6 +644,92 @@ pub(crate) fn write(
             let inst = &module.insts[i as usize];
             if !module.is_void(inst.ty) && !is_handle_call(module, inst) && inst_ids[i as usize] == 0 {
                 inst_ids[i as usize] = ids.take();
+            }
+        }
+    }
+
+    // A branch condition or any operand that resolves to id 0 is INVALID
+    // SPIR-V ("Id is 0", corpus: 28 blocks in byte 16257604). The passes
+    // above id every instruction listed in a block, so a 0 here means the
+    // value's defining instruction stands in no block (or `value_id` has no
+    // id for it: `V::Func`). Handle-call results are exempt — they carry no
+    // SPIR-V value by design and their consumers never emit them as ids.
+    {
+        let check = |v: V| -> Result<(), Unwritable> {
+            let bad = match v {
+                V::Func(_) => true,
+                V::Inst(i) => {
+                    inst_ids[i as usize] == 0
+                        && !module.is_void(module.insts[i as usize].ty)
+                        && !is_handle_call(module, &module.insts[i as usize])
+                }
+                V::Const(i) => const_ids[i as usize] == 0,
+                V::Global(i) => global_ids[i as usize] == 0,
+            };
+            if bad {
+                Err(Unwritable::Unsupported("a value operand with no SPIR-V id"))
+            } else {
+                Ok(())
+            }
+        };
+        for block in module.blocks.iter() {
+            if let Some(Term::CondBr(c, _, _)) = block.term {
+                check(c)?;
+            }
+            for &i in block.phis.iter().chain(&block.body) {
+                let inst = &module.insts[i as usize];
+                let mut operands: Vec<V> = Vec::new();
+                let mut push = |v: V| operands.push(v);
+                match &inst.op {
+                    Op::Bin(_, a, b) => {
+                        push(*a);
+                        push(*b);
+                    }
+                    Op::Cast(_, a) => push(*a),
+                    Op::Cmp(_, a, b) => {
+                        push(*a);
+                        push(*b);
+                    }
+                    Op::Select(a, b, c) => {
+                        push(*a);
+                        push(*b);
+                        push(*c);
+                    }
+                    Op::Extract(a, _) => push(*a),
+                    Op::Call(_, args) => {
+                        for a in args {
+                            push(*a);
+                        }
+                    }
+                    Op::Phi(incoming) => {
+                        for (v, _) in incoming {
+                            push(*v);
+                        }
+                    }
+                    Op::Gep(_, base, idxs) => {
+                        push(*base);
+                        for i in idxs {
+                            push(*i);
+                        }
+                    }
+                    Op::Load(a) => push(*a),
+                    Op::Store(a, b) => {
+                        push(*a);
+                        push(*b);
+                    }
+                    Op::AtomicRmw(_, a, b) => {
+                        push(*a);
+                        push(*b);
+                    }
+                    Op::CmpXchg(a, b, c) => {
+                        push(*a);
+                        push(*b);
+                        push(*c);
+                    }
+                }
+                for v in operands {
+                    check(v)?;
+                }
             }
         }
     }
@@ -735,6 +848,233 @@ pub(crate) fn write(
     for b in 0..module.blocks.len() {
         block_ids[b] = ids.take();
     }
+    // Shared-merge joins (`flow.redirect`), resolved in module-block space.
+    //
+    // The structurer works in program-block space and records, for each
+    // redirected header, a synthetic join plus the program source edges that
+    // entered the real merge. Module terminators and phi predecessor lists are
+    // in module-block space, so every item is mapped through `block_map` here.
+    // A synthetic join has no module block; it gets its own label id and is
+    // emitted inside the owning header's selection region.
+
+    // Resolve each redirect's program source/header/merge to module blocks.
+    // `sources` are program blocks; their module blocks own the terminator
+    // edges. All sources for one redirect share one synthetic join.
+    let mut join_ids: Vec<(usize, Id)> = Vec::with_capacity(flow.redirect.len());
+    for redirect in &flow.redirect {
+        join_ids.push((redirect.join, ids.take()));
+    }
+    let join_id = |join_program: usize, join_ids: &[(usize, Id)]| -> Id {
+        join_ids
+            .iter()
+            .find(|&&(j, _)| j == join_program)
+            .map(|&(_, id)| id)
+            .unwrap_or(0)
+    };
+    // Module-space predecessors, from the terminators themselves.
+    let mut mod_preds: Vec<Vec<usize>> = vec![Vec::new(); module.blocks.len()];
+    for (bi, block) in module.blocks.iter().enumerate() {
+        match &block.term {
+            Some(Term::Br(t)) => mod_preds[*t].push(bi),
+            Some(Term::CondBr(_, t, f)) => {
+                mod_preds[*t].push(bi);
+                if f != t {
+                    mod_preds[*f].push(bi);
+                }
+            }
+            _ => {}
+        }
+    }
+    // Module block -> program block (inverse of `block_map`), so a module
+    // block can be attributed to the program block it represents.
+    let mut program_of_mod: Vec<Option<usize>> = vec![None; module.blocks.len()];
+    for program in 0..flow.nodes.len() {
+        program_of_mod[pmap(program)] = Some(program);
+    }
+    // Every loop header's continue target must reach the header in module
+    // space, checked before any emission. The spine path rechecks this at
+    // `OpLoopMerge`, but emission order must not decide whether the refusal
+    // fires: a loop whose latch was rewritten away has zero back-edges and
+    // would emit INVALID otherwise (corpus: 6 Vs "Loop header ... targeted
+    // by 0 back-edge blocks"). A header continuing to itself additionally
+    // needs a real module self-edge.
+    for (program, node) in flow.nodes.iter().enumerate() {
+        let Some(continue_at) = node.continue_at else {
+            continue;
+        };
+        let mb = pmap(program);
+        let cont_mb = pmap(continue_at);
+        let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        let mut stack = vec![cont_mb];
+        let mut found = false;
+        while let Some(x) = stack.pop() {
+            if x == mb {
+                found = true;
+                break;
+            }
+            if !seen.insert(x) {
+                continue;
+            }
+            match &module.blocks[x].term {
+                Some(Term::Br(t)) => stack.push(*t),
+                Some(Term::CondBr(_, t, f)) => {
+                    stack.push(*t);
+                    if f != t {
+                        stack.push(*f);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let self_edge_ok = cont_mb != mb
+            || matches!(module.blocks[mb].term, Some(Term::Br(t)) if t == mb)
+            || matches!(module.blocks[mb].term, Some(Term::CondBr(_, t, f)) if t == mb || f == mb);
+        if !found || !self_edge_ok {
+            return Err(Unwritable::Unsupported(
+                "a loop whose continue target never reaches its header",
+            ));
+        }
+    }
+    // Attribute a module block to its program source: walk back through
+    // single-predecessor pass-through blocks (the edge blocks the lowering
+    // splits a conditional edge through) to the structured block.
+    let attribute = |start: usize| -> Option<usize> {
+        let mut p = start;
+        for _ in 0..=module.blocks.len() {
+            if let Some(program) = program_of_mod[p] {
+                return Some(program);
+            }
+            if mod_preds[p].len() != 1 {
+                return None;
+            }
+            if !matches!(module.blocks[p].term, Some(Term::Br(_))) {
+                return None;
+            }
+            p = mod_preds[p][0];
+        }
+        None
+    };
+    // (immediate predecessor module block, merge module block) -> join
+    // program index. The immediate predecessor is the block whose
+    // terminator actually branches to the merge -- which, after lowering,
+    // is an edge block on a split edge, not `pmap(source)`. Keying by the
+    // program source's own block missed those edges entirely (measured:
+    // the edge block branched straight to the real merge, exiting the
+    // inner selection unstructured).
+    let mut edge_to_join: Vec<(usize, usize, usize)> = Vec::new();
+    for redirect in &flow.redirect {
+        let merge_module = pmap(redirect.merge);
+        for &ip in &mod_preds[merge_module] {
+            if let Some(program) = attribute(ip)
+                && redirect.sources.contains(&program)
+            {
+                edge_to_join.push((ip, merge_module, redirect.join));
+            }
+        }
+    }
+    // The branch target a terminator must use: a redirected join when this
+    // exact source->real-merge edge was selected, else the target itself.
+    // Keying by (source, target) is essential: a header index alone would
+    // retarget unrelated edges and would miss edges from arm blocks.
+    let branch_target = |source_module: usize, target_module: usize, join_ids: &[(usize, Id)]| -> Id {
+        if let Some(&(_, _, join_program)) = edge_to_join
+            .iter()
+            .find(|&&(s, m, _)| s == source_module && m == target_module)
+        {
+            let id = join_id(join_program, join_ids);
+            if id != 0 {
+                return id;
+            }
+        }
+        block_ids[target_module]
+    };
+    // For a real merge phi: a redirected source edge is replaced by the
+    // synthetic join predecessor (see the phi rebuild at the merge below).
+    // Forwarding-phi ids for each synthetic join, keyed by
+    // `(join program index, real-merge phi instruction index)`. Preallocated
+    // before the body so a real merge phi can name the forwarding result
+    // before the join block itself is emitted.
+    let mut forward_ids: Vec<(usize, u32, Id)> = Vec::new();
+    for redirect in &flow.redirect {
+        let merge_module = pmap(redirect.merge);
+        for &phi_inst in &module.blocks[merge_module].phis {
+            if !module.is_void(module.insts[phi_inst as usize].ty) {
+                forward_ids.push((redirect.join, phi_inst, ids.take()));
+            }
+        }
+    }
+    let forward_id = |join_program: usize, phi_inst: u32, forward_ids: &[(usize, u32, Id)]| -> Option<Id> {
+        forward_ids
+            .iter()
+            .find(|&&(j, p, _)| j == join_program && p == phi_inst)
+            .map(|&(_, _, id)| id)
+    };
+    // `(source module block, merge module block, join, phi inst)` -> forward.
+    // Keyed by the *real* predecessor block, so the real merge phi can find
+    // the forwarding value for a retargeted edge.
+    // The outermost join of a redirect chain: follow `target` while it is
+    // another join of the same merge. A real merge phi sees only the
+    // outermost join as its predecessor (the inner joins branch into it);
+    // naming an inner join too would give the phi more incoming pairs than
+    // the block has predecessors, which spirv-val rejects.
+    let chain_head = |mut join_program: usize| -> usize {
+        loop {
+            let Some(r) = flow.redirect.iter().find(|r| r.join == join_program) else {
+                return join_program;
+            };
+            if r.target == r.merge {
+                return join_program;
+            }
+            join_program = r.target;
+        }
+    };
+    let mut edge_forward: Vec<(usize, usize, usize, u32, Id)> = Vec::new();
+    for &(ip, merge_module, join_program) in &edge_to_join {
+        let head = chain_head(join_program);
+        for &phi_inst in &module.blocks[merge_module].phis {
+            if let Some(id) = forward_id(head, phi_inst, &forward_ids) {
+                edge_forward.push((ip, merge_module, head, phi_inst, id));
+            }
+        }
+    }
+    // Resolve one incoming pair for a forwarding phi of `join_program`.
+    // A real retargeted source contributes its original phi value on its own
+    // label (`pred_module` is the immediate predecessor module block -- an
+    // edge block on a split edge). A chained inner join contributes its
+    // forwarding value on the inner join's label (`pred_module ==
+    // usize::MAX` asks for the chain link). Returns `(value, pred_id)`.
+    let resolve_forward = |join_program: usize,
+                           phi_inst: u32,
+                           pred_module: usize,
+                           incoming: &[(V, usize)]|
+     -> Option<(Id, Id)> {
+        let redirect = flow.redirect.iter().find(|r| r.join == join_program)?;
+        if pred_module != usize::MAX {
+            // Direct source edge? `pred_module` must be one of this join's
+            // immediate predecessors (see `edge_to_join`).
+            if edge_to_join
+                .iter()
+                .any(|&(ip, _, j)| j == join_program && ip == pred_module)
+            {
+                let (value, _) = incoming.iter().find(|&&(_, p)| p == pred_module)?;
+                return Some((
+                    value_id(module, *value, &inst_ids, &const_ids, &global_ids, &type_ids),
+                    block_ids[pred_module],
+                ));
+            }
+            return None;
+        }
+        // Chained inner join: the (single) inner redirect whose target is
+        // this join.
+        for inner in &flow.redirect {
+            if inner.merge == redirect.merge && inner.target == redirect.join {
+                if let Some(fwd) = forward_id(inner.join, phi_inst, &forward_ids) {
+                    return Some((fwd, join_id(inner.join, &join_ids)));
+                }
+            }
+        }
+        None
+    };
     // The function's own id, allocated here so the bound below counts it.
     let main_id = ids.take();
     // Several DXIL intrinsics are SPIR-V *built-in input variables*, not
@@ -895,6 +1235,18 @@ pub(crate) fn write(
         }
     });
     let glsl_id = if want_glsl { ids.take() } else { 0 };
+    // DXIL `Saturate` (`unary.f32` opcode 7) needs scalar f32 0.0/1.0 bounds
+    // for GLSL.std.450 `FClamp`. Declared in the type section below, only when
+    // such an op is present (the image-heap zero is a separate declaration).
+    let want_saturate = module.insts.iter().any(|inst| {
+        if let crate::emit::bitcode::Op::Call(f, args) = &inst.op {
+            let name = super::intrinsics::short_name(super::intrinsics::call_name(module, *f));
+            name.starts_with("unary.f32")
+                && args.first().and_then(|a| super::intrinsics::const_int(module, *a)) == Some(7)
+        } else {
+            false
+        }
+    });
 
     // ---- the module -------------------------------------------------------
     let mut w = Words::default();
@@ -1123,6 +1475,18 @@ pub(crate) fn write(
     // this every Ps module was INVALID once it otherwise translated.
     if matches!(stage, Stage::Fragment) {
         w.inst(op::EXECUTION_MODE, &[main_id, MODE_ORIGIN_UPPER_LEFT]);
+        // Writing SV_Depth requires `DepthReplacing` (12, spirv.hpp): Vulkan
+        // rejects a FragDepth store without it (VUID-FragDepth-FragDepth-
+        // 04216). Corpus: 583 INVALID, previously masked by the literal-bits
+        // error the validator reported first.
+        let writes_depth = output_vars.iter().any(|v| {
+            outputs
+                .get(v.elem as usize)
+                .is_some_and(|el| builtin_for(el, stage, false) == Some(22))
+        });
+        if writes_depth {
+            w.inst(op::EXECUTION_MODE, &[main_id, MODE_DEPTH_REPLACING]);
+        }
     }
 
     // Types.
@@ -1347,6 +1711,15 @@ pub(crate) fn write(
         .iter()
         .position(|t| matches!(t, TypeDef::Float))
         .map(|i| type_ids[i]);
+    if want_saturate {
+        let f32_ty = res.f32_ty.ok_or(Unwritable::Unsupported("no f32 for Saturate"))?;
+        let szero = ids.take();
+        w.result(op::CONSTANT, f32_ty, szero, &[0]);
+        let sone = ids.take();
+        w.result(op::CONSTANT, f32_ty, sone, &[0x3f80_0000]);
+        res.f32_zero = Some(szero);
+        res.f32_one = Some(sone);
+    }
     // The module's 64-bit float (`makeDouble`/`splitDouble`/`waveActiveOp.f64`).
     // A `uvec2` is its two 32-bit words, the shape `OpBitcast` needs to move
     // between the f64 value and a pair of dwords.
@@ -1724,6 +2097,9 @@ pub(crate) fn write(
             res.f32_vec3 = Some(v3);
             res.i32_vec2 = Some(i2);
             res.i32_vec3 = Some(i3);
+            // Saturate already declared its own zero above when present; the
+            // image-heap zero is a distinct constant (both are legal module
+            // constants, and keeping them separate avoids coupling the two).
             res.f32_zero = Some(fzero);
 
             // The **separate sampler heap** (`SamplerDescriptorHeap[]`, set 2
@@ -1996,44 +2372,202 @@ pub(crate) fn write(
         &[void_ty, main_id, 0 /* FunctionControl: none */, func_ty],
     );
 
+    // Emission context shared by the structured loop and the module-only
+    // tails: which instructions anyone references (a failed emit of a used
+    // result is a refusal, not a skip), and which blocks have been emitted
+    // or spliced into their structured positions already. (`flow.order`'s
+    // module-block set is built again by the id-allocation passes above;
+    // the splice here keys on `emitted`, not on that set.)
+    let mut spliced: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    // Module blocks emitted so far in the structured stream (the splice
+    // readiness test reads this).
+    let mut emitted: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    // Program merges claimed by more than one header: the keeper names the
+    // real merge, the others name synthetic joins, so the real merge block
+    // must stay on the spine after every join. The splice below refuses to
+    // hoist these (and any block with merge duties) out of the spine path.
+    let claimed_merges: std::collections::HashSet<usize> = {
+        let mut counts: std::collections::HashMap<usize, usize> =
+            std::collections::HashMap::new();
+        for node in &flow.nodes {
+            if let Some(merge) = node.merge {
+                *counts.entry(merge).or_insert(0) += 1;
+            }
+        }
+        counts
+            .into_iter()
+            .filter(|&(_, c)| c > 1)
+            .map(|(m, _)| m)
+            .collect()
+    };
+    let mut used_insts: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    {
+        let mut note = |v: &V| {
+            if let V::Inst(i) = v {
+                used_insts.insert(*i);
+            }
+        };
+        for inst in module.insts.iter() {
+            match &inst.op {
+                Op::Bin(_, a, b) => {
+                    note(a);
+                    note(b);
+                }
+                Op::Cast(_, a) => note(a),
+                Op::Cmp(_, a, b) => {
+                    note(a);
+                    note(b);
+                }
+                Op::Select(a, b, c) => {
+                    note(a);
+                    note(b);
+                    note(c);
+                }
+                Op::Extract(a, _) => note(a),
+                Op::Call(_, args) => {
+                    for a in args.iter() {
+                        note(a);
+                    }
+                }
+                Op::Phi(incoming) => {
+                    for (v, _) in incoming.iter() {
+                        note(v);
+                    }
+                }
+                Op::Gep(_, base, idxs) => {
+                    note(base);
+                    for i in idxs.iter() {
+                        note(i);
+                    }
+                }
+                Op::Load(a) => note(a),
+                Op::Store(a, b) => {
+                    note(a);
+                    note(b);
+                }
+                Op::AtomicRmw(_, a, b) => {
+                    note(a);
+                    note(b);
+                }
+                Op::CmpXchg(a, b, c) => {
+                    note(a);
+                    note(b);
+                    note(c);
+                }
+            }
+        }
+    }
+
     for &b in &flow.order {
+        // Synthetic shared-merge joins ride in `order` (indices >= the real
+        // program block count): emit the join block here, inside its
+        // header's selection region, with forwarding phis for the real
+        // merge's phis on the selected source edges.
+        if let Some(redirect) = flow.redirect.iter().find(|r| r.join == b) {
+            let join_label = join_id(redirect.join, &join_ids);
+            let merge_module = pmap(redirect.merge);
+            let merge_block = &module.blocks[merge_module];
+            w.inst(op::LABEL, &[join_label]);
+            for &phi_inst in &merge_block.phis {
+                let inst = &module.insts[phi_inst as usize];
+                let Op::Phi(incoming) = &inst.op else { continue };
+                let mut operands: Vec<Id> = Vec::new();
+                // Real retargeted sources, by immediate predecessor.
+                for &(ip, _, j) in &edge_to_join {
+                    if j != redirect.join {
+                        continue;
+                    }
+                    if let Some((value, pred_id)) =
+                        resolve_forward(redirect.join, phi_inst, ip, incoming)
+                    {
+                        operands.push(value);
+                        operands.push(pred_id);
+                    }
+                }
+                // Chained inner join(s) targeting this join.
+                for inner in &flow.redirect {
+                    if inner.merge == redirect.merge && inner.target == redirect.join {
+                        if let Some((value, pred_id)) =
+                            resolve_forward(redirect.join, phi_inst, usize::MAX, incoming)
+                        {
+                            let _ = inner;
+                            operands.push(value);
+                            operands.push(pred_id);
+                        }
+                    }
+                }
+                if operands.is_empty() || module.is_void(inst.ty) {
+                    continue;
+                }
+                let fwd = forward_id(redirect.join, phi_inst, &forward_ids)
+                    .unwrap_or_else(|| ids.take());
+                w.result(op::PHI, type_ids[inst.ty.0 as usize], fwd, &operands);
+            }
+            let target_id = if redirect.target == redirect.merge {
+                block_ids[merge_module]
+            } else {
+                join_id(redirect.target, &join_ids)
+            };
+            w.inst(op::BRANCH, &[target_id]);
+            continue;
+        }
         // `flow.order` contains IR Program block indices; the module's blocks
         // are in a different order (lowering creates extra blocks and reorders).
         // Translate through `block_map` to reach the right module block.
-        let mb = module.block_map.get(b).copied().unwrap_or(b);
+        let mb = pmap(b);
+        if emitted.contains(&mb) {
+            // Already spliced in after its last predecessor (see the splice
+            // below); its spine slot must not emit it twice.
+            continue;
+        }
         let block = &module.blocks[mb];
         w.inst(op::LABEL, &[block_ids[mb]]);
 
-        // `OpSelectionMerge` / `OpLoopMerge` must come before the block's terminator
-        // and, for a loop, before any other instruction in the header except phis
-        // and labels. They are emitted right after the label for a header, and
-        // right before the terminator for a selection.
+        // `OpSelectionMerge` / `OpLoopMerge` must come before the block's
+        // terminator, second-to-last. They are emitted after the body, right
+        // before the terminator.
         //
-        // Phi instructions come first in a block, before any merge.
+        // Phi instructions come first in a block, before any merge. In a
+        // shared real merge, a redirected source edge now arrives from its
+        // synthetic join, and its value is the join's forwarding phi.
         for &i in &block.phis {
             let inst = &module.insts[i as usize];
             let Op::Phi(incoming) = &inst.op else {
                 return Err(Unwritable::Unsupported("a non-phi in a phi slot"));
             };
-            let mut r = vec![inst_ids[i as usize]];
+            // Rebuild incoming pairs for shared merges: every redirected
+            // source edge collapses into its single synthetic join predecessor,
+            // whose value is that join's forwarding phi. Non-redirected edges
+            // keep their original (value, predecessor) pair.
+            let mut pairs: Vec<(Id, Id)> = Vec::new();
+            let mut join_seen: Vec<usize> = Vec::new();
             for &(v, pred) in incoming {
-                r.push(value_id(module, v, &inst_ids, &const_ids, &global_ids, &type_ids));
-                let pred_mb = module.block_map.get(pred).copied().unwrap_or(pred);
-                r.push(block_ids[pred_mb]);
+                if let Some(&(_, _, join_program, _, _)) = edge_forward
+                    .iter()
+                    .find(|&&(s, m, _, p, _)| s == pred && m == mb && p == i)
+                {
+                    if !join_seen.contains(&join_program) {
+                        join_seen.push(join_program);
+                        let fwd = forward_id(join_program, i, &forward_ids)
+                            .unwrap_or_else(|| value_id(module, v, &inst_ids, &const_ids, &global_ids, &type_ids));
+                        pairs.push((fwd, join_id(join_program, &join_ids)));
+                    }
+                } else {
+                    pairs.push((
+                        value_id(module, v, &inst_ids, &const_ids, &global_ids, &type_ids),
+                        block_ids[pred],
+                    ));
+                }
+            }
+            let mut r = vec![inst_ids[i as usize]];
+            for (value, pred_id) in pairs {
+                r.push(value);
+                r.push(pred_id);
             }
             w.result(op::PHI, type_ids[inst.ty.0 as usize], inst_ids[i as usize], &r[1..]);
         }
 
-        // A loop header's merge comes immediately after its phis.
         let node = flow.nodes[b];
-        if let (Some(merge), Some(continue_at)) = (node.merge, node.continue_at) {
-            let merge_mb = module.block_map.get(merge).copied().unwrap_or(merge);
-            let cont_mb = module.block_map.get(continue_at).copied().unwrap_or(continue_at);
-            w.inst(
-                op::LOOP_MERGE,
-                &[block_ids[merge_mb], block_ids[cont_mb], 0],
-            );
-        }
 
         // The body.
         for &i in &block.body {
@@ -2044,46 +2578,245 @@ pub(crate) fn write(
             emit_op(&mut w, module, &mut ids, &res, inst, ty, id, &operand)?;
         }
 
-        // A selection's merge comes before its terminator.
+        // A loop header's merge comes immediately before its terminator:
+        // SPIR-V requires `OpLoopMerge` second-to-last in the block, so it
+        // goes after the body, not after the phis (a header body between
+        // them is legal bitcode and common in DXIL loop headers).
+        if let (Some(merge), Some(continue_at)) = (node.merge, node.continue_at) {
+            let merge_mb = pmap(merge);
+            let cont_mb = pmap(continue_at);
+            // The continue target must reach the header in module space, or
+            // the loop has zero back-edges (INVALID: "Loop header ...
+            // targeted by 0 back-edge blocks"; corpus: 6 Vs). That happens
+            // when the lowering rewrote the program latch away. Refuse
+            // cleanly. A continue of the header itself additionally needs a
+            // real self-edge in the module header block.
+            let cont_reaches_header = {
+                let mut seen = std::collections::HashSet::new();
+                let mut stack = vec![cont_mb];
+                let mut found = false;
+                while let Some(x) = stack.pop() {
+                    if x == mb {
+                        found = true;
+                        break;
+                    }
+                    if !seen.insert(x) {
+                        continue;
+                    }
+                    match &module.blocks[x].term {
+                        Some(Term::Br(t)) => stack.push(*t),
+                        Some(Term::CondBr(_, t, f)) => {
+                            stack.push(*t);
+                            if f != t {
+                                stack.push(*f);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                found
+            };
+            let self_edge_ok = cont_mb != mb || matches!(
+                block.term,
+                Some(Term::Br(t)) if t == mb
+            ) || matches!(
+                block.term,
+                Some(Term::CondBr(_, t, f)) if t == mb || f == mb
+            );
+            if !cont_reaches_header || !self_edge_ok {
+                return Err(Unwritable::Unsupported(
+                    "a loop whose continue target never reaches its header",
+                ));
+            }
+            w.inst(
+                op::LOOP_MERGE,
+                &[block_ids[merge_mb], block_ids[cont_mb], 0],
+            );
+        }
+
+        // A selection's merge comes before its terminator. A redirected
+        // header names its synthetic join, so the real merge has one header.
         if node.continue_at.is_none()
             && let Some(merge) = node.merge
         {
-            let merge_mb = module.block_map.get(merge).copied().unwrap_or(merge);
-            w.inst(op::SELECTION_MERGE, &[block_ids[merge_mb], 0]);
+            let merge_id = if let Some(id) = join_ids.iter().find(|&&(j, _)| j == merge).map(|&(_, id)| id) {
+                id
+            } else {
+                let merge_mb = pmap(merge);
+                block_ids[merge_mb]
+            };
+            w.inst(op::SELECTION_MERGE, &[merge_id, 0]);
         }
 
-        // The terminator.
+        // The terminator. Only the exact selected source->merge edges go to
+        // a synthetic join; every other target keeps its module label.
+        //
+        // A conditional branch with no merge instruction is INVALID SPIR-V
+        // ("Selection must be structured" — measured: header -> two Ret
+        // arms, no OpSelectionMerge; corpus: 413 Ps + 11 Cs). The structurer
+        // records no merge when both arms leave the function (they meet only
+        // at the virtual exit), so refuse cleanly here rather than emit the
+        // bare conditional. These modules were clean refusals before the
+        // splice stopped masking the spine path; refusing restores that.
+        if matches!(block.term, Some(Term::CondBr(..)))
+            && node.merge.is_none()
+            && node.continue_at.is_none()
+        {
+            return Err(Unwritable::Unsupported(
+                "a conditional branch with no merge block (both arms exit the function)",
+            ));
+        }
         match block.term.expect("unterminated block") {
             Term::Ret => w.inst(op::RETURN, &[]),
-            Term::Br(t) => w.inst(op::BRANCH, &[block_ids[t]]),
+            Term::Br(t) => w.inst(op::BRANCH, &[branch_target(mb, t, &join_ids)]),
             Term::CondBr(c, t, f) => {
                 let cond = value_id(module, c, &inst_ids, &const_ids, &global_ids, &type_ids);
-                w.inst(op::BRANCH_CONDITIONAL, &[cond, block_ids[t], block_ids[f]]);
+                w.inst(
+                    op::BRANCH_CONDITIONAL,
+                    &[cond, branch_target(mb, t, &join_ids), branch_target(mb, f, &join_ids)],
+                );
+            }
+        }
+        emitted.insert(mb);
+
+        // Splice the lowering's module-only blocks (edge splits and joins
+        // the lowering created) into the structured stream as soon as every
+        // module predecessor has been emitted: that places each block after
+        // all of its preds — hence after every dominator (each dominator
+        // dominates every pred) — and inside the region its preds share.
+        // Appending them after the whole structured loop instead puts a
+        // block after its dominator / outside its selection (corpus byte
+        // 4354588: 10 INVALID "Selection must be structured"; block 923
+        // there has two preds, so single-pred attribution can never place
+        // it). Blocks in a module-only cycle never become ready and keep
+        // the old trailing behaviour.
+        {
+            let mut progress = true;
+            while progress {
+                progress = false;
+                for eb in 0..module.blocks.len() {
+                    // Any not-yet-emitted block whose module preds are all
+                    // emitted (subject to the plain-block guard below) goes
+                    // here, after its last pred. Zero-pred blocks keep their
+                    // spine position.
+                    if emitted.contains(&eb) || mod_preds[eb].is_empty() {
+                        continue;
+                    }
+                    if !mod_preds[eb].iter().all(|&p| emitted.contains(&p)) {
+                        continue;
+                    }
+                    // Program blocks carry structured duties only the spine
+                    // path emits (a header's OpSelectionMerge/OpLoopMerge and
+                    // its back-edge guard; a claimed merge must stay after its
+                    // synthetic joins). Splicing one here would hoist it out
+                    // of its region without those instructions — the failure
+                    // the generalized splice measured. Module-only blocks and
+                    // plain program blocks (no merge duties) may splice: the
+                    // plain case covers blocks the structurer parked at the
+                    // end of `order` because they are unreachable in program
+                    // space while the lowering made their header reach them
+                    // (corpus byte 57900620, block 523).
+                    if let Some(program) = program_of_mod[eb] {
+                        let node = flow.nodes[program];
+                        if node.merge.is_some()
+                            || node.continue_at.is_some()
+                            || claimed_merges.contains(&program)
+                        {
+                            continue;
+                        }
+                    }
+                    progress = true;
+                    spliced.insert(eb);
+                    emitted.insert(eb);
+                    let eblock = &module.blocks[eb];
+                    w.inst(op::LABEL, &[block_ids[eb]]);
+                    // Same phi rebuild as the spine path: a spliced block may
+                    // be a real merge whose incoming edges were retargeted to
+                    // a synthetic join — the pairs must collapse through
+                    // `edge_forward` or the phi names predecessors that no
+                    // longer branch here ("OpPhi's number of incoming blocks
+                    // does not match block's predecessor count").
+                    for &i in &eblock.phis {
+                        let inst = &module.insts[i as usize];
+                        let Op::Phi(incoming) = &inst.op else { continue };
+                        let mut pairs: Vec<(Id, Id)> = Vec::new();
+                        let mut join_seen: Vec<usize> = Vec::new();
+                        for &(v, pred) in incoming {
+                            if let Some(&(_, _, join_program, _, _)) = edge_forward
+                                .iter()
+                                .find(|&&(s, m, _, p, _)| s == pred && m == eb && p == i)
+                            {
+                                if !join_seen.contains(&join_program) {
+                                    join_seen.push(join_program);
+                                    let fwd = forward_id(join_program, i, &forward_ids)
+                                        .unwrap_or_else(|| value_id(module, v, &inst_ids, &const_ids, &global_ids, &type_ids));
+                                    pairs.push((fwd, join_id(join_program, &join_ids)));
+                                }
+                            } else {
+                                pairs.push((
+                                    value_id(module, v, &inst_ids, &const_ids, &global_ids, &type_ids),
+                                    block_ids[pred],
+                                ));
+                            }
+                        }
+                        if module.is_void(inst.ty) {
+                            continue;
+                        }
+                        let mut r = vec![inst_ids[i as usize]];
+                        for (value, pred_id) in pairs {
+                            r.push(value);
+                            r.push(pred_id);
+                        }
+                        w.result(op::PHI, type_ids[inst.ty.0 as usize], inst_ids[i as usize], &r[1..]);
+                    }
+                    for &i in &eblock.body {
+                        let inst = &module.insts[i as usize];
+                        let ty = type_ids[inst.ty.0 as usize];
+                        let id = inst_ids[i as usize];
+                        let operand = |v: V| value_id(module, v, &inst_ids, &const_ids, &global_ids, &type_ids);
+                        if let Err(e) = emit_op(&mut w, module, &mut ids, &res, inst, ty, id, &operand)
+                            && used_insts.contains(&i)
+                        {
+                            return Err(e);
+                        }
+                    }
+                    // A spliced program block ending in a conditional branch
+                    // carries no merge either (the guard above only admits
+                    // plain blocks): emitting it bare is the same INVALID
+                    // selection as on the spine. Refuse.
+                    if matches!(eblock.term, Some(Term::CondBr(..)))
+                        && let Some(program) = program_of_mod[eb]
+                    {
+                        let pnode = flow.nodes[program];
+                        if pnode.merge.is_none() && pnode.continue_at.is_none() {
+                            return Err(Unwritable::Unsupported(
+                                "a conditional branch with no merge block (both arms exit the function)",
+                            ));
+                        }
+                    }
+                    match &eblock.term {
+                        Some(Term::Ret) => w.inst(op::RETURN, &[]),
+                        Some(Term::Br(t)) => w.inst(op::BRANCH, &[branch_target(eb, *t, &join_ids)]),
+                        Some(Term::CondBr(c, t, f)) => {
+                            let cond = value_id(module, *c, &inst_ids, &const_ids, &global_ids, &type_ids);
+                            w.inst(
+                                op::BRANCH_CONDITIONAL,
+                                &[cond, branch_target(eb, *t, &join_ids), branch_target(eb, *f, &join_ids)],
+                            );
+                        }
+                        None => w.inst(op::RETURN, &[]),
+                    }
+                }
             }
         }
     }
 
-    // Module-only blocks (created during lowering but not in the IR Program's
-    // `flow.order`) still need an `OpLabel` and their body emitted, because a
-    // `Term::Br` or `Term::CondBr` in a structured block may target them, and
-    // their instructions may produce values referenced by phis or other
-    // instructions in structured blocks. Without emitting their body, those
-    // values are undefined ids, which `spirv-val` rejects ("ID has not been
-    // defined").
-    //
-    // These blocks are placed after the structured blocks, with no
-    // `OpSelectionMerge`/`OpLoopMerge` (they are not headers). They end with
-    // their own terminator, or `OpReturn` if they have none.
-    //
-    // `flow.order` holds program block indices; translate to module block
-    // indices through `block_map` to know which module blocks are structured.
-    let in_order: std::collections::HashSet<usize> = flow
-        .order
-        .iter()
-        .map(|&b| module.block_map.get(b).copied().unwrap_or(b))
-        .collect();
+    // Module-only blocks the structured loop did not splice (no program
+    // attribution: multi-pred lowering blocks) still need an `OpLabel` and
+    // their body emitted, because a `Term::Br`/`CondBr` in a structured
+    // block may target them. They land after the structured loop, as before.
     for b in 0..module.blocks.len() {
-        if in_order.contains(&b) {
+        if emitted.contains(&b) {
             continue;
         }
         let block = &module.blocks[b];
@@ -2094,11 +2827,30 @@ pub(crate) fn write(
             let Op::Phi(incoming) = &inst.op else {
                 continue;
             };
-            let mut r = vec![inst_ids[i as usize]];
+            let mut pairs: Vec<(Id, Id)> = Vec::new();
+            let mut join_seen: Vec<usize> = Vec::new();
             for &(v, pred) in incoming {
-                r.push(value_id(module, v, &inst_ids, &const_ids, &global_ids, &type_ids));
-                let pred_mb = module.block_map.get(pred).copied().unwrap_or(pred);
-                r.push(block_ids[pred_mb]);
+                if let Some(&(_, _, join_program, _, _)) = edge_forward
+                    .iter()
+                    .find(|&&(s, m, _, p, _)| s == pred && m == b && p == i)
+                {
+                    if !join_seen.contains(&join_program) {
+                        join_seen.push(join_program);
+                        let fwd = forward_id(join_program, i, &forward_ids)
+                            .unwrap_or_else(|| value_id(module, v, &inst_ids, &const_ids, &global_ids, &type_ids));
+                        pairs.push((fwd, join_id(join_program, &join_ids)));
+                    }
+                } else {
+                    pairs.push((
+                        value_id(module, v, &inst_ids, &const_ids, &global_ids, &type_ids),
+                        block_ids[pred],
+                    ));
+                }
+            }
+            let mut r = vec![inst_ids[i as usize]];
+            for (value, pred_id) in pairs {
+                r.push(value);
+                r.push(pred_id);
             }
             if !module.is_void(inst.ty) {
                 w.result(op::PHI, type_ids[inst.ty.0 as usize], inst_ids[i as usize], &r[1..]);
@@ -2109,18 +2861,80 @@ pub(crate) fn write(
             let ty = type_ids[inst.ty.0 as usize];
             let id = inst_ids[i as usize];
             let operand = |v: V| value_id(module, v, &inst_ids, &const_ids, &global_ids, &type_ids);
-            let _ = emit_op(&mut w, module, &mut ids, &res, inst, ty, id, &operand);
+            if let Err(e) = emit_op(&mut w, module, &mut ids, &res, inst, ty, id, &operand)
+                && used_insts.contains(&i)
+            {
+                // A used result was not emitted: emitting on would reference
+                // an undefined id (INVALID SPIR-V). Refuse cleanly instead.
+                return Err(e);
+            }
         }
         // Terminator: the block's own, or `OpReturn` if it has none.
         match &block.term {
             Some(Term::Ret) => w.inst(op::RETURN, &[]),
-            Some(Term::Br(t)) => w.inst(op::BRANCH, &[block_ids[*t]]),
+            Some(Term::Br(t)) => w.inst(op::BRANCH, &[branch_target(b, *t, &join_ids)]),
             Some(Term::CondBr(c, t, f)) => {
                 let cond = value_id(module, *c, &inst_ids, &const_ids, &global_ids, &type_ids);
-                w.inst(op::BRANCH_CONDITIONAL, &[cond, block_ids[*t], block_ids[*f]]);
+                w.inst(
+                    op::BRANCH_CONDITIONAL,
+                    &[cond, branch_target(b, *t, &join_ids), branch_target(b, *f, &join_ids)],
+                );
             }
             None => w.inst(op::RETURN, &[]),
         }
+    }
+
+    // Any synthetic join not carried in `flow.order` (its real merge was
+    // unreachable and appended at the end is still in order; this covers a
+    // join spliced after the structured loop): emit the stragglers here so
+    // every join label is defined exactly once.
+    for redirect in &flow.redirect {
+        if flow.order.contains(&redirect.join) {
+            continue;
+        }
+        let join_label = join_id(redirect.join, &join_ids);
+        let merge_module = pmap(redirect.merge);
+        let merge_block = &module.blocks[merge_module];
+        w.inst(op::LABEL, &[join_label]);
+        for &phi_inst in &merge_block.phis {
+            let inst = &module.insts[phi_inst as usize];
+            let Op::Phi(incoming) = &inst.op else { continue };
+            let mut operands: Vec<Id> = Vec::new();
+            for &(ip, _, j) in &edge_to_join {
+                if j != redirect.join {
+                    continue;
+                }
+                if let Some((value, pred_id)) =
+                    resolve_forward(redirect.join, phi_inst, ip, incoming)
+                {
+                    operands.push(value);
+                    operands.push(pred_id);
+                }
+            }
+            for inner in &flow.redirect {
+                if inner.merge == redirect.merge && inner.target == redirect.join {
+                    if let Some((value, pred_id)) =
+                        resolve_forward(redirect.join, phi_inst, usize::MAX, incoming)
+                    {
+                        let _ = inner;
+                        operands.push(value);
+                        operands.push(pred_id);
+                    }
+                }
+            }
+            if operands.is_empty() || module.is_void(inst.ty) {
+                continue;
+            }
+            let fwd = forward_id(redirect.join, phi_inst, &forward_ids)
+                .unwrap_or_else(|| ids.take());
+            w.result(op::PHI, type_ids[inst.ty.0 as usize], fwd, &operands);
+        }
+        let target_id = if redirect.target == redirect.merge {
+            block_ids[merge_module]
+        } else {
+            join_id(redirect.target, &join_ids)
+        };
+        w.inst(op::BRANCH, &[target_id]);
     }
 
     w.inst(op::FUNCTION_END, &[]);
@@ -2169,7 +2983,7 @@ fn emit_op_void(
     _module: &crate::emit::bitcode::View<'_>,
     _ids: &mut Ids,
     _res: &Res,
-    inst: &crate::emit::bitcode::Inst,
+    _inst: &crate::emit::bitcode::Inst,
     _operand: &impl Fn(V) -> Id,
 ) -> Result<(), Unwritable> {
     Err(Unwritable::Intrinsic)
@@ -2260,9 +3074,38 @@ fn emit_op(
         Op::Phi(_) => return Err(Unwritable::Unsupported("phi outside a block head")),
         Op::Gep(_, p, idx) => {
             // A `getelementptr` is an `OpAccessChain`: the base pointer and the
-            // index values. The indices are already values here.
+            // index values. The indices are already values here — except the
+            // first, for an array pointee: LLVM GEP's first index is a
+            // pointer-step (always 0 from `Module::element`), but SPIR-V's
+            // first index steps *into* the pointee, so `[0, i]` over a pointer
+            // to an array selects element 0 and then indexes a scalar
+            // ("reached non-composite type"). Drop the leading 0 when the
+            // pointee is an array; a struct pointee keeps every index (the
+            // first selects the member).
+            let base_ty = match p {
+                V::Inst(i) => module
+                    .insts
+                    .get(*i as usize)
+                    .map(|inst| inst.ty),
+                V::Const(i) => module.consts.get(*i as usize).map(|(ty, _)| *ty),
+                V::Global(i) => module.globals.get(*i as usize).map(|g| g.ptr),
+                _ => None,
+            };
+            let pointee_is_array = match base_ty {
+                Some(ty) => match module.types.get(ty.0 as usize) {
+                    Some(TypeDef::Ptr(inner, _)) => {
+                        matches!(module.types.get(inner.0 as usize), Some(TypeDef::Array(..)))
+                    }
+                    _ => false,
+                },
+                None => false,
+            };
+            let drop_first = pointee_is_array
+                && idx.len() >= 2
+                && super::intrinsics::const_int(module, idx[0]) == Some(0);
             let mut r = vec![operand(*p)];
-            r.extend(idx.iter().map(|&i| operand(i)));
+            let indices: &[V] = if drop_first { &idx[1..] } else { idx };
+            r.extend(indices.iter().map(|&i| operand(i)));
             w.result(op::ACCESS_CHAIN, ty, id, &r);
         }
         Op::Load(p) => {
@@ -2694,7 +3537,12 @@ fn emit_intrinsic(
             };
             // The coordinate components are the `ncoord` floats after `h` and
             // `sh`; everything the intrinsic needs beyond them (level, gradients,
-            // clamp) starts right after.
+            // clamp) starts after the lowering's padded prefix: `make_coords`
+            // always returns 4 coordinate slots and the offset words always 3
+            // (`lower.rs` `args.extend(&cs)` / `args.extend(&os)`), so the
+            // extras begin at ops[9] whatever the dimension. Reading them at
+            // 2+ncoord took the i32 offset constants as gradients (corpus: 59
+            // INVALID "Expected Constituents ... same type").
             let mut comps = Vec::with_capacity(ncoord);
             for k in 0..ncoord {
                 let c = ops.get(2 + k).copied().ok_or(Unwritable::Intrinsic)?;
@@ -2710,7 +3558,8 @@ fn emit_intrinsic(
                 w.result(op::COMPOSITE_CONSTRUCT, coord_ty, c, &comps);
                 c
             };
-            let extra = 2 + ncoord;
+            // ops[9]: h, sh, 4 coordinate slots, 3 offset words (see above).
+            let extra = 9;
             // The image from the image heap and the sampler from the sampler
             // heap, combined with `OpSampledImage`: the two indices are
             // independent, so neither can be baked into the other's descriptor.
@@ -2732,15 +3581,17 @@ fn emit_intrinsic(
                     w.result(op::IMAGE_SAMPLE_EXPLICIT_LOD, v4, texel, &[si, coord, 2, operand(lod)]);
                 }
                 _ => {
-                    // sampleGrad(h, sh, coords…, dx0.., dy0.., clamp): the two
-                    // gradient vectors are the 2*base floats after the coord.
+                    // sampleGrad(h, sh, coords…, os…, dx…, dy…, clamp): the
+                    // lowering builds a 6-slot gradient vector `g` with dx in
+                    // g[0..base] and dy in g[3..3+base] (the `3` is the dx
+                    // half's stride, not the arity), so dy starts at extra+3.
                     let gbase = base; // a gradient is one float per sampled axis
                     let mut dxc = Vec::with_capacity(gbase);
                     let mut dyc = Vec::with_capacity(gbase);
                     for k in 0..gbase {
                         let gx = ops.get(extra + k).copied().ok_or(Unwritable::Intrinsic)?;
                         dxc.push(operand(gx));
-                        let gy = ops.get(extra + gbase + k).copied().ok_or(Unwritable::Intrinsic)?;
+                        let gy = ops.get(extra + 3 + k).copied().ok_or(Unwritable::Intrinsic)?;
                         dyc.push(operand(gy));
                     }
                     // A gradient vector is the same arity as the coordinate's
@@ -2788,10 +3639,11 @@ fn emit_intrinsic(
             }
             let cx = ops.get(2).copied().ok_or(Unwritable::Intrinsic)?;
             let cy = ops.get(3).copied().ok_or(Unwritable::Intrinsic)?;
-            // The reference value is the float after the coordinate; the clamp
+            // The reference value follows the lowering's padded prefix
+            // (h, sh, 4 coordinate slots, 3 offset words): ops[9]. The clamp
             // (sampleCmp only) follows it and is not needed for the explicit
-            // form.
-            let reference = ops.get(4).copied().ok_or(Unwritable::Intrinsic)?;
+            // form. Reading ops[4] took an unused coordinate pad instead.
+            let reference = ops.get(9).copied().ok_or(Unwritable::Intrinsic)?;
             let coord = ids.take();
             w.result(op::COMPOSITE_CONSTRUCT, v2, coord, &[operand(cx), operand(cy)]);
             let sh = ops.get(1).copied().ok_or(Unwritable::Intrinsic)?;
@@ -2831,7 +3683,11 @@ fn emit_intrinsic(
             }
             let cx = ops.get(2).copied().ok_or(Unwritable::Intrinsic)?;
             let cy = ops.get(3).copied().ok_or(Unwritable::Intrinsic)?;
-            let component = ops.get(4).copied().ok_or(Unwritable::Intrinsic)?;
+            // The component follows the lowering's prefix for a gather:
+            // h, sh, 4 coordinate slots, 2 offset words (`&os[..2]`): ops[8].
+            // Reading ops[4] took the f32 coordinate pad as the component
+            // ("Expected Component to be 32-bit int scalar").
+            let component = ops.get(8).copied().ok_or(Unwritable::Intrinsic)?;
             let coord = ids.take();
             w.result(op::COMPOSITE_CONSTRUCT, v2, coord, &[operand(cx), operand(cy)]);
             let sh = ops.get(1).copied().ok_or(Unwritable::Intrinsic)?;
@@ -3324,6 +4180,17 @@ fn emit_intrinsic(
             let dxil = super::intrinsics::const_int(module, args[0])
                 .ok_or(Unwritable::Intrinsic)?;
             let a = ops.first().copied().ok_or(Unwritable::Intrinsic)?;
+            if dxil == 7 {
+                // DXIL `Saturate`: clamp to [0, 1]. GLSL.std.450 `FClamp`
+                // (43, from GLSL.std.450.h) takes min/max operands of the
+                // same float type, so the scalar bounds are the predeclared
+                // f32 constants.
+                let glsl = res.glsl.ok_or(Unwritable::Intrinsic)?;
+                let zero = res.f32_zero.ok_or(Unwritable::Intrinsic)?;
+                let one = res.f32_one.ok_or(Unwritable::Intrinsic)?;
+                w.result(op::EXT_INST, _ty, _id, &[glsl, 43, operand(a), zero, one]);
+                return Ok(());
+            }
             let inst = glsl_unary(dxil).ok_or(Unwritable::Intrinsic)?;
             let glsl = res.glsl.ok_or(Unwritable::Intrinsic)?;
             w.result(op::EXT_INST, _ty, _id, &[glsl, inst, operand(a)]);
@@ -3763,6 +4630,9 @@ struct Res {
     i32_vec3: Option<Id>,
     /// The `f32` constant `0`, the explicit LOD of a compute-stage sample.
     f32_zero: Option<Id>,
+    /// The `f32` constant `1.0`, the upper bound of a DXIL `Saturate`
+    /// (`unary.f32` opcode 7 -> GLSL.std.450 `FClamp`).
+    f32_one: Option<Id>,
     /// The `u32` constant `Subgroup` (3), the `Scope` operand of every wave
     /// intrinsic.
     wave_scope: Option<Id>,
@@ -4177,10 +5047,23 @@ fn int_width(module: &crate::emit::bitcode::View<'_>, ty: Ty) -> u32 {
 }
 
 /// An integer literal as SPIR-V words, little-endian, wide enough for `bits`.
+///
+/// For a sub-32-bit type the literal must fit the type's width: spirv-val
+/// rejects `OpConstant` of an 8-bit int carrying `0xFFFFFFFF` ("high-order
+/// bits ... must be 0", or sign-extended for a signed type). Mask to `bits`.
 fn int_literal(v: i64, bits: u32) -> Vec<u32> {
     let u = v as u64;
     match bits {
-        0..=32 => vec![u as u32],
+        0..=32 => {
+            let masked = if bits >= 32 {
+                u
+            } else if bits == 0 {
+                0
+            } else {
+                u & ((1u64 << bits) - 1)
+            };
+            vec![masked as u32]
+        }
         33..=64 => vec![u as u32, (u >> 32) as u32],
         _ => vec![u as u32],
     }
@@ -4197,12 +5080,16 @@ fn const_u32(w: &mut Words, ids: &mut Ids, i32_ty: Id, v: u32) -> Id {
 }
 
 /// The SPIR-V storage class for a DXIL address space.
+///
+/// Numbers from `spirv.hpp`: `Workgroup` is 4 and `Private` is 6. The old
+/// mapping returned the *scope* numbers by coincidence (3 = Output, 1 =
+/// Input), which put LDS globals in `Output` and space-0 globals in
+/// `UniformConstant` — the latter INVALID for any non-opaque type.
 fn storage_class(space: u32) -> u32 {
     // LLVM address spaces in DXIL: 0 generic, 3 local (LDS), 1 global.
     match space {
-        3 => 3, // Workgroup
-        1 => 1, // CrossWorkgroup (global)
-        _ => 0, // Function
+        3 => SC_WORKGROUP,
+        _ => SC_PRIVATE,
     }
 }
 
@@ -4295,6 +5182,475 @@ mod tests {
             }],
             inputs: Vec::new(),
         }
+    }
+
+    /// A selection ladder at the IR level, with a phi at the join: two
+    /// conditionals converging on block 3, whose phi picks a value per arm.
+    ///
+    /// ```text
+    ///   0 --cond--> 1 --cond--> 2 --+
+    ///   0 --!cond-> 2               |--> 3 (phi) --> end
+    ///   1 --!cond-> 3               |
+    /// ```
+    ///
+    /// Both headers' nearest common post-dominator is 3, so the structurer
+    /// redirects the second header through a trampoline. The full pipeline
+    /// (structure + write + spirv-val) must accept the module.
+    fn ladder_program() -> (Program, Module) {
+        use crate::emit::bitcode::{Bin, pred};
+        let mut m = Module::default();
+        let void = m.void();
+        let main_ty = m.func_ty(void, Vec::new());
+        m.function("main", main_ty, None, true);
+        let i32t = m.int(32);
+        let b0 = m.new_block();
+        let b1 = m.new_block();
+        let b2 = m.new_block();
+        let b3 = m.new_block();
+        let c0 = m.i32(1);
+        let c1 = m.i32(2);
+        let zero = m.i32(0);
+        // The join's phi: one argument per real predecessor (1 and 2). Block 0
+        // reaches the join only through block 2, so it is not a predecessor.
+        let phi = m.phi(b3, i32t);
+        // Per-arm marker values so the phi's incoming values are distinct.
+        let v_b = m.bin(b1, Bin::Add, c0, zero);
+        let v_c = m.bin(b2, Bin::Add, c1, c0);
+        m.set_phi(phi, vec![(v_b, b1), (v_c, b2)]);
+        let cond0 = m.cmp(b0, pred::NE, c0, zero);
+        let cond1 = m.cmp(b1, pred::NE, c1, zero);
+        m.terminate(b0, Term::CondBr(cond0, b1, b2));
+        m.terminate(b1, Term::CondBr(cond1, b2, b3));
+        m.terminate(b2, Term::Br(b3));
+        m.terminate(b3, Term::Ret);
+        // Program blocks mirror the module's (indices 0..4 = b0..b3).
+        let program = Program {
+            wave64: false,
+            vgprs: 2,
+            blocks: vec![
+                Block {
+                    offset: 0,
+                    preds: Vec::new(),
+                    phis: Vec::new(),
+                    insts: Vec::new(),
+                    exit: Exit::Branch { taken: 1, not_taken: 2 },
+                },
+                Block {
+                    offset: 4,
+                    preds: vec![0],
+                    phis: Vec::new(),
+                    insts: Vec::new(),
+                    exit: Exit::Branch { taken: 2, not_taken: 3 },
+                },
+                Block {
+                    offset: 8,
+                    preds: vec![0, 1],
+                    phis: Vec::new(),
+                    insts: Vec::new(),
+                    exit: Exit::Jump(3),
+                },
+                Block {
+                    offset: 12,
+                    preds: vec![1, 2],
+                    phis: Vec::new(),
+                    insts: Vec::new(),
+                    exit: Exit::End,
+                },
+            ],
+            inputs: Vec::new(),
+        };
+        (program, m)
+    }
+
+    /// A selection ladder must never produce INVALID SPIR-V: the structurer
+    /// refuses the shape (shared arm not dominated by the inner header), and
+    /// the writer honours the refusal instead of emitting a module
+    /// spirv-val would reject.
+    #[test]
+    fn a_selection_ladder_refuses_instead_of_emitting_invalid_spirv() {
+        let (program, module) = ladder_program();
+        let flow = structure(&program);
+        assert_eq!(
+            flow.refused,
+            Some(crate::emit::spirv::structure::Refusal::SharedMerge { merge: 3 }),
+            "the ladder shape refuses cleanly"
+        );
+        let result = write(
+            &module.view(),
+            &flow,
+            Stage::Compute { threads: [1, 1, 1] },
+            &[],
+            &[],
+        );
+        assert!(
+            result.is_err(),
+            "a refused flow must not emit SPIR-V (INVALID is a crash risk)"
+        );
+    }
+
+    /// Nested selections whose arms reach the merges through lowering edge
+    /// blocks (module-only: not in `block_map`) must still emit structured
+    /// SPIR-V: an edge block belongs inside its source arm's region, right
+    /// after the source block — not appended after the merge, which exits
+    /// the selection unstructured (corpus byte 4354588, 10 INVALID
+    /// "Selection must be structured"). The shape is the corpus one
+    /// miniaturised: a chain of selections, each merge block itself the next
+    /// header, each merge claimed by exactly one header (so the structurer
+    /// accepts), with edge blocks on the 0->false and inner-arm edges.
+    #[test]
+    fn a_selection_through_an_edge_block_is_valid_spirv() {
+        use crate::emit::bitcode::pred;
+        let mut m = Module::default();
+        let void = m.void();
+        let main_ty = m.func_ty(void, Vec::new());
+        m.function("main", main_ty, None, true);
+        let i32t = m.int(32);
+        // Program: 0 -> [1, 4]; 1 -> [2, 3]; 2 -> 5; 3 -> 5; 4 -> 5;
+        // 5 -> [6, 7]; 6 -> 8; 7 -> 8; 8 ret. Merges 5 (header 1) and 8
+        // (header 5) each have one claimant. Module edge blocks:
+        // e_false (0's false edge -> 4), e_inner (2 -> 5).
+        let b0 = m.new_block();
+        let b1 = m.new_block();
+        let b2 = m.new_block();
+        let b3 = m.new_block();
+        let b4 = m.new_block();
+        let b5 = m.new_block();
+        let b6 = m.new_block();
+        let b7 = m.new_block();
+        let b8 = m.new_block();
+        let e_false = m.new_block();
+        let e_inner = m.new_block();
+        let c0 = m.i32(1);
+        let c1 = m.i32(2);
+        let zero = m.i32(0);
+        let phi5 = m.phi(b5, i32t);
+        let v_t = m.bin(b2, Bin::Add, c0, zero);
+        let v_f = m.bin(b3, Bin::Add, c1, zero);
+        let v_4 = m.bin(b4, Bin::Add, c0, c1);
+        // Module preds of merge b5: e_inner (inner arm), b3 (inner false),
+        // b4 (outer false). Phi values by immediate pred. (There is no phi
+        // in the module-only edge blocks themselves.)
+        m.set_phi(phi5, vec![(v_t, e_inner), (v_f, b3), (v_4, b4)]);
+        let phi8 = m.phi(b8, i32t);
+        let v6 = m.bin(b6, Bin::Add, c0, zero);
+        let v7 = m.bin(b7, Bin::Add, c1, zero);
+        m.set_phi(phi8, vec![(v6, b6), (v7, b7)]);
+        let cond0 = m.cmp(b0, pred::NE, c0, zero);
+        let cond1 = m.cmp(b1, pred::NE, c1, zero);
+        let cond5 = m.cmp(b5, pred::NE, c0, zero);
+        m.terminate(b0, Term::CondBr(cond0, b1, e_false));
+        m.terminate(e_false, Term::Br(b4));
+        m.terminate(b1, Term::CondBr(cond1, b2, b3));
+        m.terminate(b2, Term::Br(e_inner));
+        m.terminate(e_inner, Term::Br(b5));
+        m.terminate(b3, Term::Br(b5));
+        m.terminate(b4, Term::Br(b5));
+        m.terminate(b5, Term::CondBr(cond5, b6, b7));
+        m.terminate(b6, Term::Br(b8));
+        m.terminate(b7, Term::Br(b8));
+        m.terminate(b8, Term::Ret);
+        // Edge blocks are module-only: `block_map` covers program 0..9 only.
+        m.block_map = vec![b0, b1, b2, b3, b4, b5, b6, b7, b8];
+        let br = |offset: usize, preds: Vec<usize>, exit: Exit| Block {
+            offset,
+            preds,
+            phis: Vec::new(),
+            insts: Vec::new(),
+            exit,
+        };
+        let program = Program {
+            wave64: false,
+            vgprs: 2,
+            blocks: vec![
+                br(0, vec![], Exit::Branch { taken: 1, not_taken: 4 }),
+                br(4, vec![0], Exit::Branch { taken: 2, not_taken: 3 }),
+                br(8, vec![1], Exit::Jump(5)),
+                br(12, vec![1], Exit::Jump(5)),
+                // Block 4 is the outer false arm. It gets no merge of its
+                // own (its only successor is the shared merge 5), so it is
+                // the "plain" program block the splice may hoist.
+                br(16, vec![0], Exit::Jump(5)),
+                br(20, vec![2, 3, 4], Exit::Branch { taken: 6, not_taken: 7 }),
+                br(24, vec![5], Exit::Jump(8)),
+                br(28, vec![5], Exit::Jump(8)),
+                br(32, vec![6, 7], Exit::End),
+            ],
+            inputs: Vec::new(),
+        };
+        let flow = structure(&program);
+        assert!(flow.refused.is_none(), "the selections structure: {:?}", flow.refused);
+        let bytes = write(
+            &m.view(),
+            &flow,
+            Stage::Compute { threads: [1, 1, 1] },
+            &[],
+            &[],
+        )
+        .expect("the edge-block selection writes");
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let validator = spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_3));
+        use spirv_tools::val::Validator;
+        match validator.validate(&words, None) {
+            Ok(()) => println!("spirv-val: the edge-block selection is valid"),
+            Err(e) => {
+                std::fs::write(
+                    r"C:\Users\nanda\AppData\Local\Temp\opencode\fixture-edge.spirv",
+                    &bytes,
+                )
+                .ok();
+                panic!("spirv-val rejected the edge-block selection: {e}")
+            }
+        }
+    }
+
+    /// A loop header whose continue block never reaches the header in module
+    /// space (the lowering rewrote the latch away) must refuse cleanly, not
+    /// emit a loop header with zero back-edges (corpus: 6 INVALID "Loop
+    /// header ... targeted by 0 back-edge blocks").
+    #[test]
+    fn a_loop_whose_continue_never_reaches_its_header_refuses() {
+        use crate::emit::bitcode::pred;
+        let mut m = Module::default();
+        let void = m.void();
+        let main_ty = m.func_ty(void, Vec::new());
+        m.function("main", main_ty, None, true);
+        let b0 = m.new_block();
+        let b1 = m.new_block();
+        let b2 = m.new_block();
+        let b3 = m.new_block();
+        let c0 = m.i32(1);
+        let zero = m.i32(0);
+        let cond = m.cmp(b1, pred::NE, c0, zero);
+        m.terminate(b0, Term::Br(b1));
+        m.terminate(b1, Term::CondBr(cond, b2, b3));
+        // The program latch (b2) branches back to the header, but the module
+        // block exits the loop instead: no back-edge reaches b1.
+        m.terminate(b2, Term::Br(b3));
+        m.terminate(b3, Term::Ret);
+        m.block_map = vec![b0, b1, b2, b3];
+        let program = Program {
+            wave64: false,
+            vgprs: 2,
+            blocks: vec![
+                Block {
+                    offset: 0,
+                    preds: Vec::new(),
+                    phis: Vec::new(),
+                    insts: Vec::new(),
+                    exit: Exit::Jump(1),
+                },
+                Block {
+                    offset: 4,
+                    preds: vec![0, 2],
+                    phis: Vec::new(),
+                    insts: Vec::new(),
+                    exit: Exit::Branch { taken: 2, not_taken: 3 },
+                },
+                Block {
+                    offset: 8,
+                    preds: vec![1],
+                    phis: Vec::new(),
+                    insts: Vec::new(),
+                    exit: Exit::Jump(1),
+                },
+                Block {
+                    offset: 12,
+                    preds: vec![1],
+                    phis: Vec::new(),
+                    insts: Vec::new(),
+                    exit: Exit::End,
+                },
+            ],
+            inputs: Vec::new(),
+        };
+        let flow = structure(&program);
+        assert!(flow.refused.is_none(), "the program loop structures: {:?}", flow.refused);
+        let result = write(
+            &m.view(),
+            &flow,
+            Stage::Compute { threads: [1, 1, 1] },
+            &[],
+            &[],
+        );
+        assert!(
+            result.is_err(),
+            "a loop with no module back-edge must refuse cleanly, not emit INVALID"
+        );
+    }
+
+    /// A conditional branch whose two arms both end the function (corpus:
+    /// 413 Ps INVALID "Selection must be structured" on
+    /// `OpBranchConditional`, e.g. byte 83606308 — a 3-block module: header
+    /// -> two Ret arms, no `OpSelectionMerge`). The structurer records no
+    /// merge for such a branch (the arms meet only at the virtual exit), so
+    /// the writer emits the bare conditional. spirv-val still requires a
+    /// structured selection there; the writer must refuse or structure it,
+    /// never emit it bare.
+    #[test]
+    fn a_branch_whose_arms_both_exit_the_function_validates() {
+        use crate::emit::bitcode::pred;
+        let mut m = Module::default();
+        let void = m.void();
+        let main_ty = m.func_ty(void, Vec::new());
+        m.function("main", main_ty, None, true);
+        let b0 = m.new_block();
+        let b1 = m.new_block();
+        let b2 = m.new_block();
+        let c0 = m.i32(1);
+        let zero = m.i32(0);
+        let cond = m.cmp(b0, pred::NE, c0, zero);
+        m.terminate(b0, Term::CondBr(cond, b1, b2));
+        m.terminate(b1, Term::Ret);
+        m.terminate(b2, Term::Ret);
+        m.block_map = vec![b0, b1, b2];
+        let program = Program {
+            wave64: false,
+            vgprs: 2,
+            blocks: vec![
+                Block {
+                    offset: 0,
+                    preds: Vec::new(),
+                    phis: Vec::new(),
+                    insts: Vec::new(),
+                    exit: Exit::Branch { taken: 1, not_taken: 2 },
+                },
+                Block {
+                    offset: 4,
+                    preds: vec![0],
+                    phis: Vec::new(),
+                    insts: Vec::new(),
+                    exit: Exit::End,
+                },
+                Block {
+                    offset: 8,
+                    preds: vec![0],
+                    phis: Vec::new(),
+                    insts: Vec::new(),
+                    exit: Exit::End,
+                },
+            ],
+            inputs: Vec::new(),
+        };
+        let flow = structure(&program);
+        assert!(flow.refused.is_none(), "the branch structures: {:?}", flow.refused);
+        match write(
+            &m.view(),
+            &flow,
+            Stage::Compute { threads: [1, 1, 1] },
+            &[],
+            &[],
+        ) {
+            Err(e) => assert_eq!(
+                e,
+                Unwritable::Unsupported(
+                    "a conditional branch with no merge block (both arms exit the function)"
+                )
+            ),
+            Ok(_) => panic!("a bare conditional whose arms both exit must refuse, not emit INVALID SPIR-V"),
+        }
+    }
+
+    /// A branch condition whose producing instruction stands in no module
+    /// block (corpus: 8 Cs INVALID "Id is 0", e.g. byte 16257604, where
+    /// `OpBranchConditional` carried condition operand 0 in 28 blocks).
+    /// The allocation passes only id instructions listed in a block's
+    /// `phis`/`body`, so an orphaned instruction gets no id; resolving the
+    /// condition through `value_id` then writes operand 0. The writer must
+    /// refuse named, never emit the zero operand.
+    #[test]
+    fn a_branch_condition_with_no_spirv_id_refuses() {
+        use crate::emit::bitcode::pred;
+        let mut m = Module::default();
+        let void = m.void();
+        let main_ty = m.func_ty(void, Vec::new());
+        m.function("main", main_ty, None, true);
+        let b0 = m.new_block();
+        let b1 = m.new_block();
+        let b2 = m.new_block();
+        let b3 = m.new_block();
+        let c0 = m.i32(1);
+        let zero = m.i32(0);
+        // The condition's defining instruction exists in `insts` but stands
+        // in no block's `body`/`phis` (the view below drops it). The
+        // allocation passes only id listed instructions, so it gets no id
+        // and the branch would emit condition operand 0.
+        let cond = m.cmp(b0, pred::NE, c0, zero);
+        m.terminate(b0, Term::CondBr(cond, b1, b2));
+        m.terminate(b1, Term::Br(b3));
+        m.terminate(b2, Term::Br(b3));
+        m.terminate(b3, Term::Ret);
+        m.block_map = vec![b0, b1, b2, b3];
+        let blocks: Vec<crate::emit::bitcode::Block> = m
+            .view()
+            .blocks
+            .iter()
+            .map(|b| {
+                let mut b = b.clone();
+                if let V::Inst(ci) = cond {
+                    b.body.retain(|&i| i != ci);
+                }
+                b
+            })
+            .collect();
+        let view = crate::emit::bitcode::View {
+            types: m.view().types,
+            consts: m.view().consts,
+            funcs: m.view().funcs,
+            insts: m.view().insts,
+            blocks: &blocks,
+            globals: m.view().globals,
+            block_map: &m.block_map,
+        };
+        let program = Program {
+            wave64: false,
+            vgprs: 2,
+            blocks: vec![
+                Block {
+                    offset: 0,
+                    preds: Vec::new(),
+                    phis: Vec::new(),
+                    insts: Vec::new(),
+                    exit: Exit::Branch { taken: 1, not_taken: 2 },
+                },
+                Block {
+                    offset: 4,
+                    preds: vec![0],
+                    phis: Vec::new(),
+                    insts: Vec::new(),
+                    exit: Exit::Jump(3),
+                },
+                Block {
+                    offset: 8,
+                    preds: vec![0],
+                    phis: Vec::new(),
+                    insts: Vec::new(),
+                    exit: Exit::Jump(3),
+                },
+                Block {
+                    offset: 12,
+                    preds: vec![1, 2],
+                    phis: Vec::new(),
+                    insts: Vec::new(),
+                    exit: Exit::End,
+                },
+            ],
+            inputs: Vec::new(),
+        };
+        let flow = structure(&program);
+        assert!(flow.refused.is_none(), "the branch structures: {:?}", flow.refused);
+        assert_eq!(
+            write(
+                &view,
+                &flow,
+                Stage::Compute { threads: [1, 1, 1] },
+                &[],
+                &[],
+            ),
+            Err(Unwritable::Unsupported("a value operand with no SPIR-V id"))
+        );
     }
 
     /// The header is a valid SPIR-V header: magic, a 1.x version, a bound past
@@ -4652,6 +6008,101 @@ mod tests {
         }
     }
 
+    /// The padded-layout `sampleGrad` module is valid SPIR-V: the gradients
+    /// are read after the lowering's 4 coordinate slots and 3 offset words,
+    /// not from the i32 offset slots. Corpus class: 59 INVALID
+    /// "Expected Constituents to be scalars or vectors of the same type".
+    #[test]
+    fn the_padded_sample_grad_module_is_valid_spirv() {
+        let bytes = super::super::sample_grad_padded_compute([1, 1, 1]);
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let validator = spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_3));
+        use spirv_tools::val::Validator;
+        match validator.validate(&words, None) {
+            Ok(()) => println!("spirv-val: the padded sampleGrad module is valid"),
+            Err(e) => panic!("spirv-val rejected the padded sampleGrad module: {e}"),
+        }
+    }
+
+    /// The padded-layout gather module is valid SPIR-V: the component is the
+    /// i32 after the coordinate slots and offset words, not the f32 pad.
+    #[test]
+    fn the_padded_gather_module_is_valid_spirv() {
+        let bytes = super::super::gather_padded_compute([1, 1, 1]);
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let validator = spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_3));
+        use spirv_tools::val::Validator;
+        match validator.validate(&words, None) {
+            Ok(()) => println!("spirv-val: the padded gather module is valid"),
+            Err(e) => panic!("spirv-val rejected the padded gather module: {e}"),
+        }
+    }
+
+    /// A space-0 module global is declared `Private` (6) and the module is
+    /// valid SPIR-V. Corpus class: 1 INVALID, a struct-typed variable in
+    /// `UniformConstant` (VUID-StandaloneSpirv-UniformConstant-04655).
+    #[test]
+    fn a_space_zero_global_is_private_and_valid() {
+        let bytes = super::super::space_zero_global_compute([1, 1, 1]);
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        // OpVariable = 59; its storage class is the third operand. No
+        // variable in this module may be UniformConstant (0) or Input (1):
+        // the only module global is the space-0 one, which is Private (6).
+        let mut i = 5;
+        let mut classes = Vec::new();
+        while i < words.len() {
+            let wc = (words[i] >> 16) as usize;
+            if wc == 0 {
+                break;
+            }
+            if words[i] & 0xffff == 59 {
+                classes.push(words[i + 3]);
+            }
+            i += wc;
+        }
+        assert!(
+            classes.contains(&6),
+            "the space-0 global must be Private (6); OpVariable classes: {classes:?}"
+        );
+        assert!(
+            !classes.contains(&0),
+            "no variable may be UniformConstant (0); classes: {classes:?}"
+        );
+        let validator = spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_3));
+        use spirv_tools::val::Validator;
+        match validator.validate(&words, None) {
+            Ok(()) => println!("spirv-val: the space-zero-global module is valid"),
+            Err(e) => panic!("spirv-val rejected the space-zero-global module: {e}"),
+        }
+    }
+
+    /// An array-element GEP (`[0, index]` over a pointer to an array) is
+    /// valid SPIR-V: the LLVM pointer-step 0 is dropped, leaving `[index]`.
+    /// Corpus class: 10 INVALID "OpAccessChain reached non-composite type".
+    #[test]
+    fn an_array_element_gep_module_is_valid_spirv() {
+        let bytes = super::super::workgroup_array_element_compute([1, 1, 1]);
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let validator = spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_3));
+        use spirv_tools::val::Validator;
+        match validator.validate(&words, None) {
+            Ok(()) => println!("spirv-val: the array-element module is valid"),
+            Err(e) => panic!("spirv-val rejected the array-element module: {e}"),
+        }
+    }
+
     /// The gather module is valid SPIR-V: `OpImageGather` with a `Lod` operand.
     #[test]
     fn the_gather_module_is_valid_spirv() {
@@ -4920,6 +6371,23 @@ mod tests {
         match validator.validate(&words, None) {
             Ok(()) => println!("spirv-val: the thread-id module is valid"),
             Err(e) => panic!("spirv-val rejected the thread-id module: {e}"),
+        }
+    }
+
+    /// DXIL `Saturate` is valid SPIR-V: `unary.f32` opcode 7 lowers to
+    /// `GLSL.std.450 FClamp` with predeclared f32 0.0/1.0 bounds.
+    #[test]
+    fn the_saturate_module_is_valid_spirv() {
+        let bytes = super::super::saturate_to_uav_compute([1, 1, 1]);
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let validator = spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_3));
+        use spirv_tools::val::Validator;
+        match validator.validate(&words, None) {
+            Ok(()) => println!("spirv-val: the saturate module is valid"),
+            Err(e) => panic!("spirv-val rejected the saturate module: {e}"),
         }
     }
 
@@ -5287,7 +6755,6 @@ mod tests {
             usize,
         ) -> Result<(), String>,
     ) -> Result<Vec<u8>, String> {
-        use crate::emit::bitcode::Attr;
         let mut s = crate::emit::shader::Shader::new(stage_is_fragment);
         s.inputs = ins.to_vec();
         s.outputs = outs.to_vec();
@@ -5323,6 +6790,46 @@ mod tests {
             s.m.undef(s.t.i32),
         ];
         s.op(b, "loadInput.i32", Attr::ReadNone, s.t.i32, 4, &args)
+    }
+
+    /// A pixel shader writing SV_Depth gets the `DepthReplacing` execution
+    /// mode (12): Vulkan requires it whenever `BuiltIn FragDepth` is stored
+    /// to (VUID-FragDepth-FragDepth-04216; corpus: 583 INVALID once the
+    /// literal-bits error stopped masking it).
+    #[test]
+    fn a_depth_writing_fragment_shader_declares_depth_replacing() {
+        // SV_Depth: kind 17, rowless -> BuiltIn FragDepth (22).
+        let outs = vec![sig(17, 9, None, 0, 1)];
+        let bytes = io_module(true, &[], &outs, &|s, b| {
+            let v = s.m.f32(0.5f32.to_bits());
+            store_out(s, b, 0, 0, 0, v);
+            Ok(())
+        })
+        .expect("the depth module writes");
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        // OpExecutionMode (16) with mode 12 (DepthReplacing).
+        let mut i = 5;
+        let mut saw = false;
+        while i < words.len() {
+            let wc = (words[i] >> 16) as usize;
+            if wc == 0 {
+                break;
+            }
+            if words[i] & 0xffff == 16 && wc >= 3 && words[i + 2] == 12 {
+                saw = true;
+            }
+            i += wc;
+        }
+        assert!(saw, "a FragDepth store requires DepthReplacing (12)");
+        let validator = spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_3));
+        use spirv_tools::val::Validator;
+        match validator.validate(&words, None) {
+            Ok(()) => println!("spirv-val: the depth module is valid"),
+            Err(e) => panic!("spirv-val rejected the depth module: {e}"),
+        }
     }
 
     /// A `storeOutput.f32` as the lowering emits it.

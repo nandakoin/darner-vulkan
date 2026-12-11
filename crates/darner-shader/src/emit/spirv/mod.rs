@@ -772,14 +772,16 @@ pub fn gather_to_uav_compute(threads: [u32; 3]) -> Vec<u8> {
     let sampler = s.heap_handle(b, zero, true, false, (14, 0));
     let uav = s.root_uav_handle(0);
     let u = s.m.f32(0.0f32.to_bits());
-    // textureGather(h, s, x, y, component): component 0 (the red channel).
+    let fu = s.m.undef(s.t.f32);
+    // textureGather(h, sh, cs×4, os×2, component): the lowering's padded
+    // layout (component at ops[8]); component 0 (the red channel).
     let gathered = s.op(
         b,
         "textureGather.f32",
         Attr::ReadOnly,
         s.t.res_ret,
         73,
-        &[image, sampler, u, u, zero],
+        &[image, sampler, u, u, fu, fu, zero, zero, zero],
     );
     let red = s.m.extract(b, gathered, 0);
     let bits = s.m.cast(b, Cast::Bitcast, red, s.t.i32);
@@ -890,15 +892,18 @@ pub fn sample_cmp_to_uav_compute(threads: [u32; 3]) -> Vec<u8> {
     let sampler = s.heap_handle(b, zero, true, false, (14, 0));
     let uav = s.root_uav_handle(0);
     let u = s.m.f32(0.0f32.to_bits());
+    let fu = s.m.undef(s.t.f32);
+    let iu = s.m.undef(s.t.i32);
     let reference = s.m.f32(0.5f32.to_bits());
-    // sampleCmp.f32(h, s, x, y, reference, clamp): reference 0.5.
+    // sampleCmp.f32(h, sh, cs×4, os×3, reference, clamp): the lowering's
+    // padded layout (reference at ops[9]); reference 0.5.
     let compared = s.op(
         b,
         "sampleCmp.f32",
         Attr::ReadOnly,
         s.t.res_ret,
         64,
-        &[image, sampler, u, u, reference, u],
+        &[image, sampler, u, u, fu, fu, zero, zero, iu, reference, u],
     );
     let result = s.m.extract(b, compared, 0);
     let bits = s.m.cast(b, Cast::Bitcast, result, s.t.i32);
@@ -931,6 +936,237 @@ pub fn sample_cmp_to_uav_compute(threads: [u32; 3]) -> Vec<u8> {
     let flow = structure::structure(&program);
     write(&m.view(), &flow, Stage::Compute { threads }, &[], &[])
         .expect("a compare-sampling compute shader always writes")
+}
+
+/// A compute module that samples with explicit gradients in the **lowering's
+/// padded operand layout**: `make_coords` always returns 4 coordinate slots
+/// and the offset words always 3, so the call is
+/// `sampleGrad(h, sh, x, y, fu, fu, iu, iu, iu, dx0, dx1, fu, fu, dy0, dy1,
+/// clamp)` — dx at `ops[9..]`, dy at `ops[12..]`. The writer must read the
+/// gradients there, not right after the 2 used coordinates: reading `dy` from
+/// the offset slots puts i32 constants in the gradient construct (corpus:
+/// 59 INVALID, "Expected Constituents to be scalars or vectors of the same
+/// type"). The unpadded `sample_grad_to_uav_compute` above cannot see this.
+pub fn sample_grad_padded_compute(threads: [u32; 3]) -> Vec<u8> {
+    use crate::emit::bitcode::{Attr, Cast, Module, Term};
+    use crate::emit::spirv::writer::{write, Stage};
+    use crate::ir::{Block, Exit, Program};
+
+    let mut s = crate::emit::shader::Shader::new(false);
+    let b = s.entry;
+    let zero = s.m.i32(0);
+    let image = s.heap_handle(b, zero, false, false, (2, 0));
+    let sampler = s.heap_handle(b, zero, true, false, (14, 0));
+    let uav = s.root_uav_handle(0);
+    let f0 = s.m.f32(0.0f32.to_bits());
+    let fu = s.m.undef(s.t.f32);
+    let iu = s.m.undef(s.t.i32);
+    let dx0 = s.m.f32(1.0f32.to_bits());
+    let dx1 = s.m.f32(2.0f32.to_bits());
+    let dy0 = s.m.f32(3.0f32.to_bits());
+    let dy1 = s.m.f32(4.0f32.to_bits());
+    // h, sh, cs[0..4] (2 used coords + 2 undef pads), os[0..3] (i32 offsets),
+    // g = [dx0, dx1, fu, fu, dy0, dy1], clamp.
+    let sampled = s.op(
+        b,
+        "sampleGrad.f32",
+        Attr::ReadOnly,
+        s.t.res_ret,
+        63,
+        &[image, sampler, f0, f0, fu, fu, iu, iu, iu, dx0, dx1, fu, fu, dy0, dy1, f0],
+    );
+    let red = s.m.extract(b, sampled, 0);
+    let bits = s.m.cast(b, Cast::Bitcast, red, s.t.i32);
+    let undef2 = s.m.undef(s.t.i32);
+    let all = s.m.i8(3);
+    let align = s.m.i32(4);
+    s.op(
+        b,
+        "rawBufferStore.i32",
+        Attr::NoUnwind,
+        s.t.void,
+        140,
+        &[uav, zero, undef2, bits, bits, bits, bits, all, align],
+    );
+    s.m.terminate(b, Term::Ret);
+
+    let m: Module = s.m;
+    let program = Program {
+        wave64: false,
+        vgprs: 4,
+        blocks: vec![Block {
+            offset: 0,
+            preds: Vec::new(),
+            phis: Vec::new(),
+            insts: Vec::new(),
+            exit: Exit::End,
+        }],
+        inputs: Vec::new(),
+    };
+    let flow = structure::structure(&program);
+    write(&m.view(), &flow, Stage::Compute { threads }, &[], &[])
+        .expect("a padded sampleGrad compute shader always writes")
+}
+
+/// A gather in the lowering's padded layout:
+/// `textureGather(h, sh, x, y, fu, fu, iu, iu, component)` — the component
+/// is at `ops[8]`, after the 4 coordinate slots and the 2 offset words the
+/// lowering appends (`args.extend(&os[..2])`). Reading it from `ops[4]`
+/// takes the f32-undef pad as the component, which `OpImageGather` rejects.
+pub fn gather_padded_compute(threads: [u32; 3]) -> Vec<u8> {
+    use crate::emit::bitcode::{Attr, Cast, Module, Term};
+    use crate::emit::spirv::writer::{write, Stage};
+    use crate::ir::{Block, Exit, Program};
+
+    let mut s = crate::emit::shader::Shader::new(false);
+    let b = s.entry;
+    let zero = s.m.i32(0);
+    let image = s.heap_handle(b, zero, false, false, (2, 0));
+    let sampler = s.heap_handle(b, zero, true, false, (14, 0));
+    let uav = s.root_uav_handle(0);
+    let f0 = s.m.f32(0.0f32.to_bits());
+    let fu = s.m.undef(s.t.f32);
+    // h, sh, cs[0..4], os[0..2], component (red = 0).
+    let gathered = s.op(
+        b,
+        "textureGather.f32",
+        Attr::ReadOnly,
+        s.t.res_ret,
+        73,
+        &[image, sampler, f0, f0, fu, fu, zero, zero, zero],
+    );
+    let red = s.m.extract(b, gathered, 0);
+    let bits = s.m.cast(b, Cast::Bitcast, red, s.t.i32);
+    let undef2 = s.m.undef(s.t.i32);
+    let all = s.m.i8(3);
+    let align = s.m.i32(4);
+    s.op(
+        b,
+        "rawBufferStore.i32",
+        Attr::NoUnwind,
+        s.t.void,
+        140,
+        &[uav, zero, undef2, bits, bits, bits, bits, all, align],
+    );
+    s.m.terminate(b, Term::Ret);
+
+    let m: Module = s.m;
+    let program = Program {
+        wave64: false,
+        vgprs: 4,
+        blocks: vec![Block {
+            offset: 0,
+            preds: Vec::new(),
+            phis: Vec::new(),
+            insts: Vec::new(),
+            exit: Exit::End,
+        }],
+        inputs: Vec::new(),
+    };
+    let flow = structure::structure(&program);
+    write(&m.view(), &flow, Stage::Compute { threads }, &[], &[])
+        .expect("a padded gather compute shader always writes")
+}
+
+/// A compute module that loads a space-0 module global (the shape of the
+/// lowering's constant `code` table) and stores it to a root UAV.
+///
+/// A space-0 global is a module-scope variable: in SPIR-V that is `Private`
+/// (6). Declaring it `UniformConstant` (0) is INVALID for any non-opaque type
+/// (corpus: 1 INVALID, VUID-StandaloneSpirv-UniformConstant-04655).
+pub fn space_zero_global_compute(threads: [u32; 3]) -> Vec<u8> {
+    use crate::emit::bitcode::{Attr, Module, Term};
+    use crate::emit::spirv::writer::{write, Stage};
+    use crate::ir::{Block, Exit, Program};
+
+    let mut s = crate::emit::shader::Shader::new(false);
+    let b = s.entry;
+    let zero = s.m.i32(0);
+    let g = s.m.global("x", s.t.i32, 0);
+    let v = s.m.load(b, g);
+    let uav = s.root_uav_handle(0);
+    let undef2 = s.m.undef(s.t.i32);
+    let all = s.m.i8(3);
+    let align = s.m.i32(4);
+    s.op(
+        b,
+        "rawBufferStore.i32",
+        Attr::NoUnwind,
+        s.t.void,
+        140,
+        &[uav, zero, undef2, v, v, v, v, all, align],
+    );
+    s.m.terminate(b, Term::Ret);
+
+    let m: Module = s.m;
+    let program = Program {
+        wave64: false,
+        vgprs: 4,
+        blocks: vec![Block {
+            offset: 0,
+            preds: Vec::new(),
+            phis: Vec::new(),
+            insts: Vec::new(),
+            exit: Exit::End,
+        }],
+        inputs: Vec::new(),
+    };
+    let flow = structure::structure(&program);
+    write(&m.view(), &flow, Stage::Compute { threads }, &[], &[])
+        .expect("a space-zero-global compute shader always writes")
+}
+
+/// A compute module that reads one element of a workgroup (LDS) array global
+/// and stores it to a root UAV.
+///
+/// `Module::element` builds the LLVM GEP `[0, index]` over a pointer to an
+/// array. SPIR-V's `OpAccessChain` has no pointer-step index — its first
+/// index steps *into* the pointee — so the leading 0 must be dropped for an
+/// array pointee, or the second index lands in a scalar ("reached
+/// non-composite type", corpus: 10 INVALID on Output-array globals).
+pub fn workgroup_array_element_compute(threads: [u32; 3]) -> Vec<u8> {
+    use crate::emit::bitcode::{Attr, Module, Term};
+    use crate::emit::spirv::writer::{write, Stage};
+    use crate::ir::{Block, Exit, Program};
+
+    let mut s = crate::emit::shader::Shader::new(false);
+    let b = s.entry;
+    let zero = s.m.i32(0);
+    let arr = s.m.array(4, s.t.i32);
+    let g = s.m.global("lds", arr, 3);
+    let two = s.m.i32(2);
+    let at = s.m.element(b, g, two);
+    let v = s.m.load(b, at);
+    let uav = s.root_uav_handle(0);
+    let undef2 = s.m.undef(s.t.i32);
+    let all = s.m.i8(3);
+    let align = s.m.i32(4);
+    s.op(
+        b,
+        "rawBufferStore.i32",
+        Attr::NoUnwind,
+        s.t.void,
+        140,
+        &[uav, zero, undef2, v, v, v, v, all, align],
+    );
+    s.m.terminate(b, Term::Ret);
+
+    let m: Module = s.m;
+    let program = Program {
+        wave64: false,
+        vgprs: 4,
+        blocks: vec![Block {
+            offset: 0,
+            preds: Vec::new(),
+            phis: Vec::new(),
+            insts: Vec::new(),
+            exit: Exit::End,
+        }],
+        inputs: Vec::new(),
+    };
+    let flow = structure::structure(&program);
+    write(&m.view(), &flow, Stage::Compute { threads }, &[], &[])
+        .expect("a workgroup-array compute shader always writes")
 }
 
 /// A compute module that samples a 3D texture and writes the red channel to a
@@ -1793,6 +2029,57 @@ pub fn unary_glsl_to_uav_compute(threads: [u32; 3]) -> Vec<u8> {
         .expect("a unary-glsl compute shader always writes")
 }
 
+/// A compute module exercising DXIL `Saturate` (`unary.f32` opcode 7):
+/// `u0[0] = bitcast(saturate(x))`, stored to a root UAV.
+///
+/// Proves the `Saturate` arm lowers to `GLSL.std.450 FClamp` with predeclared
+/// f32 0.0/1.0 bounds and validates. The saturated value is bitcast to i32
+/// for the i32 store slot, exactly as `typed_buffer_copy_compute` does.
+pub fn saturate_to_uav_compute(threads: [u32; 3]) -> Vec<u8> {
+    use crate::emit::bitcode::{Attr, Module, Term};
+    use crate::emit::spirv::writer::{write, Stage};
+    use crate::ir::{Block, Exit, Program};
+
+    let mut s = crate::emit::shader::Shader::new(false);
+    let b = s.entry;
+    let zero = s.m.i32(0);
+    let uav = s.root_uav_handle(0);
+    let x = s.m.f32(2.5f32.to_bits());
+    // DXIL 7 = Saturate. The opcode is the opcode operand, like the other
+    // `unary.f32` arms.
+    let sat = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 7, &[x]);
+    let bits = s.m.cast(b, crate::emit::bitcode::Cast::Bitcast, sat, s.t.i32);
+    let undef2 = s.m.undef(s.t.i32);
+    let all = s.m.i8(3);
+    let align = s.m.i32(4);
+    s.op(
+        b,
+        "rawBufferStore.i32",
+        Attr::NoUnwind,
+        s.t.void,
+        140,
+        &[uav, zero, undef2, bits, bits, bits, bits, all, align],
+    );
+    s.m.terminate(b, Term::Ret);
+
+    let m: Module = s.m;
+    let program = Program {
+        wave64: false,
+        vgprs: 4,
+        blocks: vec![Block {
+            offset: 0,
+            preds: Vec::new(),
+            phis: Vec::new(),
+            insts: Vec::new(),
+            exit: Exit::End,
+        }],
+        inputs: Vec::new(),
+    };
+    let flow = structure::structure(&program);
+    write(&m.view(), &flow, Stage::Compute { threads }, &[], &[])
+        .expect("a saturate compute shader always writes")
+}
+
 /// A compute module that exercises the bit intrinsics: population count
 /// (`unaryBits.i32` DXIL 31 -> `OpBitCount`) and first-bit-low (DXIL 32 ->
 /// `GLSL.std.450` `FindILsb`), stored to a root UAV.
@@ -2004,20 +2291,26 @@ fn sample_variant_at(threads: [u32; 3], intrinsic: &'static str, sampler_index: 
         "sampleGrad.f32" => 63,
         _ => unreachable!("only the sample variants"),
     };
-    let mut args = vec![image, sampler, u, v];
+    // The lowering's padded layout (`lower.rs`): `args = [h, sh]` + 4
+    // coordinate slots (`make_coords` always returns 4) + 3 offset words,
+    // then the intrinsic's extras. The earlier unpadded shape here encoded
+    // the writer's mistaken assumption and hid the corpus's 59 INVALID
+    // gradient constructs; the extras therefore start at ops[9].
+    let fu = s.m.undef(s.t.f32);
+    let iu = s.m.undef(s.t.i32);
+    let mut args = vec![image, sampler, u, v, fu, fu, zero, zero, iu];
     match intrinsic {
-        // sample(h, s, x, y, clamp).
+        // sample(h, sh, cs×4, os×3, clamp).
         "sample.f32" => args.push(u),
-        // sampleLevel(h, s, x, y, level, clamp).
+        // sampleLevel(h, sh, cs×4, os×3, level, clamp).
         "sampleLevel.f32" => {
             args.push(u);
             args.push(u);
         }
-        // sampleGrad(h, s, x, y, dx0, dx1, dy0, dy1, clamp).
+        // sampleGrad(h, sh, cs×4, os×3, g×6, clamp): dx at g[0..2], dy at
+        // g[3..5] (the lowering's 6-slot gradient vector).
         "sampleGrad.f32" => {
-            for _ in 0..5 {
-                args.push(u);
-            }
+            args.extend([u, u, fu, fu, u, u, u]);
         }
         _ => unreachable!(),
     }

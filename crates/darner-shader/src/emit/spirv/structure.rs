@@ -64,6 +64,32 @@ pub(crate) struct Node {
     pub(crate) continue_at: Option<usize>,
 }
 
+/// One redirected selection header whose real merge is shared with another
+/// header. SPIR-V allows only one header per merge block, so the header names
+/// the synthetic `join` instead. Every program edge in `sources` that entered
+/// `merge` is retargeted to `join`; the join forwards the real merge's phi
+/// values for those edges and branches to `target` (`merge`, or an enclosing
+/// redirected header's join).
+///
+/// `sources` is every predecessor of `merge` owned by this header. The
+/// outermost claimant keeps the real merge and needs no `Redirect`; every
+/// other claimant gets its own join. Joins chain outward: a join's `target`
+/// is the next-outer claimant's join (or the keeper's `merge`).
+///
+/// A `join` is a synthetic block index (`>= n`, spliced into `order` inside
+/// its owning header's region) whose forwarding phis are keyed by the real
+/// merge's phi instructions. Because an inner join's forwarding value can
+/// itself arrive through an outer join, the writer chains forwarding values
+/// join-to-join rather than special-casing nested shapes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Redirect {
+    pub(crate) header: usize,
+    pub(crate) join: usize,
+    pub(crate) merge: usize,
+    pub(crate) target: usize,
+    pub(crate) sources: Vec<usize>,
+}
+
 /// A `Program` with the structure SPIR-V needs derived from it.
 #[derive(Debug, Clone)]
 pub(crate) struct Flow {
@@ -72,6 +98,9 @@ pub(crate) struct Flow {
     /// The order to emit blocks in: every loop's body is contiguous, and every
     /// selection's arms precede its merge.
     pub(crate) order: Vec<usize>,
+    /// Selection headers whose merge block is shared with another header.
+    /// See [`Redirect`]. Empty when no merge is shared.
+    pub(crate) redirect: Vec<Redirect>,
     /// Why the program could not be structured, when it could not. A caller
     /// that sees this must not emit SPIR-V for the program.
     pub(crate) refused: Option<Refusal>,
@@ -91,13 +120,12 @@ pub(crate) enum Refusal {
     /// A block reachable from the entry that the order could not place. A bug
     /// in this pass rather than a property of the program.
     Unplaced { block: usize },
-    /// Two headers name the same merge block. SPIR-V allows only one header
-    /// per merge block ("Block N is already a merge block for another
-    /// header"), and expressing a selection ladder -- 0 -> {1,2}, 1 -> {1,2},
-    /// i.e. a chain of conditionals converging on one join -- needs
-    /// trampoline blocks this pass does not synthesise. Refused rather than
-    /// emitted INVALID: an invalid module is a crash risk on some drivers,
-    /// a refusal is a clean fallback.
+    /// Two headers would name the same merge block, but the selection shape
+    /// cannot be given a separate join without changing loop structure.
+    /// SPIR-V allows only one header per merge block ("Block N is already a
+    /// merge block for another header"). Refused rather than emitted INVALID:
+    /// an invalid module is a crash risk on some drivers, a refusal is a clean
+    /// fallback.
     SharedMerge { merge: usize },
 }
 
@@ -109,6 +137,7 @@ pub(crate) fn structure(program: &Program) -> Flow {
     let empty = Flow {
         nodes: vec![Node::default(); n],
         order: Vec::new(),
+        redirect: Vec::new(),
         refused: None,
     };
     if n == 0 {
@@ -191,29 +220,209 @@ pub(crate) fn structure(program: &Program) -> Flow {
     // ---- one header per merge block -----------------------------------------
     //
     // A selection ladder (0 -> {1,2}, 1 -> {1,2} converging on one join) makes
-    // two headers name the same merge, which SPIR-V forbids. Refuse cleanly:
-    // an INVALID module risks a driver crash; a refusal falls back.
-    {
-        let mut claimed: Vec<usize> = Vec::new();
-        for node in &nodes {
-            if let Some(merge) = node.merge {
-                if claimed.contains(&merge) {
-                    return Flow {
-                        refused: Some(Refusal::SharedMerge { merge }),
-                        ..empty
-                    };
-                }
-                claimed.push(merge);
-            }
+    // two headers name the same merge, which SPIR-V forbids ("Block N is
+    // already a merge block for another header"). For the outermost claimant
+    // keep the real merge; every inner claimant gets its own synthetic join
+    // and its merge edges retarget to it. The join forwards the real merge's
+    // phi values and branches onward (to the next-outer join, or the real
+    // merge). This is not an empty trampoline still naming the real merge:
+    // that shape leaves two headers naming one merge and spirv-val rejects it.
+    //
+    // Every merge predecessor is assigned to the innermost claimant whose
+    // forward cone contains it. The outermost claimant keeps the real
+    // merge; every other claimant gets its own synthetic join, and the joins
+    // chain outward: an inner join branches to the next-outer claimant's
+    // join, the outermost non-keeper join to the real merge. A loop header
+    // is never given a selection join; a merge participating in a loop also
+    // refuses cleanly.
+    let mut claim_groups: Vec<(usize, Vec<usize>)> = Vec::new();
+    for header in 0..n {
+        let Some(merge) = nodes[header].merge else {
+            continue;
+        };
+        if let Some((_, headers)) = claim_groups.iter_mut().find(|(m, _)| *m == merge) {
+            headers.push(header);
+        } else {
+            claim_groups.push((merge, vec![header]));
         }
     }
+    let dom_depth = |mut b: usize| {
+        let mut depth = 0usize;
+        while analysis.idom[b] != usize::MAX && analysis.idom[b] != b {
+            b = analysis.idom[b];
+            depth += 1;
+            if depth > n + 1 {
+                break;
+            }
+        }
+        depth
+    };
+    let mut redirect: Vec<Redirect> = Vec::new();
+    let mut synthetic_count = 0usize;
+    for (merge, headers) in &claim_groups {
+        if headers.len() < 2 {
+            continue;
+        }
+        // A merge owned by, or naming, a loop cannot be split with a selection
+        // join without rewriting the loop region.
+        let merge_is_loop_part = nodes[*merge].continue_at.is_some()
+            || nodes.iter().any(|node| {
+                node.continue_at.is_some() && node.merge == Some(*merge)
+            })
+            || nodes.iter().any(|node| node.continue_at == Some(*merge));
+        if merge_is_loop_part {
+            return Flow {
+                refused: Some(Refusal::SharedMerge { merge: *merge }),
+                ..empty
+            };
+        }
+        if headers.iter().any(|&h| nodes[h].continue_at.is_some()) {
+            return Flow {
+                refused: Some(Refusal::SharedMerge { merge: *merge }),
+                ..empty
+            };
+        }
+        // Outermost first (least dominance depth): `ordered[0]` is the
+        // outermost claimant and keeps the real merge. Every later claimant
+        // gets its own join, and joins chain outward: an inner claimant's
+        // join branches to the next-outer claimant's join. Each header names
+        // its own join (or the real merge for the keeper), so every selection
+        // dominates the block it names.
+        let mut ordered = headers.clone();
+        ordered.sort_by_key(|&h| dom_depth(h));
+        // Forward cone per claimant: blocks reachable from the claimant
+        // without passing through the merge. Reachability decides routing:
+        // an arm block that branches to the merge must exit through every
+        // enclosing claimant's join, innermost first.
+        let cone = |start: usize| -> Vec<bool> {
+            let mut seen = vec![false; n];
+            let mut stack = vec![start];
+            seen[start] = true;
+            while let Some(b) = stack.pop() {
+                for s in blocks[b].exit.successors() {
+                    if s != *merge && !seen[s] {
+                        seen[s] = true;
+                        stack.push(s);
+                    }
+                }
+            }
+            seen
+        };
+        let cones: Vec<Vec<bool>> = ordered.iter().map(|&h| cone(h)).collect();
+        // Predecessors of the merge, in `preds` order.
+        let preds: Vec<usize> = {
+            let mut v: Vec<usize> = blocks[*merge].preds.clone();
+            if v.is_empty() {
+                // Fall back to scanning exits (a Program whose `preds` were
+                // not filled in by the builder that made it).
+                for b in 0..n {
+                    if blocks[b].exit.successors().contains(merge) {
+                        v.push(b);
+                    }
+                }
+            }
+            v
+        };
+        // Assign each predecessor to its owner claimant: the *innermost*
+        // claimant whose forward cone contains it. A predecessor in no
+        // claimant's cone is owned by no selection region -- refuse cleanly.
+        //
+        // One shape cannot be structured without duplicating a block: a
+        // predecessor that is in an inner claimant's cone but *not* dominated
+        // by that claimant (the classic ladder arm: reachable from header 1,
+        // bypassable from header 0). Routing its edge through the inner
+        // claimant's join makes that header fail to structurally dominate
+        // the real merge; routing it straight to the merge makes it exit
+        // the inner selection unstructured. Both shapes fail spirv-val
+        // (measured). Refuse cleanly rather than emit INVALID.
+        let dominates = |dom: usize, sub: usize| -> bool {
+            let mut b = sub;
+            loop {
+                if b == dom {
+                    return true;
+                }
+                let next = analysis.idom[b];
+                if next == usize::MAX || next == b {
+                    return false;
+                }
+                b = next;
+            }
+        };
+        let mut owner_of: Vec<Option<usize>> = vec![None; preds.len()];
+        for (pi, &pred) in preds.iter().enumerate() {
+            let mut owner: Option<usize> = None;
+            for (i, c) in cones.iter().enumerate() {
+                if c[pred] {
+                    owner = Some(i);
+                }
+            }
+            let Some(i) = owner else {
+                return Flow {
+                    refused: Some(Refusal::SharedMerge { merge: *merge }),
+                    ..empty
+                };
+            };
+            if i != 0 && !dominates(ordered[i], pred) {
+                return Flow {
+                    refused: Some(Refusal::SharedMerge { merge: *merge }),
+                    ..empty
+                };
+            }
+            owner_of[pi] = owner;
+        }
+        // One join per non-keeper claimant. Join indices are assigned
+        // innermost-first, so the chain reads: innermost join -> next-outer
+        // join -> ... -> real merge. Each join's `sources` are its claimant's
+        // owned preds; a claimant owning no pred still needs its join named
+        // by its header (its region ends through the inner joins).
+        let mut join_of: Vec<Option<usize>> = vec![None; ordered.len()];
+        for i in (1..ordered.len()).rev() {
+            let join = n + synthetic_count;
+            synthetic_count += 1;
+            join_of[i] = Some(join);
+        }
+        // Chain: claimant i's join targets claimant i-1's join (or the real
+        // merge for i = 1).
+        for i in (1..ordered.len()).rev() {
+            let header = ordered[i];
+            let join = join_of[i].unwrap();
+            nodes[header].merge = Some(join);
+            let target = if i == 1 {
+                *merge
+            } else {
+                join_of[i - 1].unwrap_or(*merge)
+            };
+            let sources: Vec<usize> = preds
+                .iter()
+                .zip(owner_of.iter())
+                .filter(|(_, o)| **o == Some(i))
+                .map(|(&p, _)| p)
+                .collect();
+            redirect.push(Redirect {
+                header,
+                join,
+                merge: *merge,
+                target,
+                sources,
+            });
+        }
+    }
+    // Joins are allocated innermost-first and pushed in that order, so
+    // `redirect` reads innermost-to-outermost and each join's `target` is
+    // the next-outer claimant's join (or the real merge). The writer emits
+    // each join's forwarding phis from its sources and chains through
+    // `target`.
 
     // ---- emission order: reverse postorder, then pull each loop together ---
     let mut order = analysis.rpo.clone();
     // A loop's body must be contiguous and its continue target must precede the
     // merge. Reverse postorder already puts a natural loop's body together for
     // a reducible CFG, so the order is only checked, not rebuilt.
-    if let Some(block) = check_order(&order, &nodes, n) {
+    //
+    // The structurer's `check_order` only sees real program blocks. Synthetic
+    // joins are valid merge names even though they are not in this order; the
+    // writer emits them in their owning headers' selection regions.
+    if let Some(block) = check_order(&order, &nodes[..n], n) {
         return Flow {
             refused: Some(Refusal::Unplaced { block }),
             ..empty
@@ -227,10 +436,51 @@ pub(crate) fn structure(program: &Program) -> Flow {
             order.push(b);
         }
     }
+    // Splice each synthetic join into `order` right after its owning
+    // header's last *owned* source block in reverse postorder: the join
+    // must sit inside the owning header's selection region (after every arm
+    // that branches to it, before the next-outer join or the real merge), or
+    // spirv-val reports that the selection does not structurally dominate
+    // its merge. A join's sources are its claimant's owned preds; when a
+    // claimant owns no pred, splice after the last block of its forward cone
+    // that is in `order`. Innermost joins splice before outer ones chaining
+    // into them. The writer emits joins from these markers.
+    {
+        let mut with_joins: Vec<usize> = Vec::with_capacity(order.len() + redirect.len());
+        let pos_in_order = |x: usize| order.iter().position(|&y| y == x);
+        for &b in &order {
+            with_joins.push(b);
+            // `redirect` is innermost-first.
+            for r in &redirect {
+                let anchor = if !r.sources.is_empty() {
+                    r.sources
+                        .iter()
+                        .filter_map(|&s| pos_in_order(s))
+                        .max()
+                        .map(|p| order[p])
+                } else {
+                    // No owned pred: anchor after the header itself (its
+                    // own join still sits inside its region, before the
+                    // real merge).
+                    Some(r.header)
+                };
+                if anchor == Some(b) {
+                    with_joins.push(r.join);
+                }
+            }
+        }
+        for r in &redirect {
+            if !with_joins.contains(&r.join) {
+                with_joins.push(r.join);
+            }
+        }
+        order = with_joins;
+    }
 
     Flow {
         nodes,
         order,
+        redirect,
         refused: None,
     }
 }
@@ -242,10 +492,11 @@ pub(crate) fn structure(program: &Program) -> Flow {
 /// error — a loop's merge can legitimately precede the header in reverse
 /// postorder — so this only reports a block whose merge is missing from the
 /// order entirely, which would be a bug in the analysis.
-fn check_order(order: &[usize], nodes: &[Node], _n: usize) -> Option<usize> {
+fn check_order(order: &[usize], nodes: &[Node], n: usize) -> Option<usize> {
     let placed: std::collections::HashSet<usize> = order.iter().copied().collect();
     for node in nodes.iter() {
         if let Some(merge) = node.merge
+            && merge < n
             && !placed.contains(&merge)
         {
             return Some(merge);
@@ -773,8 +1024,14 @@ mod tests {
 
     /// A selection ladder: two conditionals converging on one join. Both
     /// headers' nearest common post-dominator is the join, so both would name
-    /// it as merge -- which SPIR-V forbids (one header per merge block). The
-    /// structurer must refuse, not emit an INVALID module.
+    /// it as merge -- which SPIR-V forbids (one header per merge block).
+    /// This shape needs the shared arm (block 2) duplicated to structure:
+    /// block 2 is reachable from header 1 but not dominated by it. Routing
+    /// 2->3 through header 1's join fails "does not structurally dominate
+    /// the merge block"; routing it straight to 3 fails "exits the selection
+    /// ... but not via a structured exit" (both measured with spirv-val).
+    /// The structurer refuses cleanly instead of emitting INVALID -- a
+    /// refusal is a fallback, invalid SPIR-V can crash a driver.
     ///
     /// ```text
     ///   0 --cond--> 1 --cond--> 2
@@ -783,7 +1040,7 @@ mod tests {
     ///   3: end
     /// ```
     #[test]
-    fn a_selection_ladder_sharing_a_merge_is_refused() {
+    fn a_selection_ladder_sharing_a_merge_refuses_cleanly() {
         let p = program(vec![
             block(Exit::Branch { taken: 1, not_taken: 2 }),
             block(Exit::Branch { taken: 2, not_taken: 3 }),
@@ -791,11 +1048,15 @@ mod tests {
             block(Exit::End),
         ]);
         let flow = structure(&p);
+        // Block 2 is in header 1's cone but not dominated by header 1, so
+        // no single-join shape validates (both routings measured failing).
+        // The structurer refuses rather than emit INVALID SPIR-V.
         assert_eq!(
             flow.refused,
             Some(Refusal::SharedMerge { merge: 3 }),
-            "two headers on one merge must refuse, not emit INVALID SPIR-V"
+            "the ladder refuses cleanly, never INVALID"
         );
+        assert!(flow.redirect.is_empty(), "no join is emitted for a refusal");
     }
 
     /// A counted loop: header, body, latch, exit.
