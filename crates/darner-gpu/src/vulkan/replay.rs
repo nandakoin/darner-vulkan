@@ -1815,6 +1815,12 @@ fn mirrored_placed(
     res_words: &[u32; 14],
     desc_words: &[u32; 16],
 ) -> Option<(vk::ImageView, Option<vk::ImageView>)> {
+    // Placed buffers belong to the buffer fills (view_buffer_range
+    // has their arm); routing them here only burned detile
+    // attempts on dimension=1 skips (95,951 lines at 2e88bdc).
+    if res_words[0] == 1 {
+        return None;
+    }
     let addr = u64::from(desc_words[10]) | u64::from(desc_words[11]) << 32;
     if addr == 0 {
         return None;
