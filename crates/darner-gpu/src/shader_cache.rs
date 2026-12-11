@@ -326,6 +326,22 @@ fn encode(s: &HostShader) -> Vec<u8> {
         word(&mut out, u32::from(slot));
         word(&mut out, entry);
     }
+    // The SPIR-V sink's output (and its refusal): without these a cache
+    // hit reaches the Vulkan host with no words and no reason
+    // (`Refused::Empty` on every guest draw — the purple run at
+    // `2938937`). Appended last; this file's own source is in the
+    // translator fingerprint (`build`), so older entries are never
+    // read under the new encoding.
+    word(&mut out, s.spirv.len() as u32);
+    out.extend(&s.spirv);
+    match &s.spirv_error {
+        None => word(&mut out, 0),
+        Some(why) => {
+            word(&mut out, 1);
+            word(&mut out, why.len() as u32);
+            out.extend(why.as_bytes());
+        }
+    }
     out
 }
 
@@ -411,6 +427,12 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     for _ in 0..n {
         slot_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
     }
+    let spirv = r.list()?;
+    let spirv_error = match r.word()? {
+        0 => None,
+        1 => Some(String::from_utf8(r.list()?).ok()?),
+        _ => return None,
+    };
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -426,7 +448,54 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         lds_meetings,
         constant_reads,
         slot_views,
-        spirv: Vec::new(),
-        spirv_error: None,
+        spirv,
+        spirv_error,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The cache must round-trip the SPIR-V sink's output: a cache hit
+    /// that drops `spirv` reaches the Vulkan host with no words and no
+    /// reason (`Refused::Empty` on every guest draw — the purple run at
+    /// `2938937`, where the applog carried that refusal 30,933 times).
+    /// Fixture: a shader with words and no error, and one with an error
+    /// and no words; both must survive encode->decode byte-for-byte.
+    #[test]
+    fn spirv_fields_round_trip_through_the_cache_encoding() {
+        fn fixture(spirv: Vec<u8>, spirv_error: Option<String>) -> HostShader {
+            HostShader {
+                stage: HwStage::Vs,
+                dxil: vec![1, 2, 3, 4],
+                user_data: Vec::new(),
+                samplers: Vec::new(),
+                static_samplers: Vec::new(),
+                root_cbvs: Vec::new(),
+                root_srvs: Vec::new(),
+                root_uavs: Vec::new(),
+                root_indexed_views: Vec::new(),
+                half_views: Vec::new(),
+                half_accesses: 0,
+                lds_meetings: [0; 2],
+                constant_reads: Vec::new(),
+                slot_views: Vec::new(),
+                spirv,
+                spirv_error,
+            }
+        }
+        for original in [
+            fixture(vec![0x72, 0x03, 0x5b, 0x07, 9, 9, 9, 9], None),
+            fixture(Vec::new(), Some("SharedMerge { merge: 68 }".into())),
+        ] {
+            let decoded = decode(&encode(&original)).expect("the encoding must read back");
+            assert_eq!(decoded.spirv, original.spirv, "the SPIR-V words survive the cache");
+            assert_eq!(
+                decoded.spirv_error, original.spirv_error,
+                "the SPIR-V refusal survives the cache"
+            );
+            assert_eq!(decoded.dxil, original.dxil);
+        }
+    }
 }

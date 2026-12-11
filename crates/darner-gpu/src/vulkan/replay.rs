@@ -1166,6 +1166,13 @@ fn guest_pipeline(runtime: &Runtime, key: &str) -> Option<vk::Pipeline> {
     let format = current_present_format(runtime);
     let Some(mut layout) = super::descriptor::Layout::new(runtime, &[], &[], &[], &[], 0, 0)
     else {
+        // Named, never silent: a refusal the log cannot cite is a bug
+        // report nobody can act on (the purple run's gap).
+        tracing::error!(
+            pipeline = %key,
+            "vulkan: replay: the guest pipeline's (empty) layout could not be made; \
+             refusing this pipeline until it can"
+        );
         return None;
     };
     let info = super::pipeline::Info {
@@ -1212,7 +1219,14 @@ fn guest_pipeline(runtime: &Runtime, key: &str) -> Option<vk::Pipeline> {
 /// `None` when either shader refuses (the reason is logged once per hash by
 /// the capability check below), or the key is not two graphics stages.
 fn shader_host_words(runtime: &Runtime, key: &str) -> Option<(Vec<u32>, Vec<u32>)> {
-    let (vs_hash, ps_hash) = parse_vs_ps(key)?;
+    let Some((vs_hash, ps_hash)) = parse_vs_ps(key) else {
+        tracing::error!(
+            pipeline = %key,
+            "vulkan: replay: refusing to build a guest pipeline for a key that is not \
+             exactly one vertex: and one pixel: shader"
+        );
+        return None;
+    };
     let vs = crate::pipeline::translated_words_for_hash(&vs_hash, "vertex")?;
     let ps = crate::pipeline::translated_words_for_hash(&ps_hash, "pixel")?;
     // Capability-vs-feature check (Claude 1040): each module's declared
