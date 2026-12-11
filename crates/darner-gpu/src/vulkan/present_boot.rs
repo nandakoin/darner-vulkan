@@ -228,10 +228,10 @@ pub(crate) fn show() -> Option<bool> {
         if !fc.pipelines.is_empty() {
             let mut ranked = fc.pipelines.clone();
             ranked.sort_by(|a, b| (b.1 + b.2).cmp(&(a.1 + a.2)));
-            let top = ranked.iter().take(5).map(|(h, d, c)| format!("0x{h:x}: {d}d/{c}c")).collect::<Vec<_>>().join(", ");
+            let top = ranked.iter().take(5).map(|(h, d, c)| format!("{h}: {d}d/{c}c")).collect::<Vec<_>>().join(", ");
             tracing::info!(
                 pipelines = fc.pipelines.len(),
-                "vulkan: top pipelines by usage (draws/dispatches): {top}"
+                "vulkan: top pipelines by shader hash (draws/dispatches): {top}"
             );
         }
     }

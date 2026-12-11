@@ -575,6 +575,18 @@ pub(crate) fn bound(this: This) {
     }
 }
 
+/// Returns the shader stage + hash for each stage in this pipeline, for the
+/// recorder's per-pipeline ranking. Claude's 0470 order 2: hash the shader
+/// container bytes, not the pipeline pointer. The hash is already computed
+/// (BLAKE3 first 8 bytes, in `Shader::hash`); this exposes it.
+pub(crate) fn shader_hashes(this: This) -> Vec<(&'static str, String)> {
+    if this.is_null() {
+        return Vec::new();
+    }
+    let p = pipeline(this);
+    p.shaders.iter().map(|s| (s.stage, s.hash.clone())).collect()
+}
+
 /// The host pipeline of a title pipeline; `None` if one of its shaders does
 /// not translate, the host refuses it, or it is still being made (its first
 /// use starts that, see [`make`]).

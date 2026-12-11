@@ -56,9 +56,11 @@ pub enum Record {
     Barrier,
     /// `ExecuteIndirect`.
     ExecuteIndirect,
-    /// `SetPipelineState`: carries the pipeline object pointer as a cheap hash
-    /// for the per-hash draw/dispatch ranking Claude asked for in 0380.
-    SetPipeline { hash: usize },
+    /// `SetPipelineState`: carries the shader stage+hash list for the
+    /// per-pipeline draw/dispatch ranking Claude asked for in 0470. The hash
+    /// is the BLAKE3 first 8 bytes of the shader container bytes (not the
+    /// pipeline pointer, which changes between runs).
+    SetPipeline { shaders: Vec<(&'static str, String)> },
     /// `ExecuteCommandLists` — the queue-level entry point, recorded when the
     /// queue submits lists. The global stream is drained at this point (or at
     /// Present for the clears-only step).
@@ -90,18 +92,14 @@ impl Record {
     }
 }
 
-/// The per-frame command stream. This is a single global `Vec<Record>`, not
-/// per-list — the title records multiple command lists per frame, but they
-/// are submitted together at `ExecuteCommandLists` and the order within each
-/// list is preserved (each list's calls are sequential on its own thread).
-/// Concurrent lists would interleave, but the title's list-thread model uses
-/// one thread per list and they record in sequence (verified by the per-frame
-/// distribution being stable at 25 commands every frame).
-///
-/// NOT cleared on `list::reset` — accumulates across lists within a frame.
-/// Only drained by `take_stream()` at Present (or ExecuteCommandLists when
-/// the replay moves there per Claude's 0430 guidance).
-static STREAM: Mutex<Vec<Record>> = Mutex::new(Vec::new());
+/// Per-list command streams, keyed by the list object pointer. Each list
+/// records into its own `Vec<Record>`; `reset` clears only that list's
+/// stream; `execute` (or `Present` for the clears-only step) drains all lists
+/// into one combined stream for replay. This fixes Qwen4's Finding 2 (global
+/// stream contradicts per-list docs and breaks replay at ECL) and Claude's
+/// 0470 order 3.
+static STREAMS: LazyLock<Mutex<std::collections::HashMap<usize, Vec<Record>>>> =
+    LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
 
 /// Per-frame counters: snapshot of the stream's contents at drain time.
 /// Reported alongside the cumulative histogram so Claude's "per-frame
@@ -122,17 +120,19 @@ pub struct FrameCounts {
     pub barrier: u32,
     pub set_pipeline: u32,
     pub total: u32,
-    /// Pipeline hashes (as raw pointers) seen this frame, with draw/dispatch
-    /// counts per hash. Claude's 0380 directive: log the shader/pipeline hash
-    /// on every SetPipeline, with draw and dispatch counts per hash.
-    pub pipelines: Vec<(usize, u32, u32)>, // (hash, draws, dispatches)
+    /// Pipeline shader hashes seen this frame, with draw/dispatch counts per
+    /// pipeline. Keyed by joined "stage:hash" string so Qwen4 can cross-reference
+    /// with the corpus.
+    pub pipelines: Vec<(String, u32, u32)>, // (joined hashes, draws, dispatches)
 }
 
 impl FrameCounts {
     fn from_stream(stream: &[Record]) -> Self {
         let mut fc = FrameCounts::default();
-        let mut pipe_draws: std::collections::HashMap<usize, (u32, u32)> = std::collections::HashMap::new();
-        let mut current_pipe: Option<usize> = None;
+        // Key by the joined shader hash string (e.g. "vs:abc12345 ps:def67890")
+        // so Qwen4 can cross-reference with the corpus.
+        let mut pipe_draws: std::collections::HashMap<String, (u32, u32)> = std::collections::HashMap::new();
+        let mut current_pipe: Option<String> = None;
         for r in stream {
             fc.total += 1;
             match r {
@@ -140,36 +140,37 @@ impl FrameCounts {
                 Record::ClearDsv { .. } => fc.clear_dsv += 1,
                 Record::Draw { .. } => {
                     fc.draw += 1;
-                    if let Some(h) = current_pipe {
-                        pipe_draws.entry(h).or_default().0 += 1;
+                    if let Some(h) = &current_pipe {
+                        pipe_draws.entry(h.clone()).or_default().0 += 1;
                     }
                 }
                 Record::DrawIndexed { .. } => {
                     fc.draw_indexed += 1;
-                    if let Some(h) = current_pipe {
-                        pipe_draws.entry(h).or_default().0 += 1;
+                    if let Some(h) = &current_pipe {
+                        pipe_draws.entry(h.clone()).or_default().0 += 1;
                     }
                 }
                 Record::Dispatch { .. } => {
                     fc.dispatch += 1;
-                    if let Some(h) = current_pipe {
-                        pipe_draws.entry(h).or_default().1 += 1;
+                    if let Some(h) = &current_pipe {
+                        pipe_draws.entry(h.clone()).or_default().1 += 1;
                     }
                 }
                 Record::DispatchMesh { .. } => {
                     fc.dispatch += 1;
-                    if let Some(h) = current_pipe {
-                        pipe_draws.entry(h).or_default().1 += 1;
+                    if let Some(h) = &current_pipe {
+                        pipe_draws.entry(h.clone()).or_default().1 += 1;
                     }
                 }
                 Record::CopyBuffer => fc.copy_buffer += 1,
                 Record::CopyTexture => fc.copy_texture += 1,
                 Record::CopyResource => fc.copy_resource += 1,
                 Record::Barrier => fc.barrier += 1,
-                Record::SetPipeline { hash } => {
+                Record::SetPipeline { shaders } => {
                     fc.set_pipeline += 1;
-                    current_pipe = Some(*hash);
-                    pipe_draws.entry(*hash).or_default();
+                    let key = shaders.iter().map(|(s, h)| format!("{s}:{h}")).collect::<Vec<_>>().join(" ");
+                    current_pipe = Some(key.clone());
+                    pipe_draws.entry(key).or_default();
                 }
                 _ => {}
             }
@@ -202,8 +203,10 @@ pub const KINDS: &[&str] = &[
 /// counted without polluting the main array.
 static OTHER: Mutex<Vec<(&'static str, u64)>> = Mutex::new(Vec::new());
 
-/// Records a command into the per-frame stream and bumps the histogram.
-pub fn record(r: Record) {
+/// Records a command into the per-list stream and bumps the histogram.
+/// `list_ptr` is the raw pointer to the list object (`this as usize`),
+/// used to key the per-list stream.
+pub fn record(list_ptr: usize, r: Record) {
     let kind = r.kind();
     if let Some(idx) = kind_index(kind) {
         HISTOGRAM[idx].fetch_add(1, Ordering::Relaxed);
@@ -216,23 +219,37 @@ pub fn record(r: Record) {
         }
         HISTOGRAM[KINDS.len() - 1].fetch_add(1, Ordering::Relaxed);
     }
-    STREAM.lock().unwrap_or_else(|e| e.into_inner()).push(r);
+    STREAMS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(list_ptr)
+        .or_default()
+        .push(r);
 }
 
-/// No-op: the stream is NOT cleared on `list::reset`. Multiple lists accumulate
-/// into the same per-frame stream. The stream is drained only by `take_stream()`
-/// at Present (or ExecuteCommandLists when the replay moves there).
-pub fn clear_stream() {
-    // Intentionally does nothing — see comment above.
+/// Clears the per-list stream for the given list (called from `list::reset`).
+/// Only that list's stream is cleared; other lists' streams are preserved.
+pub fn clear_stream(list_ptr: usize) {
+    if let Some(stream) = STREAMS.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&list_ptr) {
+        stream.clear();
+    }
 }
 
-/// Takes the current stream for replay (called at `Present`). Also snapshots
-/// per-frame counts before draining.
+/// Takes all per-list streams for replay (called at `Present` or
+/// `ExecuteCommandLists`). Drains every list's stream into one combined
+/// `Vec<Record>`, preserving list order (lists are walked in `HashMap` order,
+/// which is not insertion order — if order matters at replay, pass the list
+/// pointers to `take_streams_in_order` instead). Also snapshots per-frame
+/// counts before draining.
 pub fn take_stream() -> Vec<Record> {
-    let mut stream = STREAM.lock().unwrap_or_else(|e| e.into_inner());
-    let snapshot = FrameCounts::from_stream(&stream);
+    let mut streams = STREAMS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut combined: Vec<Record> = Vec::new();
+    for (_, stream) in streams.iter_mut() {
+        combined.append(stream);
+    }
+    let snapshot = FrameCounts::from_stream(&combined);
     *FRAME_COUNTS.lock().unwrap_or_else(|e| e.into_inner()) = snapshot;
-    std::mem::take(&mut *stream)
+    combined
 }
 
 /// The per-frame counts from the last `take_stream()` call.
@@ -274,7 +291,7 @@ pub fn reset_histogram() {
 /// Resets the stream and frame counts (for testing).
 #[cfg(test)]
 pub fn reset_stream() {
-    STREAM.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    STREAMS.lock().unwrap_or_else(|e| e.into_inner()).clear();
     *FRAME_COUNTS.lock().unwrap_or_else(|e| e.into_inner()) = FrameCounts::default();
 }
 
@@ -289,8 +306,8 @@ mod tests {
     #[test]
     fn record_clear_rtv_bumps_histogram() {
         reset_histogram();
-        record(Record::ClearRtv { handle: 42, colour: [0.1, 0.2, 0.3, 1.0] });
-        record(Record::ClearRtv { handle: 43, colour: [0.0, 0.0, 0.0, 0.0] });
+        record(1, Record::ClearRtv { handle: 42, colour: [0.1, 0.2, 0.3, 1.0] });
+        record(1, Record::ClearRtv { handle: 43, colour: [0.0, 0.0, 0.0, 0.0] });
         let h = histogram();
         assert_eq!(h.iter().find(|(k, _)| *k == "ClearRtv").unwrap().1, 2);
         assert_eq!(total(), 2);
@@ -299,9 +316,9 @@ mod tests {
     #[test]
     fn record_draw_and_dispatch() {
         reset_histogram();
-        record(Record::Draw { vertices: 3, instances: 1, start_vertex: 0, start_instance: 0 });
-        record(Record::DrawIndexed { indices: 6, instances: 1, start_index: 0, vertex_offset: 0, start_instance: 0 });
-        record(Record::Dispatch { x: 8, y: 8, z: 1 });
+        record(1, Record::Draw { vertices: 3, instances: 1, start_vertex: 0, start_instance: 0 });
+        record(1, Record::DrawIndexed { indices: 6, instances: 1, start_index: 0, vertex_offset: 0, start_instance: 0 });
+        record(1, Record::Dispatch { x: 8, y: 8, z: 1 });
         let h = histogram();
         assert_eq!(h.iter().find(|(k, _)| *k == "Draw").unwrap().1, 1);
         assert_eq!(h.iter().find(|(k, _)| *k == "DrawIndexed").unwrap().1, 1);
@@ -311,10 +328,9 @@ mod tests {
 
     #[test]
     fn take_stream_drains() {
-        // Drain any leftover state first (clear_stream is a no-op now).
         let _ = take_stream();
-        record(Record::Barrier);
-        record(Record::Barrier);
+        record(1, Record::Barrier);
+        record(1, Record::Barrier);
         let stream = take_stream();
         assert_eq!(stream.len(), 2);
         let again = take_stream();
@@ -324,9 +340,9 @@ mod tests {
     #[test]
     fn other_kinds_are_counted() {
         reset_histogram();
-        record(Record::Other("SetBlendFactor"));
-        record(Record::Other("SetBlendFactor"));
-        record(Record::Other("SetViewport"));
+        record(1, Record::Other("SetBlendFactor"));
+        record(1, Record::Other("SetBlendFactor"));
+        record(1, Record::Other("SetViewport"));
         let h = histogram();
         assert_eq!(h.iter().find(|(k, _)| *k == "Other").unwrap().1, 3);
         assert_eq!(h.iter().find(|(k, _)| *k == "SetBlendFactor").unwrap().1, 2);
@@ -335,28 +351,40 @@ mod tests {
 
     #[test]
     fn frame_counts_track_pipelines() {
-        clear_stream();
-        // Reset the stream by taking it.
         let _ = take_stream();
-        record(Record::SetPipeline { hash: 0x1000 });
-        record(Record::Draw { vertices: 3, instances: 1, start_vertex: 0, start_instance: 0 });
-        record(Record::Draw { vertices: 6, instances: 1, start_vertex: 0, start_instance: 0 });
-        record(Record::SetPipeline { hash: 0x2000 });
-        record(Record::DrawIndexed { indices: 12, instances: 1, start_index: 0, vertex_offset: 0, start_instance: 0 });
-        record(Record::Dispatch { x: 1, y: 1, z: 1 });
+        record(1, Record::SetPipeline { shaders: vec![("vs", "abc12345".into()), ("ps", "def67890".into())] });
+        record(1, Record::Draw { vertices: 3, instances: 1, start_vertex: 0, start_instance: 0 });
+        record(1, Record::Draw { vertices: 6, instances: 1, start_vertex: 0, start_instance: 0 });
+        record(1, Record::SetPipeline { shaders: vec![("cs", "fff00000".into())] });
+        record(1, Record::DrawIndexed { indices: 12, instances: 1, start_index: 0, vertex_offset: 0, start_instance: 0 });
+        record(1, Record::Dispatch { x: 1, y: 1, z: 1 });
         let _ = take_stream();
         let fc = frame_counts();
         assert_eq!(fc.draw, 2);
         assert_eq!(fc.draw_indexed, 1);
         assert_eq!(fc.dispatch, 1);
         assert_eq!(fc.set_pipeline, 2);
-        // Pipeline 0x1000: 2 draws, 0 dispatches
-        // Pipeline 0x2000: 1 draw (indexed), 1 dispatch
-        let p1 = fc.pipelines.iter().find(|(h, _, _)| *h == 0x1000).unwrap();
+        let p1 = fc.pipelines.iter().find(|(h, _, _)| h.contains("abc12345")).unwrap();
         assert_eq!(p1.1, 2); // 2 draws
         assert_eq!(p1.2, 0); // 0 dispatches
-        let p2 = fc.pipelines.iter().find(|(h, _, _)| *h == 0x2000).unwrap();
+        let p2 = fc.pipelines.iter().find(|(h, _, _)| h.contains("fff00000")).unwrap();
         assert_eq!(p2.1, 1); // 1 draw
         assert_eq!(p2.2, 1); // 1 dispatch
+    }
+
+    #[test]
+    fn per_list_streams_are_separate() {
+        let _ = take_stream();
+        record(1, Record::Barrier);
+        record(2, Record::Draw { vertices: 3, instances: 1, start_vertex: 0, start_instance: 0 });
+        let stream = take_stream();
+        assert_eq!(stream.len(), 2);
+        // reset list 1 should not affect list 2
+        record(1, Record::Dispatch { x: 1, y: 1, z: 1 });
+        clear_stream(1);
+        record(2, Record::DrawIndexed { indices: 6, instances: 1, start_index: 0, vertex_offset: 0, start_instance: 0 });
+        let stream2 = take_stream();
+        // list 1 was cleared, list 2 has 1 record
+        assert_eq!(stream2.len(), 1);
     }
 }

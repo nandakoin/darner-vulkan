@@ -867,7 +867,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     // Record/replay: clear the per-list command stream at reset, so a new
     // recording starts empty (Claude's MSG-0350 design).
     #[cfg(feature = "vulkan")]
-    crate::vulkan::clear_cmd_stream();
+    crate::vulkan::clear_cmd_stream(this as usize);
     // Every submission of the list has run (submissions are waited for).
     // SAFETY: the title passes one of our lists.
     let uploads = unsafe { &(*this.cast::<List>()).uploads };
@@ -978,7 +978,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     let _rec = crate::framewaits::rec(crate::framewaits::Rec::Barriers);
     let _zone = darner_tracy::zone_fine!("list: barrier");
     #[cfg(feature = "vulkan")]
-    crate::vulkan::record_cmd(crate::vulkan::guest_cmds::Record::Barrier);
+    crate::vulkan::record_cmd(this as usize, crate::vulkan::guest_cmds::Record::Barrier);
     if let Some(list) = host_list(this)
         && !barriers.is_null()
     {
@@ -1148,7 +1148,7 @@ extern "system" fn copy_buffer_region(
 ) {
     let _zone = darner_tracy::zone_fine!("list: copy buffer region");
     #[cfg(feature = "vulkan")]
-    crate::vulkan::record_cmd(crate::vulkan::guest_cmds::Record::CopyBuffer);
+    crate::vulkan::record_cmd(this as usize, crate::vulkan::guest_cmds::Record::CopyBuffer);
     if let Some(list) = host_list(this)
         && let Some(to) = buffer_range(dst, dst_offset, len)
         && let Some(from) = buffer_range(src, src_offset, len)
@@ -1176,7 +1176,7 @@ fn unlike(dst: This, src: This) -> bool {
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
     let _zone = darner_tracy::zone_fine!("list: copy resource");
     #[cfg(feature = "vulkan")]
-    crate::vulkan::record_cmd(crate::vulkan::guest_cmds::Record::CopyResource);
+    crate::vulkan::record_cmd(this as usize, crate::vulkan::guest_cmds::Record::CopyResource);
     let Some(list) = host_list(this) else {
         return;
     };
@@ -1237,7 +1237,7 @@ extern "system" fn copy_texture_region(
 ) {
     let _zone = darner_tracy::zone_fine!("list: copy texture region");
     #[cfg(feature = "vulkan")]
-    crate::vulkan::record_cmd(crate::vulkan::guest_cmds::Record::CopyTexture);
+    crate::vulkan::record_cmd(this as usize, crate::vulkan::guest_cmds::Record::CopyTexture);
     use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION};
     use windows::core::Interface;
     const FOOTPRINT: u32 = 1;
@@ -1642,7 +1642,7 @@ extern "system" fn resolve(
 ) {
     let _zone = darner_tracy::zone_fine!("list: resolve");
     #[cfg(feature = "vulkan")]
-    crate::vulkan::record_cmd(crate::vulkan::guest_cmds::Record::Resolve);
+    crate::vulkan::record_cmd(this as usize, crate::vulkan::guest_cmds::Record::Resolve);
     if let Some(list) = host_list(this)
         && let (Some(to), Some(from)) = (
             crate::resource::host_resource(dst),
@@ -1722,9 +1722,9 @@ extern "system" fn clear_rtv(
         // SAFETY: the title passes four floats, or null (checked above).
         let c = unsafe { std::ptr::read_unaligned(color as *const [f32; 4]) };
         crate::vulkan::record_guest_clear(c);
-        crate::vulkan::record_cmd(crate::vulkan::guest_cmds::Record::ClearRtv { handle, colour: c });
+        crate::vulkan::record_cmd(this as usize, crate::vulkan::guest_cmds::Record::ClearRtv { handle, colour: c });
     } else {
-        crate::vulkan::record_cmd(crate::vulkan::guest_cmds::Record::ClearRtv { handle, colour: [0.0; 4] });
+        crate::vulkan::record_cmd(this as usize, crate::vulkan::guest_cmds::Record::ClearRtv { handle, colour: [0.0; 4] });
     }
     let (Some(list), Some(record)) = (host_list(this), crate::descriptor::rtv_record(handle))
     else {
@@ -1777,7 +1777,7 @@ extern "system" fn clear_dsv(
 ) {
     let _zone = darner_tracy::zone_fine!("list: clear");
     #[cfg(feature = "vulkan")]
-    crate::vulkan::record_cmd(crate::vulkan::guest_cmds::Record::ClearDsv { handle });
+    crate::vulkan::record_cmd(this as usize, crate::vulkan::guest_cmds::Record::ClearDsv { handle });
     use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
     let (Some(list), Some(record)) = (host_list(this), crate::descriptor::dsv_record(handle))
     else {
@@ -1824,7 +1824,7 @@ extern "system" fn clear_dsv(
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
     let _zone = darner_tracy::zone_fine!("list: copy memory");
     #[cfg(feature = "vulkan")]
-    crate::vulkan::record_cmd(crate::vulkan::guest_cmds::Record::Other("CopyMemory"));
+    crate::vulkan::record_cmd(this as usize, crate::vulkan::guest_cmds::Record::Other("CopyMemory"));
     if let Some(list) = host_list(this)
         && dst != 0
         && src != 0
@@ -1990,7 +1990,9 @@ static ALLOCATOR_FUNCTIONS: Table<24> = {
 extern "system" fn set_pipeline(this: This, pipeline: This) {
     let _zone = darner_tracy::zone_fine!("list: set pipeline");
     #[cfg(feature = "vulkan")]
-    crate::vulkan::record_cmd(crate::vulkan::guest_cmds::Record::SetPipeline { hash: pipeline as usize });
+    crate::vulkan::record_cmd(this as usize, crate::vulkan::guest_cmds::Record::SetPipeline {
+        shaders: crate::pipeline::shader_hashes(pipeline),
+    });
     crate::pipeline::bound(pipeline);
     with_state(this, |_, state| state.set_pipeline(pipeline));
 }
@@ -2288,7 +2290,7 @@ mod state {
         let _zone = darner_tracy::zone_fine!("list: draw");
         super::count_draw();
         #[cfg(feature = "vulkan")]
-        crate::vulkan::record_cmd(crate::vulkan::guest_cmds::Record::Draw {
+        crate::vulkan::record_cmd(this as usize, crate::vulkan::guest_cmds::Record::Draw {
             vertices, instances, start_vertex: first, start_instance: first_instance,
         });
         with_state(this, |list, s| {
@@ -2299,14 +2301,14 @@ mod state {
         let _zone = darner_tracy::zone_fine!("list: dispatch");
         super::count_dispatch();
         #[cfg(feature = "vulkan")]
-        crate::vulkan::record_cmd(crate::vulkan::guest_cmds::Record::Dispatch { x, y, z });
+        crate::vulkan::record_cmd(this as usize, crate::vulkan::guest_cmds::Record::Dispatch { x, y, z });
         with_state(this, |list, s| s.dispatch(list, x, y, z, false));
     }
     /// `DispatchX`; `threads`: x, y and z count threads.
     pub(super) fn dispatch_x(this: This, x: u32, y: u32, z: u32, threads: bool) {
         super::count_dispatch();
         #[cfg(feature = "vulkan")]
-        crate::vulkan::record_cmd(crate::vulkan::guest_cmds::Record::Dispatch { x, y, z });
+        crate::vulkan::record_cmd(this as usize, crate::vulkan::guest_cmds::Record::Dispatch { x, y, z });
         with_state(this, |list, s| s.dispatch(list, x, y, z, threads));
     }
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
@@ -2315,7 +2317,7 @@ mod state {
         let _zone = darner_tracy::zone_fine!("list: mesh dispatch");
         super::count_draw();
         #[cfg(feature = "vulkan")]
-        crate::vulkan::record_cmd(crate::vulkan::guest_cmds::Record::DispatchMesh { x, y, z });
+        crate::vulkan::record_cmd(this as usize, crate::vulkan::guest_cmds::Record::DispatchMesh { x, y, z });
         if y * z != 1 {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(x, y, z, "mesh dispatches: one with y or z groups; only x is run (said once)"));
@@ -2335,7 +2337,7 @@ mod state {
         let _zone = darner_tracy::zone_fine!("list: mesh dispatch");
         super::count_draw();
         #[cfg(feature = "vulkan")]
-        crate::vulkan::record_cmd(crate::vulkan::guest_cmds::Record::DispatchMesh { x, y: 1, z: 1 });
+        crate::vulkan::record_cmd(this as usize, crate::vulkan::guest_cmds::Record::DispatchMesh { x, y: 1, z: 1 });
         if indirect != 0 {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!("mesh dispatches: an indirect one dropped (said once)"));
@@ -2354,7 +2356,7 @@ mod state {
         let _zone = darner_tracy::zone_fine!("list: draw");
         super::count_draw();
         #[cfg(feature = "vulkan")]
-        crate::vulkan::record_cmd(crate::vulkan::guest_cmds::Record::DrawIndexed {
+        crate::vulkan::record_cmd(this as usize, crate::vulkan::guest_cmds::Record::DrawIndexed {
             indices, instances, start_index: first, vertex_offset: base, start_instance: first_instance,
         });
         with_state(this, |list, s| {
@@ -2389,7 +2391,7 @@ extern "system" fn execute_indirect(
     let _zone = darner_tracy::zone_fine!("list: ExecuteIndirect");
     count_draw();
     #[cfg(feature = "vulkan")]
-    crate::vulkan::record_cmd(crate::vulkan::guest_cmds::Record::ExecuteIndirect);
+    crate::vulkan::record_cmd(this as usize, crate::vulkan::guest_cmds::Record::ExecuteIndirect);
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
     };

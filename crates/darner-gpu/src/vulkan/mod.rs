@@ -71,14 +71,16 @@ pub fn record_guest_clear(colour: [f32; 4]) {
 
 /// Record/replay: records a guest command-list call into the per-list stream
 /// and bumps the histogram. Called from list entry points under Vulkan bring-up,
-/// before their early return. See [`guest_cmds`].
-pub fn record_cmd(r: guest_cmds::Record) {
-    guest_cmds::record(r)
+/// before their early return. `list_ptr` is the list object pointer.
+/// See [`guest_cmds`].
+pub fn record_cmd(list_ptr: usize, r: guest_cmds::Record) {
+    guest_cmds::record(list_ptr, r)
 }
 
-/// Record/replay: clears the per-list stream. Called from `list::reset`.
-pub fn clear_cmd_stream() {
-    guest_cmds::clear_stream()
+/// Record/replay: clears the per-list stream for the given list. Called from
+/// `list::reset`.
+pub fn clear_cmd_stream(list_ptr: usize) {
+    guest_cmds::clear_stream(list_ptr)
 }
 
 /// Record/replay: the histogram of recorded command kinds, as `(name, count)`.

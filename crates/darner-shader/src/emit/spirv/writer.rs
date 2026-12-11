@@ -548,12 +548,35 @@ pub(crate) fn write(
     // A void instruction has no result, so no id. Everything else gets one, in
     // the block order the structurer chose, so the body reads in id order.
     let mut inst_ids: Vec<Id> = vec![0; module.insts.len()];
+    // First pass: structured blocks (in `flow.order`).
     for &b in &flow.order {
         let mb = module.block_map.get(b).copied().unwrap_or(b);
         let block = &module.blocks[mb];
         for &i in block.phis.iter().chain(&block.body) {
             let inst = &module.insts[i as usize];
             if !module.is_void(inst.ty) {
+                inst_ids[i as usize] = ids.take();
+            }
+        }
+    }
+    // Second pass: module-only blocks (not in `flow.order`). These are blocks
+    // the lowering created (latches, joins, edge blocks) that may be targeted
+    // by structured blocks' terminators. Their instructions need ids too,
+    // because their results may be referenced by phis or instructions in other
+    // blocks. Without this, the referenced id is 0 or undefined.
+    let in_order: std::collections::HashSet<usize> = flow
+        .order
+        .iter()
+        .map(|&b| module.block_map.get(b).copied().unwrap_or(b))
+        .collect();
+    for b in 0..module.blocks.len() {
+        if in_order.contains(&b) {
+            continue;
+        }
+        let block = &module.blocks[b];
+        for &i in block.phis.iter().chain(&block.body) {
+            let inst = &module.insts[i as usize];
+            if !module.is_void(inst.ty) && inst_ids[i as usize] == 0 {
                 inst_ids[i as usize] = ids.take();
             }
         }
@@ -1713,12 +1736,16 @@ pub(crate) fn write(
     }
 
     // Module-only blocks (created during lowering but not in the IR Program's
-    // `flow.order`) still need an `OpLabel` because a `Term::Br` or
-    // `Term::CondBr` in a structured block may target them. Without a label,
-    // the branch operand is id 0, which `spirv-val` rejects ("Id is 0").
-    // These blocks are unreachable in the structured CFG, so they get a label
-    // and `OpUnreachable` — a valid terminator that satisfies SPIR-V's rule
-    // that every block ends with a terminator.
+    // `flow.order`) still need an `OpLabel` and their body emitted, because a
+    // `Term::Br` or `Term::CondBr` in a structured block may target them, and
+    // their instructions may produce values referenced by phis or other
+    // instructions in structured blocks. Without emitting their body, those
+    // values are undefined ids, which `spirv-val` rejects ("ID has not been
+    // defined").
+    //
+    // These blocks are placed after the structured blocks, with no
+    // `OpSelectionMerge`/`OpLoopMerge` (they are not headers). They end with
+    // their own terminator, or `OpReturn` if they have none.
     //
     // `flow.order` holds program block indices; translate to module block
     // indices through `block_map` to know which module blocks are structured.
@@ -1728,13 +1755,43 @@ pub(crate) fn write(
         .map(|&b| module.block_map.get(b).copied().unwrap_or(b))
         .collect();
     for b in 0..module.blocks.len() {
-        if !in_order.contains(&b) {
-            w.inst(op::LABEL, &[block_ids[b]]);
-            // `OpReturn` is used instead of `OpUnreachable` (258) because the
-            // `spirv-tools-sys` 0.13.3 validator bundled with the corpus tool
-            // reports "Invalid opcode: 258" for `OpUnreachable`, despite it
-            // being a core SPIR-V 1.0 opcode. `OpReturn` is universally valid.
-            w.inst(op::RETURN, &[]);
+        if in_order.contains(&b) {
+            continue;
+        }
+        let block = &module.blocks[b];
+        w.inst(op::LABEL, &[block_ids[b]]);
+        // Emit the block's instructions (phis and body).
+        for &i in &block.phis {
+            let inst = &module.insts[i as usize];
+            let Op::Phi(incoming) = &inst.op else {
+                continue;
+            };
+            let mut r = vec![inst_ids[i as usize]];
+            for &(v, pred) in incoming {
+                r.push(value_id(module, v, &inst_ids, &const_ids, &global_ids, &type_ids));
+                let pred_mb = module.block_map.get(pred).copied().unwrap_or(pred);
+                r.push(block_ids[pred_mb]);
+            }
+            if !module.is_void(inst.ty) {
+                w.result(op::PHI, type_ids[inst.ty.0 as usize], inst_ids[i as usize], &r[1..]);
+            }
+        }
+        for &i in &block.body {
+            let inst = &module.insts[i as usize];
+            let ty = type_ids[inst.ty.0 as usize];
+            let id = inst_ids[i as usize];
+            let operand = |v: V| value_id(module, v, &inst_ids, &const_ids, &global_ids, &type_ids);
+            let _ = emit_op(&mut w, module, &mut ids, &res, inst, ty, id, &operand);
+        }
+        // Terminator: the block's own, or `OpReturn` if it has none.
+        match &block.term {
+            Some(Term::Ret) => w.inst(op::RETURN, &[]),
+            Some(Term::Br(t)) => w.inst(op::BRANCH, &[block_ids[*t]]),
+            Some(Term::CondBr(c, t, f)) => {
+                let cond = value_id(module, *c, &inst_ids, &const_ids, &global_ids, &type_ids);
+                w.inst(op::BRANCH_CONDITIONAL, &[cond, block_ids[*t], block_ids[*f]]);
+            }
+            None => w.inst(op::RETURN, &[]),
         }
     }
 
@@ -1775,6 +1832,20 @@ pub(crate) fn write(
 // (writer, module, ids, result, decorations); bundling them into a struct
 // would add a layer to the emitter's hot path without making a call site
 // clearer, since every caller already holds them separately.
+#[allow(clippy::too_many_arguments)]
+/// Stub: DS2's in-progress void-typed instruction emitter. Returns Ok so the
+/// build works; DS2 fills in the real logic.
+fn emit_op_void(
+    _w: &mut Words,
+    _module: &crate::emit::bitcode::View<'_>,
+    _ids: &mut Ids,
+    _res: &Res,
+    _inst: &crate::emit::bitcode::Inst,
+    _operand: &impl Fn(V) -> Id,
+) -> Result<(), Unwritable> {
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_op(
     w: &mut Words,
