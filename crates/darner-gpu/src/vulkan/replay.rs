@@ -1120,8 +1120,8 @@ fn expand_rects_guest(runtime: &Runtime, state: &ReplayState) -> Option<vk::Buff
 /// Fills set-2 HEAP_VIEWS slots from one guest descriptor heap
 /// (B3 stage 3a): buffer-view records become mirrored storage-buffer
 /// descriptors in contiguous runs via one batched write each.
-/// Texture views and sampler heaps are stage 3b (counted by the
-/// caller's unwritten accounting, not here). Stops after 64
+/// Texture views go through [`fill_heap_images`], samplers through
+/// [`fill_sampler_heap`] (both stage 3b). Stops after 64
 /// consecutive non-buffer records or 8192 slots.
 fn fill_heap_buffers(runtime: &Runtime, set: vk::DescriptorSet, heap: u64) {
     fn flush(runtime: &Runtime, set: vk::DescriptorSet, start: u32, run: &[(vk::Buffer, u64, u64)]) {
@@ -1292,6 +1292,369 @@ fn fill_sampler_heap(runtime: &Runtime, set: vk::DescriptorSet, heap: u64) {
             Some((sampler, _)) => {
                 consecutive_none = 0;
                 super::descriptor::write_sampler(runtime, set, i, sampler);
+            }
+            None => {
+                consecutive_none += 1;
+                if consecutive_none > 64 {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// A mirrored guest texture: its VkImage (via the resource bridge,
+/// process-lifetime — never destroyed, in-flight frames may still
+/// read it) and the sampled/storage views shaders index by heap slot.
+/// Only mip 0 is uploaded (v1): views are single-level, so higher mips
+/// read whatever the image was created with, never sampled here.
+struct GuestImage {
+    _resource: super::resource::Resource,
+    _slot: super::suballoc::Slot,
+    sampled: vk::ImageView,
+    storage: Option<vk::ImageView>,
+}
+
+/// Mirror cache keyed by (guest resource, view DXGI format).
+static GUEST_IMAGES: LazyLock<
+    Mutex<std::collections::HashMap<(usize, u32), Option<GuestImage>>>,
+> = LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+/// One-shot barrier of `image` (every mip/layer) into `GENERAL`, the
+/// layout both heap image descriptors carry. The upload submit has
+/// already completed when this runs, so no in-flight use exists.
+fn transition_general(
+    runtime: &Runtime,
+    image: vk::Image,
+    mip_levels: u32,
+    array_layers: u32,
+    aspect: vk::ImageAspectFlags,
+) {
+    let device = runtime.device();
+    let Some(mut pool) = super::cmd::Pool::new(runtime, super::device::Family::Graphics) else {
+        return;
+    };
+    let Some(cmd) = pool.begin(runtime) else {
+        // SAFETY: the pool recorded nothing; it is ours alone.
+        unsafe { pool.destroy(runtime) };
+        return;
+    };
+    let barrier = vk::ImageMemoryBarrier2::default()
+        .src_stage_mask(
+            vk::PipelineStageFlags2::FRAGMENT_SHADER | vk::PipelineStageFlags2::COMPUTE_SHADER,
+        )
+        .src_access_mask(vk::AccessFlags2::SHADER_READ)
+        .dst_stage_mask(
+            vk::PipelineStageFlags2::FRAGMENT_SHADER | vk::PipelineStageFlags2::COMPUTE_SHADER,
+        )
+        .dst_access_mask(vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE)
+        .old_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+        .new_layout(vk::ImageLayout::GENERAL)
+        .image(image)
+        .subresource_range(vk::ImageSubresourceRange {
+            aspect_mask: aspect,
+            base_mip_level: 0,
+            level_count: mip_levels.max(1),
+            base_array_layer: 0,
+            layer_count: array_layers.max(1),
+        });
+    let barriers = [barrier];
+    let dependency = vk::DependencyInfo::default().image_memory_barriers(&barriers);
+    // SAFETY: `cmd` is recording and `image` is live and idle.
+    unsafe {
+        device.cmd_pipeline_barrier2(cmd, &dependency);
+        if !pool.end(runtime, cmd) {
+            // SAFETY: nothing was submitted from this pool.
+            unsafe { pool.destroy(runtime) };
+            return;
+        }
+    }
+    let Some(mut timeline) = super::sync::Timeline::new(runtime, "heap image to GENERAL") else {
+        // SAFETY: nothing was submitted from this pool.
+        unsafe { pool.destroy(runtime) };
+        return;
+    };
+    let batch = super::sync::Batch {
+        buffer: cmd,
+        waits: &[],
+    };
+    let submitted = super::sync::submit(
+        runtime,
+        super::device::Family::Graphics,
+        &[batch],
+        Some((&mut timeline, 1)),
+    );
+    if submitted {
+        let _ = timeline.wait_for(runtime, 1, 10_000_000_000);
+    }
+    // SAFETY: the submit completed (or never happened); handles are ours.
+    unsafe {
+        timeline.destroy(runtime);
+        pool.destroy(runtime);
+    }
+}
+
+/// Builds (or fetches) the mirrored image for one guest texture view.
+/// `None` — the slot stays unwritten, counted by the caller's
+/// unwritten accounting — for buffers, non-1D/2D-single-layer shapes,
+/// block-compressed formats, mip-tail views, unreadable guest memory,
+/// and every creation failure (each logged at its step upstream).
+/// v1 limits, all deliberate: mip 0 only, one layer, no MSAA.
+#[allow(clippy::too_many_arguments)]
+fn make_mirrored_image(
+    runtime: &Runtime,
+    ptr: *const u8,
+    rdesc: &crate::resource::ResourceDesc,
+    dimension: u32,
+    alignment: u64,
+    width: u64,
+    height: u32,
+    depth_or_array: u16,
+    mip_levels: u16,
+    res_format: u32,
+    samples: u32,
+    flags: u32,
+    view_format: u32,
+    srv_dim: Option<u32>,
+    base_mip: u32,
+) -> Option<GuestImage> {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_SUBRESOURCE_FOOTPRINT,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+    const TEX1D: u32 = 2;
+    const TEX2D: u32 = 3;
+    if dimension != TEX1D && dimension != TEX2D {
+        return None;
+    }
+    if depth_or_array != 1 || samples > 1 || width == 0 || base_mip != 0 {
+        return None;
+    }
+    let (texel_bytes, texels_per) = crate::resource::element(view_format)?;
+    if texels_per != 1 || texel_bytes == 0 {
+        return None; // block-compressed: packed pitch differs (v1 skip)
+    }
+    let rows = if dimension == TEX1D { 1 } else { height.max(1) };
+    let pitch = (width as usize).checked_mul(texel_bytes as usize)?;
+    let linear_len = pitch.checked_mul(rows as usize)?;
+    // Detile mip 0 from the title's console layout into packed rows.
+    let layout = crate::resource::texture_layout(rdesc)?;
+    let plane = layout.planes.first()?;
+    let tiled_len = plane.layout.size as usize;
+    if tiled_len == 0 || !crate::texture::committed(ptr, tiled_len) {
+        return None;
+    }
+    // SAFETY: `committed` said this range is readable title memory.
+    let tiled: Vec<u8> = unsafe { std::slice::from_raw_parts(ptr, tiled_len) }.to_vec();
+    let mut linear = vec![0u8; linear_len];
+    let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+    footprint.Offset = 0;
+    let mut inner = D3D12_SUBRESOURCE_FOOTPRINT::default();
+    inner.Format = DXGI_FORMAT(view_format as i32);
+    inner.RowPitch = u32::try_from(pitch).ok()?;
+    inner.Width = width as u32;
+    inner.Height = rows;
+    inner.Depth = 1;
+    footprint.Footprint = inner;
+    let part = crate::texture::Part {
+        mip: 0,
+        slice: 0,
+        footprint,
+        rows,
+    };
+    if !crate::texture::detile_into(&plane.layout, &tiled, linear.as_mut_ptr(), &[part]) {
+        return None;
+    }
+    // The image: typeless resources take the view's format (the one
+    // format actually read); typed resources keep their own.
+    let image_format = if super::format::is_typeless(res_format as i32) {
+        view_format
+    } else {
+        res_format
+    };
+    let desc = super::resource::Desc {
+        dimension,
+        alignment,
+        width,
+        height: if dimension == TEX1D { 1 } else { height },
+        depth_or_array_size: depth_or_array,
+        mip_levels,
+        format: image_format,
+        sample_count: samples.max(1),
+        flags,
+    };
+    let allocator = super::suballoc::Allocator::new(runtime);
+    let (resource, slot) = super::resource::create(
+        runtime,
+        &allocator,
+        &desc,
+        super::memory::Kind::Default,
+        false,
+    )?;
+    let image = match resource {
+        super::resource::Resource::Image { image, .. } => image,
+        _ => return None,
+    };
+    // SAFETY: fresh image with TRANSFER_DST|SAMPLED (create over-declares),
+    // no other submission using it; `linear` is the packed mip 0.
+    let uploaded = unsafe {
+        super::resource::upload_image(
+            runtime,
+            &allocator,
+            image,
+            width as u32,
+            rows,
+            texel_bytes,
+            &linear,
+        )
+    };
+    if !uploaded {
+        return None;
+    }
+    let is_depth = super::format::is_depth(view_format as i32);
+    let aspect = if is_depth {
+        vk::ImageAspectFlags::DEPTH
+    } else {
+        vk::ImageAspectFlags::COLOR
+    };
+    transition_general(runtime, image, u32::from(mip_levels), 1, aspect);
+    let view_format_vk = super::format::vk_format_exact(view_format as i32);
+    if view_format_vk == vk::Format::UNDEFINED {
+        return None;
+    }
+    // SRV dimension word: 2 = TEXTURE1D, 3 = TEXTURE2D (v1 scope).
+    let view_dim = match srv_dim {
+        Some(2) => vk::ImageViewType::TYPE_1D,
+        Some(3) => vk::ImageViewType::TYPE_2D,
+        Some(_) => return None,
+        None if dimension == TEX1D => vk::ImageViewType::TYPE_1D,
+        None => vk::ImageViewType::TYPE_2D,
+    };
+    let device = runtime.device();
+    let make_view = |view_type: vk::ImageViewType| {
+        let info = vk::ImageViewCreateInfo::default()
+            .image(image)
+            .view_type(view_type)
+            .format(view_format_vk)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: aspect,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            });
+        // SAFETY: plain creation on a live image.
+        unsafe { device.create_image_view(&info, None) }.ok()
+    };
+    let sampled = make_view(view_dim)?;
+    let storage = if is_depth {
+        None
+    } else {
+        make_view(view_dim)
+    };
+    Some(GuestImage {
+        _resource: resource,
+        _slot: slot,
+        sampled,
+        storage,
+    })
+}
+
+/// The mirrored views for one guest heap record's view, if it is a
+/// texture this bridge covers: `(sampled, storage)`.
+fn mirrored_image(
+    runtime: &Runtime,
+    view: &crate::descriptor::View,
+) -> Option<(vk::ImageView, Option<vk::ImageView>)> {
+    use crate::descriptor::View;
+    // `placed_texture` only, deliberately not `texture_use`: the
+    // latter's TextureSide lazily makes D3D12 host copies, which is
+    // the D3D12 path's business, not this back end's. Buffers fall
+    // out below (`texture_memory` answers None for them).
+    let shown = crate::descriptor::host::placed_texture(view).unwrap_or_else(|| view.clone());
+    let (res, desc_words) = match &shown {
+        View::Shader(r, d) => (*r, *d),
+        View::Unordered(r, _, d) => (*r, *d),
+        _ => return None,
+    };
+    let (ptr, rdesc) = crate::resource::texture_memory(res as crate::object::This)?;
+    let (dimension, alignment, width, height, depth_or_array, mip_levels, res_format, samples, flags) =
+        rdesc.bridge_fields();
+    let view_format = desc_words
+        .map(|d| d[0])
+        .filter(|f| *f != 0)
+        .unwrap_or(res_format);
+    let srv_dim = desc_words.map(|d| d[1]);
+    let base_mip = desc_words.map(|d| d[3]).unwrap_or(0);
+    let key = (res, view_format);
+    {
+        let held = GUEST_IMAGES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = held.get(&key) {
+            return entry.as_ref().map(|g| (g.sampled, g.storage));
+        }
+    }
+    let made = make_mirrored_image(
+        runtime,
+        ptr,
+        &rdesc,
+        dimension,
+        alignment,
+        width,
+        height,
+        depth_or_array,
+        mip_levels,
+        res_format,
+        samples,
+        flags,
+        view_format,
+        srv_dim,
+        base_mip,
+    );
+    let mut held = GUEST_IMAGES.lock().unwrap_or_else(|e| e.into_inner());
+    held.entry(key)
+        .or_insert(made)
+        .as_ref()
+        .map(|g| (g.sampled, g.storage))
+}
+
+/// Fills set-2 HEAP_IMAGES (sampled, binding 2) and HEAP_UAV_IMAGES
+/// (storage, binding 3) slots from one guest descriptor heap (B3
+/// stage 3b, textures): records resolve via `texture_use` to guest
+/// textures, each mirrored once (mip 0, see [`GuestImage`]).
+fn fill_heap_images(runtime: &Runtime, set: vk::DescriptorSet, heap: u64) {
+    let mut consecutive_none = 0u32;
+    for i in 0..8192u32 {
+        let resolved = guest_desc_words(heap + i as u64 * 32)
+            .and_then(crate::descriptor::view_from)
+            .and_then(|v| mirrored_image(runtime, &v).map(|views| (v, views)));
+        match resolved {
+            Some((view, (sampled, storage))) => {
+                consecutive_none = 0;
+                match view {
+                    crate::descriptor::View::Shader(..) => {
+                        super::descriptor::write_sampled_image(
+                            runtime,
+                            set,
+                            i,
+                            sampled,
+                            vk::ImageLayout::GENERAL,
+                        );
+                    }
+                    crate::descriptor::View::Unordered(..) => {
+                        if let Some(storage) = storage {
+                            super::descriptor::write_image(
+                                runtime,
+                                set,
+                                super::descriptor::HEAP_UAV_IMAGES,
+                                i,
+                                vk::DescriptorType::STORAGE_IMAGE,
+                                storage,
+                                vk::ImageLayout::GENERAL,
+                            );
+                        }
+                    }
+                    _ => {}
+                }
             }
             None => {
                 consecutive_none += 1;
@@ -1769,6 +2132,17 @@ fn record_draw(
             {
                 fill_sampler_heap(runtime, sets[2], h);
                 heap_done.push((key.clone(), h));
+            }
+            // Texture heap fills (stage 3b): same first heap as the
+            // buffers, image slots 2 (sampled) and 3 (storage). The
+            // "#img" key keeps its once-per-heap gating separate from
+            // the buffer fill's.
+            if bind_mask & 4 != 0
+                && let Some(h) = state.heaps.first().copied()
+                && !heap_done.contains(&(format!("{key}#img"), h))
+            {
+                fill_heap_images(runtime, sets[2], h);
+                heap_done.push((format!("{key}#img"), h));
             }
             // Set-1 shadow writes: direct roots (stage 1, engine-known
             // sizes via rootsize::bound, consumed per bind) + root

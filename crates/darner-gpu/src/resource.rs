@@ -120,6 +120,25 @@ impl ResourceDesc {
     pub(crate) fn samples(&self) -> u32 {
         self.sample_count
     }
+
+    /// Every field the Vulkan resource bridge needs, in declaration
+    /// order: dimension, alignment, width, height, depth-or-array-size,
+    /// mip levels, DXGI format, sample count, flags. The fields stay
+    /// private; the bridge reads them through here.
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn bridge_fields(&self) -> (u32, u64, u64, u32, u16, u16, u32, u32, u32) {
+        (
+            self.dimension,
+            self.alignment,
+            self.width,
+            self.height,
+            self.depth_or_array_size,
+            self.mip_levels,
+            self.format,
+            self.sample_count,
+            self.flags,
+        )
+    }
 }
 
 #[repr(C)]
