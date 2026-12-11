@@ -60,6 +60,9 @@ static DRIVER: Mutex<Option<Driver>> = Mutex::new(None);
 /// colour advances on, so the two cannot disagree.
 static SHOWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Previous frame's shape (draws, dispatches, clears, pipes) for change detection.
+static PREV_SHAPE: std::sync::Mutex<Option<(u32, u32, u32, u32)>> = std::sync::Mutex::new(None);
+
 /// The colour for frame `n`, in linear space.
 ///
 /// **Near-black, with a slow, slight brightness pulse.** It used to cycle the hue
@@ -165,6 +168,7 @@ pub(crate) fn show() -> Option<bool> {
     // bridge -- but it is the cheapest path to showing the guest's own clear
     // colour on the swapchain image instead of the breathing placeholder.
     let stream = super::guest_cmds::take_stream();
+    let fc = super::guest_cmds::frame_counts();
     let last_guest_clear = stream
         .iter()
         .rev()
@@ -187,9 +191,36 @@ pub(crate) fn show() -> Option<bool> {
 
     let clear = Clear { colour, store: true };
     let shown = driver.present_clear(runtime, clear);
-    // Report the coverage line once in a while so the log carries it even when
-    // no overlay is drawn (M0 has no overlay path yet).
-    if n % 60 == 0 {
+
+    // Claude's 0520 order: log whenever the frame shape changes, with frame
+    // index and pipeline hashes per shape. Also log every 60 frames as a
+    // heartbeat so the log carries coverage even in steady state.
+    let shape = (fc.draw + fc.draw_indexed, fc.dispatch, fc.clear_rtv + fc.clear_dsv, fc.set_pipeline);
+    let mut prev_shape = PREV_SHAPE.lock().unwrap_or_else(|e| e.into_inner());
+    let shape_changed = *prev_shape != Some(shape);
+    if shape_changed {
+        *prev_shape = Some(shape);
+    }
+    drop(prev_shape);
+
+    if shape_changed || n % 60 == 0 {
+        if shape_changed {
+            let pipe_summary = if fc.pipelines.is_empty() {
+                "none".to_string()
+            } else {
+                fc.pipelines.iter().map(|(h, d, c)| format!("{h}: {d}d/{c}c")).collect::<Vec<_>>().join(", ")
+            };
+            tracing::info!(
+                frame = n,
+                draws = fc.draw + fc.draw_indexed,
+                dispatches = fc.dispatch,
+                clears = fc.clear_rtv + fc.clear_dsv,
+                pipes = fc.set_pipeline,
+                stream_len = stream.len(),
+                pipelines = %pipe_summary,
+                "vulkan: frame shape changed"
+            );
+        }
         tracing::info!(
             from_guest,
             colour = ?colour,
