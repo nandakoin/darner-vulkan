@@ -169,10 +169,11 @@ pub(crate) fn show() -> Option<bool> {
 
     // Replay: take the recorded command stream in **execute order** and walk
     // it. The last ClearRtv before Present is almost always the backbuffer
-    // clear (games clear the backbuffer last, then present). This is a
-    // heuristic -- not a resource bridge -- but it is the cheapest path to
-    // showing the guest's own clear colour on the swapchain image instead of
-    // the breathing placeholder.
+    // clear (games clear the backbuffer last, then present); it now only
+    // chooses the pass's *initial fill*. The ordered replay itself lands
+    // every in-stream clear between draws (`replay::execute`), so draws
+    // before the first clear paint over this fill — the honest stand-in
+    // for previous-frame contents this rung does not have.
     //
     // The order is `ExecuteCommandLists`' argument order (Claude 1150 Q1,
     // option (b)): `queue::execute` pushes the submitted list pointers onto
@@ -198,9 +199,10 @@ pub(crate) fn show() -> Option<bool> {
             _ => None,
         });
 
-    // The colour to present: the last guest clear if we found one, else the
-    // recorded `record_guest_clear` (which may be from an earlier list), else
-    // the breathing near-black.
+    // The initial fill colour: the last guest clear if we found one, else
+    // the recorded `record_guest_clear` (which may be from an earlier
+    // list), else the breathing near-black. In-stream clears replay in
+    // order on top of it (see above).
     //
     // Proof 2a (Claude 1040 Q1): with the magenta kill-switch clear on, the
     // frame presented is magenta regardless of the guest's clear. That is
@@ -222,20 +224,21 @@ pub(crate) fn show() -> Option<bool> {
 
     let clear = Clear { colour, store: true };
 
-    // Proof 2 (Claude 1150 Q1/Q2): with the draw kill-switch on, the frame
-    // is drawn — the guest's clear first, then `replay::execute` recording
-    // the first resolvable draw with the solid pair into the acquired
-    // image (option (b)); with it off, the guest's own translated shaders
-    // off the same drained stream. The `052a` counting and the blocked-
-    // reason counts run in `walk` either way.
+    // Proof 2 (Claude 1150 Q1/Q2): the frame is drawn into the acquired
+    // image (option (b)) by `replay::execute` walking the drained stream
+    // in order — in-stream clears and draws interleaved. With the draw
+    // kill-switch on, only the first resolvable draw records (solid pair,
+    // diagnostic); with it off, every resolvable draw attempts the guest's
+    // own translated shaders, refusals named, `not_recorded` stays 0.
+    // The `052a` counting and the blocked-reason counts run in `walk`
+    // either way.
     let solid_on = super::replay::solid_draw_asked();
     let stream_ref = &stream;
-    // One path for both toggle states: `execute` reads the kill-switch
-    // itself — solid pair when on, the guest's own translated shaders (with
-    // named refusals, never a silent black) when off. The magenta clear
-    // above has already chosen this frame's clear; the draw is recorded
-    // over it in the same pass. The report escapes through the cell; the
-    // present result is the `Option<bool>` the rest of `show` consumes.
+    // One path for both toggle states: `execute` reads the kill-switches
+    // itself. The fill above has already chosen this frame's initial
+    // colour; replay lands on top of it in stream order. The report
+    // escapes through the cell; the present result is the
+    // `Option<bool>` the rest of `show` consumes.
     let mut captured: Option<super::replay::ExecReport> = None;
     let shown = driver.present_drawn(runtime, clear, |rt, cmd, extent| {
         let rep = super::replay::execute(rt, cmd, extent, stream_ref);
@@ -249,6 +252,7 @@ pub(crate) fn show() -> Option<bool> {
             solid_replaced = rep.solid_replaced,
             refused = rep.refused,
             not_recorded = rep.not_recorded,
+            clears_replayed = rep.clears_replayed,
             suppressed = rep.suppressed,
             skipped_refused_dispatches = rep.skipped_refused_dispatches,
             approximate = rep.approximate,

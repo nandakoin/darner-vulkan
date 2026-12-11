@@ -1,4 +1,4 @@
-//! Replay consumer scaffold: walks a drained command stream and says, per
+﻿//! Replay consumer scaffold: walks a drained command stream and says, per
 //! frame, what the guest asked for and what the Vulkan host could execute.
 //!
 //! # What this is
@@ -8,7 +8,7 @@
 //! a pure walker that takes one drained frame's records, carries the state
 //! a draw needs (pipeline, vertex/index buffer, render targets, topology,
 //! viewport, scissor), and reports for every draw either that the state was
-//! complete ("resolvable" — the rung below *drawn by Vulkan*, which needs
+//! complete ("resolvable" â€” the rung below *drawn by Vulkan*, which needs
 //! a consumer that submits) or exactly which state was missing.
 //!
 //! Missing-state reports go to [`super::coverage::skipped`] under stable
@@ -30,7 +30,7 @@
 //!
 //! With `DARNER_VULKAN_DUMP_FRAMES=<dir>` set, the first frame and every
 //! frame whose shape changes (draws / dispatches / clears / pipelines) are
-//! written to `<dir>` as ordered record lists — full payloads, including
+//! written to `<dir>` as ordered record lists â€” full payloads, including
 //! the untyped `Other(...)` names, which is how the root-table / heap /
 //! constant calls behind the histogram's unaccounted bulk get named.
 //! Capped by `DARNER_VULKAN_DUMP_MAX` (default 12 dumps) so boot-time
@@ -65,7 +65,7 @@ pub const DISPATCH_SKIPPED_REFUSED: &str = "replay::dispatch::skipped-refused-sh
 /// many guest draws were replaced, and per pipeline hash in the log.
 pub const DRAW_SOLID_REPLACED: &str = "replay::draw::solid-replaced";
 /// A draw the consumer refused because a needed shader had no SPIR-V words
-/// (the emitter's named refusal, e.g. `052a`'s `SharedMerge 68` — for draws
+/// (the emitter's named refusal, e.g. `052a`'s `SharedMerge 68` â€” for draws
 /// the same seam: `shader.rs`'s `Refused` reason is logged once per hash).
 pub const DRAW_REFUSED_SHADER: &str = "replay::draw::refused-shader";
 
@@ -85,7 +85,7 @@ pub struct ReplayState {
     /// counts use, so a blocked draw can be attributed to a pipeline hash.
     pub pipeline: Option<String>,
     /// Vertex buffers by slot: (guest address, size, stride). Slots are
-    /// sparse — `SetVertexBuffers` sets a range starting at `start`.
+    /// sparse â€” `SetVertexBuffers` sets a range starting at `start`.
     pub vertex_buffers: Vec<Option<(u64, u32, u32)>>,
     /// The index buffer: (guest address, size, DXGI format).
     pub index_buffer: Option<(u64, u32, u32)>,
@@ -144,7 +144,7 @@ pub struct WalkReport {
     pub frame: u64,
     pub stream_len: usize,
     /// The shape tuple the dump policy compares: (draws, dispatches,
-    /// clears, pipelines) — the same numbers the frame-shape log line
+    /// clears, pipelines) â€” the same numbers the frame-shape log line
     /// uses, so a dump and its log line agree by construction.
     pub shape: (u32, u32, u32, u32),
     /// Every draw (indexed and not).
@@ -162,7 +162,7 @@ pub struct WalkReport {
     pub draws_without_vb: u32,
     /// Blocked draws, aggregated: (pipeline key or `<none>`, reason,
     /// count). Claude's proof 4: "if any draw was skipped, list which
-    /// pipeline hashes" — this is that list.
+    /// pipeline hashes" â€” this is that list.
     pub blocked_draws: Vec<(String, &'static str, u32)>,
     /// The `Other(...)` names in this frame, aggregated. These are the
     /// untyped calls (root tables, heaps, constants, ...) behind the
@@ -222,7 +222,7 @@ fn classify_draw(rep: &mut WalkReport, state: &ReplayState, indexed: bool) {
 /// Walks one drained frame's records, carrying a [`ReplayState`] through
 /// them. Pure on its inputs: the only side effect is the
 /// `coverage::skipped` counts for blocked draws (so the status line
-/// carries them) — nothing is submitted, nothing is drawn.
+/// carries them) â€” nothing is submitted, nothing is drawn.
 pub fn walk(frame: u64, stream: &[Record]) -> WalkReport {
     let mut state = ReplayState::default();
     let mut rep = WalkReport {
@@ -382,8 +382,8 @@ fn dump_cfg() -> Option<&'static DumpCfg> {
 /// `DARNER_VULKAN_DUMP_FRAMES` is unset.
 ///
 /// Policy: dump the first frame seen, then every frame whose shape differs
-/// from the last dumped frame — the loading-to-menu transition IS a shape
-/// change, so both phases land in the dump — capped at
+/// from the last dumped frame â€” the loading-to-menu transition IS a shape
+/// change, so both phases land in the dump â€” capped at
 /// `DARNER_VULKAN_DUMP_MAX` files (default 12).
 pub fn maybe_dump(frame: u64, stream: &[Record], rep: &WalkReport) {
     let Some(cfg) = dump_cfg() else { return };
@@ -461,7 +461,7 @@ fn write_dump(
 }
 
 /// One record as one dump line. The `Other` variant prints its name and
-/// marks it untyped — that IS the finding: the call is not modelled yet,
+/// marks it untyped â€” that IS the finding: the call is not modelled yet,
 /// and the dump shows where in the frame order it sits.
 pub fn dump_record(r: &Record) -> String {
     match r {
@@ -607,34 +607,39 @@ pub fn dump_record(r: &Record) -> String {
 // The executing consumer (proof 2's rung: *drawn by Vulkan*).
 //
 // [`walk`] above *classifies* draws; [`execute`] below *records* them into a
-// command buffer for the present path to submit. The scope is deliberately
-// the first picture, not the general case (Claude 1040):
+// command buffer for the present path to submit. One pass per frame
+// (Claude 1040), but **ordered** (ChatGPT Answer2, verified against the
+// tree): a last-clear collapse plus a first-draw cap made a blank match
+// meaningless â€” the first draw alone could paint the reference colour
+// while the rest were silently dropped. So:
 //
-// * the **fill colour** is decided by the caller (the guest's own clear, or
-//   magenta when the kill-switch clear toggle is on — proof 2a);
-// * the **first resolvable draw** of the frame is recorded with the
-//   hand-written solid pair in place of the guest's shaders when the
-//   draw kill-switch is on, its vertex count taken from the guest record
-//   (a 3-vertex non-indexed draw is the loading shape; instanced and indexed
-//   draws are not replayed yet — the solid triangle reads no buffers, so
-//   any count still rasterises the same fullscreen triangle, which is
-//   exactly what a kill-switch wants to show);
-// * every later draw is counted, not recorded (one pass per frame is the
-//   present contract today);
+// * the **fill colour** is decided by the caller (the guest's own last
+//   clear as the pass load, or magenta when the kill-switch clear toggle
+//   is on â€” proof 2a); in-stream clears then land in order on top;
+// * **diagnostic path** (`DARNER_VULKAN_KILLSWITCH_DRAW` on): the first
+//   resolvable draw is recorded with the hand-written solid pair in place
+//   of the guest's shaders, its vertex count taken from the guest record
+//   (any count still rasterises the same fullscreen triangle â€” exactly
+//   what a kill-switch wants to show); later resolvable draws count as
+//   `not_recorded`, in the open;
+// * **real path** (toggle off): *every* resolvable draw is attempted with
+//   the guest's own translated shaders (`shader.rs`'s seam: a refusal is
+//   a named reason, counted [`DRAW_REFUSED_SHADER`], never a silent
+//   black) in stream order, and `not_recorded` stays 0 by construction;
+// * guest clears are replayed in stream order with
+//   `vkCmdClearAttachments` between draws (the pass opened with
+//   `LOAD_OP_LOAD`, so nothing is erased by the pass itself);
 // * the refused compute `052a` is counted every frame as
 //   [`DISPATCH_SKIPPED_REFUSED`] (Claude 1040 Q2), and the picture must be
-//   labelled approximate while any such dispatch exists;
-// * with the draw toggle **off**, the first draw is attempted with the
-//   guest's own translated shaders (`shader.rs`'s seam: a refusal is a
-//   named reason, counted [`DRAW_REFUSED_SHADER`], never a silent black).
+//   labelled approximate while any such dispatch exists.
 //
-// Everything after the first draw — heap descriptors, root tables pushed
-// into the pipeline layout, vertex/index buffers resolved through
-// `addresses.rs`, multiple passes — is later rungs, named in the walker's
-// blocked reasons. What this rung proves: a guest draw record, replayed
+// Heap descriptors, root tables pushed into the pipeline layout,
+// vertex/index buffers resolved through `addresses.rs`, multiple passes â€”
+// later rungs, named in the walker's blocked reasons. What this rung
+// proves: a guest draw record, replayed
 // through the ordered drain, reaches `vkCmdDraw` on the real device and
 // (toggle on) paints the solid colour over the guest's own clear. Toggle
-// off runs the real translated shaders — the diff between the two runs is
+// off runs the real translated shaders â€” the diff between the two runs is
 // the shader, not the consumer.
 // ===========================================================================
 
@@ -729,7 +734,7 @@ fn is_refused_compute(key: &str) -> bool {
 
 /// The solid-pair pipeline, made once per format and kept for the process.
 /// `None` after a logged refusal (the driver refused the hand-written pair
-/// this run — that is a consumer bug, named, not a silent skip).
+/// this run â€” that is a consumer bug, named, not a silent skip).
 struct SolidPipe {
     pipeline: super::pipeline::Graphics,
     layout: super::descriptor::Layout,
@@ -738,8 +743,8 @@ struct SolidPipe {
 static SOLID_PIPE: LazyLock<Mutex<Option<SolidPipe>>> = LazyLock::new(|| Mutex::new(None));
 
 /// Gets (making on first use) the solid-pair pipeline for `format`. The
-/// layout is the empty one the pair needs — no descriptors, no vertex
-/// input — exactly as the solid-pair test builds it.
+/// layout is the empty one the pair needs â€” no descriptors, no vertex
+/// input â€” exactly as the solid-pair test builds it.
 ///
 /// Returns the pipeline **handle** only (a `Copy` Vulkan handle, like
 /// [`super::pipeline::Graphics::pipeline`]), never a reference into the
@@ -810,9 +815,14 @@ pub struct ExecReport {
     /// Draws attempted with the guest's own shaders and refused by the
     /// emitter seam (named reason, counted [`DRAW_REFUSED_SHADER`]).
     pub refused: u32,
-    /// Resolvable draws not recorded this frame (only the first is, by
-    /// design at this rung).
+    /// Resolvable draws not recorded this frame. Non-zero ONLY on the
+    /// diagnostic path (the solid kill-switch keeps its first-draw cap
+    /// by design); the real path records or refuses every resolvable
+    /// draw in stream order, so this stays 0 there.
     pub not_recorded: u32,
+    /// Guest clears replayed into the pass in stream order
+    /// (`vkCmdClearAttachments`, between draws â€” never collapsed).
+    pub clears_replayed: u32,
     /// Dispatches of the refused compute, counted [`DISPATCH_SKIPPED_REFUSED`].
     /// Non-zero makes the picture approximate.
     pub skipped_refused_dispatches: u32,
@@ -825,18 +835,25 @@ pub struct ExecReport {
     pub approximate: bool,
 }
 
-/// Records one frame's draws into `cmd`, painting over the clear the
-/// caller records around it.
+/// Records one frame's clears and draws into `cmd`, in stream order,
+/// inside the open rendering pass the caller began over the swapchain
+/// image.
 ///
-/// `cmd` is recording, the caller has begun (or will begin) the rendering
-/// pass into the swapchain image, and the viewport/scissor are the
-/// caller's to set. This walks the drained stream once, carrying the same
-/// state the walker carries, and records the **first resolvable draw**:
-/// with the solid kill-switch on, the solid pair with the guest record's
-/// vertex/instance counts; off, the guest's translated shaders through
-/// `shader.rs`'s seam. Everything else is counted. The pass is *not*
-/// begun or ended here — the present path owns the pass, as it owns the
-/// clear.
+/// `cmd` is recording **inside** a begun pass whose colour attachment is
+/// the acquired swapchain image (`LOAD_OP_LOAD`, so the pass itself
+/// erases nothing); the caller ends the pass and transitions out. This
+/// walks the drained stream once, carrying the same state the walker
+/// carries:
+///
+/// * `ClearRtv` records replay `vkCmdClearAttachments` *where they sit*
+///   in the stream, between draws (never collapsed to the last clear);
+/// * diagnostic path (solid kill-switch on): the **first** resolvable
+///   draw records the solid pair with the guest record's counts; later
+///   resolvable draws count as `not_recorded`;
+/// * real path (toggle off): **every** resolvable draw is attempted with
+///   the guest's own translated shaders through `shader.rs`'s seam â€”
+///   recorded, or refused by name. `not_recorded` stays 0 here by
+///   construction: an unrecorded draw can never hide behind a match.
 ///
 /// Returns the counts for the log; the picture's honesty (approximate or
 /// not) is in [`ExecReport::approximate`].
@@ -848,10 +865,16 @@ pub fn execute(
 ) -> ExecReport {
     let mut rep = ExecReport::default();
     let mut state = ReplayState::default();
+    // The diagnostic path's cap (solid kill-switch on): only the first
+    // resolvable draw records, the rest count as `not_recorded`. The real
+    // path ignores this flag entirely â€” every resolvable draw records or
+    // refuses by name (Answer2: an unrecorded draw must never hide).
     let mut recorded_first = false;
 
     let solid_on = solid_draw_asked();
     let suppressed = draws_suppressed();
+    // The real path is capped nowhere; the diagnostic path keeps its cap.
+    let cap_first_only = solid_on;
 
     for r in stream {
         match r {
@@ -888,9 +911,28 @@ pub fn execute(
             | Record::SetRootSRV { .. }
             | Record::SetRootUAV { .. } => {
                 // Carried by the walker state (`walk` keeps them for the
-                // dump); the executor records none of them yet — the solid
+                // dump); the executor records none of them yet â€” the solid
                 // pair reads nothing, and a translated shader's root
                 // parameters are the next rung.
+            }
+            Record::ClearRtv { colour, .. } => {
+                // In-stream order: the guest's clear lands where the guest
+                // issued it, between draws. The pass opened with a CLEAR
+                // fill (the caller's colour choice); these attachment
+                // clears then land in order on top. The handle is the
+                // guest backbuffer handle; the acquired swapchain image
+                // is the only attachment this rung has. Proof 2a
+                // (magenta kill-switch) is "magenta regardless", so it
+                // suppresses in-stream clears entirely.
+                if !magenta_clear_on() {
+                    super::record::clear_colour_attachment(runtime, cmd, *colour, extent);
+                    rep.clears_replayed += 1;
+                }
+            }
+            Record::ClearDsv { .. } => {
+                // No depth attachment on the swapchain-bound pass; the
+                // walker's clears count stands. Named, not silent.
+                coverage::skipped("replay::clear::dsv-not-replayed");
             }
             Record::Draw {
                 vertices,
@@ -918,6 +960,7 @@ pub fn execute(
                     *instances,
                     false,
                     solid_on,
+                    cap_first_only,
                     &mut recorded_first,
                     &mut rep,
                 );
@@ -949,6 +992,7 @@ pub fn execute(
                     *instances,
                     true,
                     solid_on,
+                    cap_first_only,
                     &mut recorded_first,
                     &mut rep,
                 );
@@ -979,6 +1023,7 @@ fn record_draw(
     instances: u32,
     indexed: bool,
     solid_on: bool,
+    cap_first_only: bool,
     recorded_first: &mut bool,
     rep: &mut ExecReport,
 ) {
@@ -987,7 +1032,11 @@ fn record_draw(
     if state.draw_block_reason(indexed).is_some() {
         return;
     }
-    if *recorded_first {
+    // The diagnostic cap: after the first recorded draw, later resolvable
+    // draws count as `not_recorded` (in the open, never silent). The real
+    // path passes `cap_first_only = false` and records or refuses every
+    // one, so `not_recorded` stays 0 there by construction.
+    if cap_first_only && *recorded_first {
         rep.not_recorded += 1;
         return;
     }
@@ -996,7 +1045,7 @@ fn record_draw(
     if solid_on {
         // Proof 2: the solid pair in place of the guest's shaders, counts
         // from the guest record. The pair is made for the swapchain's
-        // format — but `execute` does not know it; the caller passes the
+        // format â€” but `execute` does not know it; the caller passes the
         // extent only. The pipeline is made for the format the present
         // path selected, read back through the one place that knows it.
         let format = current_present_format(runtime);
@@ -1021,7 +1070,9 @@ fn record_draw(
         coverage::did(DRAW_SOLID_REPLACED);
         rep.solid_replaced += 1;
         rep.drawn += 1;
-        rep.first_draw_pipeline = Some(key.clone());
+        if rep.first_draw_pipeline.is_none() {
+            rep.first_draw_pipeline = Some(key.clone());
+        }
         *recorded_first = true;
         return;
     }
@@ -1031,7 +1082,7 @@ fn record_draw(
     // reason; a draw whose shaders refuse is counted, never drawn black
     // in silence. (Until the pipeline-creation rung below exists, this
     // records the draw with the solid pair's *geometry* only when the
-    // guest pair itself translates — see `guest_pipeline`.)
+    // guest pair itself translates â€” see `guest_pipeline`.)
     match guest_pipeline(runtime, key) {
         Some(pipe) => {
             super::record::bind_pipeline(runtime, cmd, pipe);
@@ -1048,7 +1099,9 @@ fn record_draw(
             super::record::set_scissor(runtime, cmd, 0, 0, extent.width, extent.height);
             super::record::draw(runtime, cmd, vertices.max(3), instances.max(1), 0, 0);
             rep.drawn += 1;
-            rep.first_draw_pipeline = Some(key.clone());
+            if rep.first_draw_pipeline.is_none() {
+                rep.first_draw_pipeline = Some(key.clone());
+            }
             *recorded_first = true;
         }
         None => {
@@ -1100,7 +1153,7 @@ static GUEST_PIPES: LazyLock<Mutex<std::collections::HashMap<String, GuestPipe>>
 /// Like [`solid_pipeline`], returns the pipeline **handle** only: the
 /// cache lock is never held across the caller's recording, and a
 /// `HashMap` reference could not escape the guard anyway without an
-/// `unsafe` transmutation (the previous draft's `*mut` cast — removed).
+/// `unsafe` transmutation (the previous draft's `*mut` cast â€” removed).
 /// The pipeline is never destroyed until process exit.
 fn guest_pipeline(runtime: &Runtime, key: &str) -> Option<vk::Pipeline> {
     {
@@ -1378,7 +1431,7 @@ mod tests {
 
     #[test]
     fn a_non_indexed_draw_without_a_vertex_buffer_is_allowed() {
-        // Claude's 0860: the loading draw may need no VB/IB — it reads
+        // Claude's 0860: the loading draw may need no VB/IB â€” it reads
         // through a heap. The walker must not block it, but must count it
         // apart so the dump shows the path taken.
         let stream = vec![
@@ -1489,7 +1542,7 @@ mod tests {
     #[test]
     fn the_dump_line_for_every_variant_formats() {
         // Every variant formats without panicking, and the untyped one
-        // says so — the dump's whole point.
+        // says so â€” the dump's whole point.
         let all = vec![
             Record::ClearRtv {
                 handle: 1,
@@ -1584,6 +1637,357 @@ mod tests {
     /// The typed root/heap records print their payloads (how one proves the
     /// dump is naming them, per Claude's 1040 order 3) and a frame that uses
     /// only typed records leaves nothing in the `Other` bucket.
+    /// A solid-colour `HostShader` whose SPIR-V is the hand-written pair's
+    /// given stage words (already `u32` words): `words()` round-trips
+    /// byte-for-word. `spirv_error: None` + non-empty `spirv` is the
+    /// translated shape the guest path accepts.
+    fn solid_words_host(words: &[u32], stage: darner_shader::HwStage) -> darner_shader::emit::HostShader {
+        let mut bytes = Vec::with_capacity(words.len() * 4);
+        for w in words {
+            bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        darner_shader::emit::HostShader {
+                stage,
+                dxil: Vec::new(),
+                user_data: Vec::new(),
+                samplers: Vec::new(),
+                static_samplers: Vec::new(),
+                root_cbvs: Vec::new(),
+                root_srvs: Vec::new(),
+                root_uavs: Vec::new(),
+                root_indexed_views: Vec::new(),
+                half_views: Vec::new(),
+                half_accesses: 0,
+                lds_meetings: [0; 2],
+                constant_reads: Vec::new(),
+                slot_views: Vec::new(),
+                spirv: bytes,
+                spirv_error: None,
+        }
+    }
+
+    /// Registers the solid pair's translated words under the purple
+    /// transition hashes so `execute`'s real path finds them by prefix.
+/// Returns the (vertex, pixel) prefixes the fixture streams use.
+    fn register_purple_pair() -> (&'static str, &'static str) {
+        use darner_shader::HwStage;
+        crate::pipeline::insert_test_translation(
+            "vertex",
+            "d166c341988178de".into(),
+            solid_words_host(super::super::solid_pair::SOLID_VERT, HwStage::Vs),
+        );
+        crate::pipeline::insert_test_translation(
+            "pixel",
+            "e370f602fa0db9b2".into(),
+            solid_words_host(super::super::solid_pair::SOLID_FRAG, HwStage::Ps),
+        );
+        ("d166c341988178de", "e370f602fa0db9b2")
+    }
+
+    /// The frame for the mutation tests: a resolvable pair draw, an
+    /// in-stream clear (white) landing *after* it, then a second draw of
+    /// the same pair. If the consumer caps at the first draw, collapses
+    /// to the last clear, or reorders, the readback is the wrong colour
+    /// and the test fails â€” that is the point (Answer2 mutation rule).
+    fn ordered_pair_frame(vs: &str, ps: &str) -> Vec<Record> {
+        vec![
+            Record::SetPipeline {
+                shaders: vec![("vertex", vs.into()), ("pixel", ps.into())],
+            },
+            Record::SetRenderTargets {
+                rtvs: vec![0x1000],
+                dsv: 0,
+            },
+            Record::Draw {
+                vertices: 3,
+                instances: 1,
+                start_vertex: 0,
+                start_instance: 0,
+            },
+            // In-stream clear BETWEEN the two draws: white must land
+            // over the first draw's orange, then the second draw must
+            // repaint orange over it. Any reordering or collapsing reads
+            // white or blue instead of orange.
+            Record::ClearRtv {
+                handle: 0x1000,
+                colour: [1.0, 1.0, 1.0, 1.0],
+            },
+            Record::Draw {
+                vertices: 3,
+                instances: 1,
+                start_vertex: 0,
+                start_instance: 0,
+            },
+        ]
+    }
+
+    /// Runs `execute` over `stream` into a 4x4 offscreen image on the real
+    /// device and reads every texel back. Mirrors the solid-pair test's
+    /// fixture; the pass opens `LOAD_OP_LOAD` with a blue fill so a
+    /// never-cleared, never-drawn texel reads blue.
+    fn execute_and_readback(stream: &[Record]) -> (ExecReport, Vec<[u8; 4]>) {
+        let runtime = Runtime::get().expect("a device");
+        let extent = vk::Extent2D { width: 4, height: 4 };
+        let size = (extent.width * extent.height * 4) as u64;
+        let device = runtime.device();
+
+        let image_info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(vk::Format::R8G8B8A8_UNORM)
+            .extent(vk::Extent3D { width: extent.width, height: extent.height, depth: 1 })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        let image = unsafe { device.create_image(&image_info, None) }.expect("colour image");
+        let requirements = unsafe { device.get_image_memory_requirements(image) };
+        let memory = super::super::memory::allocate(
+            runtime,
+            &requirements,
+            super::super::memory::Kind::Default,
+            false,
+            false,
+            "execute fixture image",
+        )
+        .expect("image memory");
+        unsafe { device.bind_image_memory(image, memory.0, 0) }.expect("bind image");
+        let view_info = vk::ImageViewCreateInfo::default()
+            .image(image)
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(vk::Format::R8G8B8A8_UNORM)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            });
+        let view = unsafe { device.create_image_view(&view_info, None) }.expect("view");
+
+        let buffer_info = vk::BufferCreateInfo::default()
+            .size(size)
+            .usage(vk::BufferUsageFlags::TRANSFER_DST);
+        let readback = unsafe { device.create_buffer(&buffer_info, None) }.expect("readback buffer");
+        let rb_req = unsafe { device.get_buffer_memory_requirements(readback) };
+        let rb_memory = super::super::memory::allocate(
+            runtime,
+            &rb_req,
+            super::super::memory::Kind::Upload,
+            false,
+            false,
+            "execute fixture readback",
+        )
+        .expect("readback memory");
+        unsafe { device.bind_buffer_memory(readback, rb_memory.0, 0) }.expect("bind readback");
+
+        let mut pool =
+            super::super::cmd::Pool::new(runtime, super::super::device::Family::Graphics)
+                .expect("a pool");
+        let cmd = pool.begin(runtime).expect("a command buffer");
+
+        let range = vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+        let to_colour = vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
+            .src_access_mask(vk::AccessFlags2::empty())
+            .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+            .dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+            .old_layout(vk::ImageLayout::UNDEFINED)
+            .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(image)
+            .subresource_range(range);
+        let dep = vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&to_colour));
+        unsafe { device.cmd_pipeline_barrier2(cmd, &dep) };
+
+        // Blue fill at load: a texel nothing touches reads blue.
+        let colour = super::super::record::Colour {
+            view,
+            resolve: vk::ImageView::null(),
+            load: vk::AttachmentLoadOp::CLEAR,
+            store: vk::AttachmentStoreOp::STORE,
+            layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            clear: vk::ClearValue {
+                color: vk::ClearColorValue { float32: [0.0, 0.0, 1.0, 1.0] },
+            },
+        };
+        let area = vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent };
+        super::super::record::begin_rendering(runtime, cmd, area, &[colour], None);
+
+        let rep = execute(runtime, cmd, extent, stream);
+
+        super::super::record::end_rendering(runtime, cmd);
+
+        let from_colour = vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+            .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+            .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)
+            .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+            .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(image)
+            .subresource_range(range);
+        let dep = vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&from_colour));
+        unsafe { device.cmd_pipeline_barrier2(cmd, &dep) };
+        let region = vk::BufferImageCopy::default()
+            .image_subresource(vk::ImageSubresourceLayers {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                mip_level: 0,
+                base_array_layer: 0,
+                layer_count: 1,
+            })
+            .image_extent(vk::Extent3D { width: extent.width, height: extent.height, depth: 1 });
+        unsafe {
+            device.cmd_copy_image_to_buffer(
+                cmd,
+                image,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                readback,
+                std::slice::from_ref(&region),
+            )
+        };
+
+        assert!(pool.end(runtime, cmd), "the pass must close cleanly");
+
+        let mut sem_type = vk::SemaphoreTypeCreateInfo::default()
+            .semaphore_type(vk::SemaphoreType::TIMELINE)
+            .initial_value(0);
+        let sem_info = vk::SemaphoreCreateInfo::default().push_next(&mut sem_type);
+        let semaphore = unsafe { device.create_semaphore(&sem_info, None) }.expect("semaphore");
+        let cmd_info = vk::CommandBufferSubmitInfo::default().command_buffer(cmd);
+        let signal = vk::SemaphoreSubmitInfo::default()
+            .semaphore(semaphore)
+            .value(1)
+            .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS);
+        let submit = vk::SubmitInfo2::default()
+            .command_buffer_infos(std::slice::from_ref(&cmd_info))
+            .signal_semaphore_infos(std::slice::from_ref(&signal));
+        let submitted = unsafe {
+            device.queue_submit2(
+                runtime.queue(super::super::device::Family::Graphics),
+                std::slice::from_ref(&submit),
+                vk::Fence::null(),
+            )
+        };
+        if submitted.is_err() {
+            eprintln!("vulkan: submit failed ({submitted:?}); skipping the execute readback");
+            unsafe {
+                device.destroy_semaphore(semaphore, None);
+                device.destroy_image_view(view, None);
+                device.destroy_image(image, None);
+                device.free_memory(memory.0, None);
+                device.destroy_buffer(readback, None);
+                device.free_memory(rb_memory.0, None);
+                pool.destroy(runtime);
+            }
+            return (rep, Vec::new());
+        }
+        let wait = vk::SemaphoreWaitInfo::default()
+            .semaphores(std::slice::from_ref(&semaphore))
+            .values(&[1u64]);
+        let waited = unsafe { device.wait_semaphores(&wait, 5_000_000_000) };
+        assert_eq!(waited, Ok(()), "the submission should finish within 5 s");
+
+        let mut pixels = vec![0u8; size as usize];
+        unsafe {
+            let ptr = device
+                .map_memory(rb_memory.0, 0, size, vk::MemoryMapFlags::empty())
+                .expect("map readback");
+            std::ptr::copy_nonoverlapping(ptr as *const u8, pixels.as_mut_ptr(), size as usize);
+            device.unmap_memory(rb_memory.0);
+        }
+        unsafe {
+            device.destroy_semaphore(semaphore, None);
+            device.destroy_image_view(view, None);
+            device.destroy_image(image, None);
+            device.free_memory(memory.0, None);
+            device.destroy_buffer(readback, None);
+            device.free_memory(rb_memory.0, None);
+            pool.destroy(runtime);
+        }
+        let texels: Vec<[u8; 4]> = pixels
+            .chunks_exact(4)
+            .map(|p| [p[0], p[1], p[2], p[3]])
+            .collect();
+        (rep, texels)
+    }
+
+    /// Answer2 mutation rule, part 1: reintroducing the first-draw cap on
+    /// the real path MUST fail this test. Stream: draw, white clear, draw.
+    /// Correct order paints orange last; the cap leaves white (clear over
+    /// draw 1, no draw 2) â€” asserted orange, so the cap cannot return.
+    #[test]
+    fn a_later_draw_is_recorded_after_an_in_stream_clear() {
+        let Some(runtime) = Runtime::get() else { return };
+        if super::super::device::too_starved_to_submit() {
+            return;
+        }
+        let _ = runtime;
+        let (vs, ps) = register_purple_pair();
+        set_present_format(vk::Format::R8G8B8A8_UNORM);
+        assert!(!solid_draw_asked(), "the real path needs the kill-switch off");
+        assert!(!draws_suppressed(), "the real path needs suppress off");
+
+        let stream = ordered_pair_frame(vs, ps);
+        let (rep, texels) = execute_and_readback(&stream);
+        assert_eq!(rep.drawn, 2, "both resolvable draws record: {:?}", rep);
+        assert_eq!(rep.not_recorded, 0, "the real path never caps: {:?}", rep);
+        assert_eq!(rep.clears_replayed, 1, "the in-stream clear lands: {:?}", rep);
+        assert_eq!(rep.refused, 0, "the guest pair translates: {:?}", rep);
+        assert!(!texels.is_empty(), "the device readback must have run");
+        let (er, _eg, eb, ea) = super::super::solid_pair::SOLID_COLOUR;
+        for (i, px) in texels.iter().enumerate() {
+            assert_eq!(
+                [px[0], px[2], px[3]],
+                [er, eb, ea],
+                "texel {i}: the SECOND draw must repaint over the white clear: {px:?}"
+            );
+        }
+    }
+
+    /// Answer2 mutation rule, part 2 (the negative direction): the same
+    /// stream WITHOUT the final draw must read white â€” proving the clear
+    /// is in-stream and the test above actually discriminates order.
+    /// If clear-collapsing returned, both frames would agree and the
+    /// pair of assertions could not both hold.
+    #[test]
+    fn a_clear_between_draws_is_not_collapsed() {
+        let Some(runtime) = Runtime::get() else { return };
+        if super::super::device::too_starved_to_submit() {
+            return;
+        }
+        let _ = runtime;
+        let (vs, ps) = register_purple_pair();
+        set_present_format(vk::Format::R8G8B8A8_UNORM);
+        assert!(!solid_draw_asked());
+        assert!(!draws_suppressed());
+
+        // Draw, white clear â€” and STOP. Correct: white everywhere.
+        let mut stream = ordered_pair_frame(vs, ps);
+        stream.pop(); // drop the second draw
+        let (rep, texels) = execute_and_readback(&stream);
+        assert_eq!(rep.drawn, 1, "{:?}", rep);
+        assert_eq!(rep.clears_replayed, 1, "{:?}", rep);
+        assert!(!texels.is_empty());
+        for (i, px) in texels.iter().enumerate() {
+            assert_eq!(
+                *px,
+                [255, 255, 255, 255],
+                "texel {i}: the in-stream white clear must erase the first draw: {px:?}"
+            );
+        }
+    }
+
     #[test]
     fn typed_root_records_dump_their_payloads() {
         let cases: Vec<(Record, &str)> = vec![

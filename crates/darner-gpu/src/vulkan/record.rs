@@ -311,6 +311,49 @@ pub(crate) fn set_scissor(
     unsafe { runtime.device().cmd_set_scissor(cmd, 0, &scissor) };
 }
 
+/// Clears the bound colour attachment inside an open pass
+/// (`ClearRenderTargetView` replayed *in stream order*).
+///
+/// Inside dynamic rendering a clear is `vkCmdClearAttachments` on the
+/// colour attachment the pass is rendering into. The pass opened with a
+/// `CLEAR` fill (the caller's colour choice); the guest's in-stream
+/// clears then land where the guest issued them, between draws, via
+/// this call — never collapsed to a single last clear. The whole
+/// attachment is cleared (the guest cleared the whole target).
+pub(crate) fn clear_colour_attachment(
+    runtime: &Runtime,
+    cmd: vk::CommandBuffer,
+    colour: [f32; 4],
+    extent: vk::Extent2D,
+) {
+    // SAFETY: `cmd` is recording inside a pass whose colour attachment 0
+    // is in COLOR_ATTACHMENT_OPTIMAL (the caller opened it that way, as
+    // `draw_clear_frame` does), so clearing attachment 0 is defined. The
+    // rect covers the whole attachment: `rectCount` must be at least 1
+    // (an empty rect list is a no-op — caught by the replay mutation
+    // test, which read orange where white was expected).
+    unsafe {
+        runtime.device().cmd_clear_attachments(
+            cmd,
+            &[vk::ClearAttachment {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                color_attachment: 0,
+                clear_value: vk::ClearValue {
+                    color: vk::ClearColorValue { float32: colour },
+                },
+            }],
+            &[vk::ClearRect {
+                rect: vk::Rect2D {
+                    offset: vk::Offset2D { x: 0, y: 0 },
+                    extent,
+                },
+                base_array_layer: 0,
+                layer_count: 1,
+            }],
+        )
+    };
+}
+
 /// Sets the blend constants (`OMSetBlendFactor`).
 pub(crate) fn set_blend_constants(runtime: &Runtime, cmd: vk::CommandBuffer, factor: [f32; 4]) {
     // SAFETY: `cmd` is recording and the pipeline declared blend constants

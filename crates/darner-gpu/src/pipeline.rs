@@ -675,6 +675,51 @@ fn translation_error(shader: &Shader) -> String {
     }
 }
 
+/// Test seam: enter a shader with an already-translated
+/// [`darner_shader::emit::HostShader`] into the table, so unit tests can
+/// exercise the prefix lookup and the replay consumer's guest path
+/// without a real `shaders.rpf` preload. The translation cell is
+/// pre-set, exactly as a lookup-after-translation leaves it; on a
+/// repeated insert the existing entry wins (the table only grows).
+/// The `Translated` is built here, not by the caller: its `plan` cell
+/// is private to this module.
+#[cfg(all(feature = "vulkan", test))]
+pub(crate) fn insert_test_translation(
+    stage: &'static str,
+    hash: String,
+    host: darner_shader::emit::HostShader,
+) -> Arc<Shader> {
+    let t = Translated {
+        host,
+        used: Vec::new(),
+        stores: false,
+        stores_by_address: false,
+        stores_images: false,
+        threads: None,
+        replaced: false,
+        plan: OnceLock::new(),
+    };
+    let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
+    let map = shaders.get_or_insert_with(HashMap::new);
+    // Per-hash key (the real table keys on the full BLAKE3 of the
+    // container; the prefix scan itself reads `Shader::hash`). A
+    // constant key would collide the second test shader into the first.
+    let key = *blake3::hash(hash.as_bytes()).as_bytes();
+    map.entry(key)
+        .or_insert_with(|| {
+            let cell = OnceLock::new();
+            let _ = cell.set(Some(t));
+            Arc::new(Shader {
+                stage,
+                hash,
+                container: Vec::new(),
+                translated: cell,
+                quad: OnceLock::new(),
+            })
+        })
+        .clone()
+}
+
 /// A `&Translated` that outlives the table lock: the `Shader` is held by
 /// `Arc` in a table entry that is never removed (the table only grows —
 /// see [`shader`]), so the reference is stable for the process. The
