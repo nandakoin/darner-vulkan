@@ -728,6 +728,7 @@ mod tests {
     /// different layout from one that uses three.
     #[test]
     fn an_empty_layout_comes_up() {
+        let _device_guard = super::super::device::device_test_guard();
         let Some(runtime) = Runtime::get() else {
             return;
         };
@@ -744,6 +745,7 @@ mod tests {
     /// a buffer past it. This is the decision that shapes every draw.
     #[test]
     fn root_constants_choose_push_or_buffer() {
+        let _device_guard = super::super::device::device_test_guard();
         let Some(runtime) = Runtime::get() else {
             return;
         };
@@ -777,6 +779,7 @@ mod tests {
     /// buffers (root SRVs 252/253/255) land on the SRV binding range.
     #[test]
     fn root_kinds_do_not_collide() {
+        let _device_guard = super::super::device::device_test_guard();
         let Some(runtime) = Runtime::get() else {
             return;
         };
@@ -821,6 +824,7 @@ mod tests {
     /// be reachable, and the arithmetic below pins the separation.
     #[test]
     fn a_texture_uav_is_a_storage_image_and_a_buffer_uav_is_not() {
+        let _device_guard = super::super::device::device_test_guard();
         let Some(runtime) = Runtime::get() else {
             return;
         };
@@ -858,6 +862,7 @@ mod tests {
     /// It needs no GPU, so it holds even on a starved machine.
     #[test]
     fn the_binding_numbers_are_the_contract_the_emitter_writes() {
+        let _device_guard = super::super::device::device_test_guard();
         assert_eq!(SET_SAMPLERS, 0, "set 0 is the immediate samplers");
         assert_eq!(SET_ROOTS, 1, "set 1 is the root descriptors");
         assert_eq!(SET_HEAPS, 2, "set 2 is the bindless heaps");
@@ -891,6 +896,7 @@ mod tests {
     /// A pool hands out the three sets and takes them back.
     #[test]
     fn a_pool_allocates_and_frees_sets() {
+        let _device_guard = super::super::device::device_test_guard();
         let Some(runtime) = Runtime::get() else {
             return;
         };
@@ -933,6 +939,7 @@ mod tests {
     /// its author also wrote a test agreeing with it.
     #[test]
     fn the_heap_bindings_use_only_bits_vulkan_defines() {
+        let _device_guard = super::super::device::device_test_guard();
         let sparse = vk::DescriptorBindingFlags::PARTIALLY_BOUND
             | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND;
         // Every bit Vulkan defines for this type, from the specification's
@@ -972,6 +979,7 @@ mod tests {
     /// this, only layouts and pools were made.
     #[test]
     fn descriptors_can_be_written_into_a_set() {
+        let _device_guard = super::super::device::device_test_guard();
         let Some(runtime) = Runtime::get() else {
             return;
         };
@@ -1051,6 +1059,7 @@ mod tests {
     /// descriptor is well-formed.
     #[test]
     fn the_image_heap_takes_a_sampled_image() {
+        let _device_guard = super::super::device::device_test_guard();
         let Some(runtime) = Runtime::get() else {
             return;
         };
@@ -1132,6 +1141,7 @@ mod tests {
     /// typed UAVs is well-formed.
     #[test]
     fn the_storage_image_heap_takes_a_storage_image() {
+        let _device_guard = super::super::device::device_test_guard();
         let Some(runtime) = Runtime::get() else {
             return;
         };

@@ -424,6 +424,7 @@ mod tests {
     /// comes up, which is the smallest graphics pipeline the port needs.
     #[test]
     fn a_pipeline_can_be_built() {
+        let _device_guard = super::super::device::device_test_guard();
         let Some(runtime) = Runtime::get() else {
             return;
         };
@@ -483,6 +484,7 @@ mod tests {
     /// would leave the image blue, so a red centre proves the draw ran.
     #[test]
     fn a_draw_writes_red_pixels() {
+        let _device_guard = super::super::device::device_test_guard();
         let Some(runtime) = Runtime::get() else {
             return;
         };
@@ -744,6 +746,7 @@ mod tests {
     /// and checks the opcodes it uses are the ones the table assigns.
     #[test]
     fn the_emitter_agrees_with_this_opcode_table() {
+        let _device_guard = super::super::device::device_test_guard();
         let bytes = darner_shader::emit::spirv::empty_compute([1, 1, 1]);
         let words = spirv_words(&bytes).expect("the emitter's output is whole words");
         let mut index = 5;
@@ -778,6 +781,7 @@ mod tests {
     /// pipeline is built from SPIR-V that is correct, not merely tolerated.
     #[test]
     fn the_hand_built_modules_are_well_formed_spirv() {
+        let _device_guard = super::super::device::device_test_guard();
         for (name, words) in [
             ("vertex", minimal_vert()),
             ("fragment", minimal_frag()),
@@ -876,6 +880,7 @@ mod tests {
     /// Runs with no GPU, so it is proof even on a starved machine.
     #[test]
     fn emitter_bytes_become_valid_spirv_words() {
+        let _device_guard = super::super::device::device_test_guard();
         let bytes = darner_shader::emit::spirv::empty_compute([1, 1, 1]);
         let words = spirv_words(&bytes).expect("the emitter's output is whole words with the magic");
         assert_eq!(words[0], 0x0723_0203, "magic survives the byte-to-word bridge");

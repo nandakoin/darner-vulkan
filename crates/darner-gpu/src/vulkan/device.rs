@@ -234,6 +234,28 @@ pub(crate) struct Runtime {
 /// so that a start that fails says why instead of panicking.
 static RUNTIME: OnceLock<Option<Runtime>> = OnceLock::new();
 
+/// Serialises tests that touch the one process-global device (test
+/// builds only). The harness runs tests on parallel threads; two
+/// device tests creating pipelines/pools and submitting concurrently
+/// interfere through the shared device (measured: parallel suite
+/// hangs at high VRAM, 17 failures at low VRAM, while every named
+/// test passes serially — Qwen4 teardown isolation, `133187a`
+/// follow-up). Same pattern as `guest_cmds`' module-local `TEST_LOCK`,
+/// one level up because the shared resource here is cross-module.
+/// Taken as the first line of every device-touching test:
+/// `let _device_guard = super::super::device::device_test_guard();`
+/// (depth varies by module; adjust the path, never the lock).
+/// Production code never sees it (`cfg(test)`).
+#[cfg(test)]
+static DEVICE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Takes [`DEVICE_TEST_LOCK`] (poison-recovering, like the other test
+/// locks in this crate). Hold for the whole test body.
+#[cfg(test)]
+pub(crate) fn device_test_guard() -> std::sync::MutexGuard<'static, ()> {
+    DEVICE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 impl Runtime {
     /// The process's Vulkan runtime, made on first call. `None` only when the
     /// start already reported why it could not be made.

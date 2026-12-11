@@ -1,7 +1,7 @@
-//! The SPIR-V the shader sink writes, put in front of the real driver.
+﻿//! The SPIR-V the shader sink writes, put in front of the real driver.
 //!
 //! `darner-shader`'s `emit::spirv` writes SPIR-V words and checks them in
-//! `darner-shader`'s own tests — the header, the word counts, the structured
+//! `darner-shader`'s own tests â€” the header, the word counts, the structured
 //! flow. Those tests prove the *encoding* is well-formed. They cannot prove the
 //! module is one Vulkan accepts, because the real validator is the driver's
 //! pipeline compiler.
@@ -9,7 +9,7 @@
 //! So this file hands the bytes to the RTX 5070 Ti: `vkCreateShaderModule`
 //! parses the module (and rejects a malformed one), and
 //! `vkCreateComputePipelines` compiles it (and rejects one that parses but is
-//! invalid — a bad entry point, an unstructured branch, a type error). A
+//! invalid â€” a bad entry point, an unstructured branch, a type error). A
 //! pipeline that comes back is the same guarantee `spirv-val` gives, from the
 //! code that will actually run it.
 //!
@@ -26,6 +26,7 @@ use ash::vk;
 /// blocks, the writer encoded them, and the driver accepted the result.
 #[test]
 fn empty_compute_pipeline_compiles() {
+    let _device_guard = crate::vulkan::device::device_test_guard();
     let Some(runtime) = Runtime::get() else {
         eprintln!("vulkan: no device on this machine, skipping");
         return;
@@ -100,6 +101,7 @@ fn runtime_name(runtime: &Runtime) -> String {
 
 #[test]
 fn uav_declare_pipeline_compiles() {
+    let _device_guard = crate::vulkan::device::device_test_guard();
     let Some(runtime) = Runtime::get() else {
         eprintln!("vulkan: no device on this machine, skipping");
         return;
@@ -163,6 +165,7 @@ fn uav_declare_pipeline_compiles() {
 /// the shader's declared set, and a real dispatch.
 #[test]
 fn uav_write_dispatches_and_reads_back() {
+    let _device_guard = crate::vulkan::device::device_test_guard();
     let Some(runtime) = Runtime::get() else {
         eprintln!("vulkan: no device on this machine, skipping");
         return;
@@ -351,6 +354,7 @@ fn uav_write_dispatches_and_reads_back() {
 /// wrong, the readback would be 0 or garbage.
 #[test]
 fn user_data_dispatches_and_reads_back() {
+    let _device_guard = crate::vulkan::device::device_test_guard();
     let Some(runtime) = Runtime::get() else {
         eprintln!("vulkan: no device on this machine, skipping");
         return;
@@ -539,6 +543,7 @@ fn user_data_dispatches_and_reads_back() {
 /// (access chain, `OpLoad`, bitcast, composite) matches what the store expects.
 #[test]
 fn root_srv_copy_dispatches_and_reads_back() {
+    let _device_guard = crate::vulkan::device::device_test_guard();
     let Some(runtime) = Runtime::get() else {
         eprintln!("vulkan: no device on this machine, skipping");
         return;
@@ -741,6 +746,7 @@ fn root_srv_copy_dispatches_and_reads_back() {
 /// and that set 1 binding 0 does not collide with the SRV/UAV bases.
 #[test]
 fn root_cbv_copy_dispatches_and_reads_back() {
+    let _device_guard = crate::vulkan::device::device_test_guard();
     let Some(runtime) = Runtime::get() else {
         eprintln!("vulkan: no device on this machine, skipping");
         return;
@@ -943,6 +949,7 @@ fn root_cbv_copy_dispatches_and_reads_back() {
 /// result lands in memory.
 #[test]
 fn atomic_add_dispatches_and_reads_back() {
+    let _device_guard = crate::vulkan::device::device_test_guard();
     let Some(runtime) = Runtime::get() else {
         eprintln!("vulkan: no device on this machine, skipping");
         return;
@@ -1120,6 +1127,7 @@ fn atomic_add_dispatches_and_reads_back() {
 /// unequal, both Relaxed): the exchange fires only when the comparison holds.
 #[test]
 fn atomic_compare_exchange_dispatches_and_reads_back() {
+    let _device_guard = crate::vulkan::device::device_test_guard();
     let Some(runtime) = Runtime::get() else {
         eprintln!("vulkan: no device on this machine, skipping");
         return;
@@ -1300,16 +1308,17 @@ fn atomic_compare_exchange_dispatches_and_reads_back() {
 }
 
 /// The texture path: a shader samples a 2D texture through the descriptor
-/// heap (`createHandleFromHeap` → an access chain into the sampled-image heap)
+/// heap (`createHandleFromHeap` â†’ an access chain into the sampled-image heap)
 /// and writes the red channel to a root UAV.
 ///
-/// The host uploads a 1×1 texture of a known colour, binds it as a bare
+/// The host uploads a 1Ã—1 texture of a known colour, binds it as a bare
 /// `SAMPLED_IMAGE` at set 2 binding 2 (the image heap) with the sampler in
 /// the separate sampler heap at binding 1, dispatches one
 /// thread, and reads the UAV back. The readback proves `sample.f32` lowered to
 /// `OpImageSampleExplicitLod` and that the texel reached the UAV.
 #[test]
 fn sample_texture_dispatches_and_reads_back() {
+    let _device_guard = crate::vulkan::device::device_test_guard();
     let Some(runtime) = Runtime::get() else {
         eprintln!("vulkan: no device on this machine, skipping");
         return;
@@ -1622,6 +1631,7 @@ fn sample_texture_dispatches_and_reads_back() {
 /// a fixture that indexes by the id, which the to-do list records.
 #[test]
 fn thread_ids_dispatch_and_reach_the_device() {
+    let _device_guard = crate::vulkan::device::device_test_guard();
     let Some(runtime) = Runtime::get() else {
         eprintln!("vulkan: no device on this machine, skipping");
         return;
@@ -1828,8 +1838,8 @@ fn thread_ids_dispatch_and_reach_the_device() {
     println!("thread ids: the built-ins reached the device and produced a thread coordinate");
 }
 
-/// The `textureStore` shader — a typed texture UAV with format `Unknown` and
-/// the `StorageImageWriteWithoutFormat` capability — is accepted by the
+/// The `textureStore` shader â€” a typed texture UAV with format `Unknown` and
+/// the `StorageImageWriteWithoutFormat` capability â€” is accepted by the
 /// driver.
 ///
 /// This closes a claim that had no evidence behind it. `869ab9f` enabled
@@ -1851,6 +1861,7 @@ fn thread_ids_dispatch_and_reach_the_device() {
 /// (`3072`), which is the binding `869ab9f` made the host actually build.
 #[test]
 fn the_texture_store_shader_compiles_into_a_pipeline() {
+    let _device_guard = crate::vulkan::device::device_test_guard();
     let Some(runtime) = Runtime::get() else {
         eprintln!("vulkan: no device on this machine, skipping");
         return;

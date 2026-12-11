@@ -267,6 +267,7 @@ mod tests {
 
     #[test]
     fn the_pair_walks_as_words() {
+        let _device_guard = super::super::device::device_test_guard();
         check_structure(SOLID_VERT, "SOLID_VERT");
         check_structure(SOLID_FRAG, "SOLID_FRAG");
         // The entry-point names are "main" in both: the bytes m-a-i-n-NUL
@@ -288,6 +289,7 @@ mod tests {
     /// are wrong too, and no GPU is needed to see it.
     #[test]
     fn the_triangle_formula_covers_the_ndc_square() {
+        let _device_guard = super::super::device::device_test_guard();
         let pos = |v: f32| -> (f32, f32) {
             let x = -1.0 + 8.0 * v - 4.0 * v * v;
             let y = -1.0 + 2.0 * v * v - 2.0 * v;
@@ -324,6 +326,7 @@ mod tests {
     /// a pixel the draw missed.
     #[test]
     fn the_solid_pair_draws_and_reads_back() {
+        let _device_guard = super::super::device::device_test_guard();
         let Some(runtime) = super::super::device::Runtime::get() else {
             return;
         };

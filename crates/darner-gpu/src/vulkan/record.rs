@@ -1109,6 +1109,7 @@ mod tests {
     /// *bound* (before, it was only allocated and written).
     #[test]
     fn a_command_buffer_accepts_binds_and_a_push() {
+        let _device_guard = super::super::device::device_test_guard();
         let Some(runtime) = Runtime::get() else {
             return;
         };
@@ -1172,6 +1173,7 @@ mod tests {
     /// frame's draw, proven to be accepted by the driver.
     #[test]
     fn a_colour_pass_records_a_draw() {
+        let _device_guard = super::super::device::device_test_guard();
         let Some(runtime) = Runtime::get() else {
             return;
         };
@@ -1341,6 +1343,7 @@ mod tests {
     /// which is the shader emitter's job, not a hand-built literal here.
     #[test]
     fn a_clear_reads_back_through_the_frame_path() {
+        let _device_guard = super::super::device::device_test_guard();
         let Some(runtime) = Runtime::get() else {
             return;
         };
@@ -1596,6 +1599,7 @@ mod tests {
     /// headless test cannot make).
     #[test]
     fn draw_clear_frame_clears_and_leaves_a_readable_image() {
+        let _device_guard = super::super::device::device_test_guard();
         let Some(runtime) = Runtime::get() else {
             return;
         };
@@ -1756,6 +1760,7 @@ mod tests {
     /// the 8Ã—8 target untouched, and a broken barrier would leave it black.
     #[test]
     fn a_blit_puts_the_frame_on_the_target_at_a_different_size() {
+        let _device_guard = super::super::device::device_test_guard();
         let Some(runtime) = Runtime::get() else {
             return;
         };
@@ -1976,6 +1981,7 @@ mod tests {
     /// restated. No GPU needed.
     #[test]
     fn the_indirect_strides_are_the_vulkan_command_structs() {
+        let _device_guard = super::super::device::device_test_guard();
         assert_eq!(
             DRAW_INDIRECT_STRIDE as usize,
             std::mem::size_of::<vk::DrawIndirectCommand>(),

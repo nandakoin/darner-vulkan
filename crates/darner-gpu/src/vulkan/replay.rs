@@ -1524,6 +1524,7 @@ mod tests {
 
     #[test]
     fn a_complete_state_makes_draws_resolvable() {
+        let _device_guard = super::super::device::device_test_guard();
         let stream = menu_like_frame();
         let rep = walk(321, &stream);
         assert_eq!(rep.draws, 2);
@@ -1538,6 +1539,7 @@ mod tests {
 
     #[test]
     fn a_draw_without_a_pipeline_is_blocked_and_attributed_to_none() {
+        let _device_guard = super::super::device::device_test_guard();
         let stream = vec![
             Record::SetRenderTargets {
                 rtvs: vec![0x1000],
@@ -1561,6 +1563,7 @@ mod tests {
 
     #[test]
     fn a_blocked_draw_is_attributed_to_its_pipeline_hash() {
+        let _device_guard = super::super::device::device_test_guard();
         // Claude's proof 4: "if any draw was skipped, list which pipeline
         // hashes." The key must be the same joined form frame counts use.
         let stream = vec![
@@ -1588,6 +1591,7 @@ mod tests {
 
     #[test]
     fn an_indexed_draw_without_an_index_buffer_is_blocked() {
+        let _device_guard = super::super::device::device_test_guard();
         let stream = vec![
             Record::SetPipeline {
                 shaders: vec![("vs", "aaa".into())],
@@ -1614,6 +1618,7 @@ mod tests {
 
     #[test]
     fn a_non_indexed_draw_without_a_vertex_buffer_is_allowed() {
+        let _device_guard = super::super::device::device_test_guard();
         // Claude's 0860: the loading draw may need no VB/IB â€” it reads
         // through a heap. The walker must not block it, but must count it
         // apart so the dump shows the path taken.
@@ -1640,6 +1645,7 @@ mod tests {
 
     #[test]
     fn a_draw_without_render_targets_is_blocked() {
+        let _device_guard = super::super::device::device_test_guard();
         let stream = vec![
             Record::SetPipeline {
                 shaders: vec![("vs", "aaa".into())],
@@ -1661,6 +1667,7 @@ mod tests {
 
     #[test]
     fn a_dispatch_without_a_pipeline_is_blocked() {
+        let _device_guard = super::super::device::device_test_guard();
         let stream = vec![Record::Dispatch { x: 1, y: 1, z: 1 }];
         let rep = walk(4, &stream);
         assert_eq!(rep.dispatches, 1);
@@ -1669,6 +1676,7 @@ mod tests {
 
     #[test]
     fn blocked_draws_aggregate_per_pipeline_and_reason() {
+        let _device_guard = super::super::device::device_test_guard();
         let mut stream = vec![Record::SetRenderTargets {
             rtvs: vec![0x1000],
             dsv: 0,
@@ -1688,6 +1696,7 @@ mod tests {
 
     #[test]
     fn vertex_buffer_slots_track_their_start_offset() {
+        let _device_guard = super::super::device::device_test_guard();
         let stream = vec![
             Record::SetVertexBuffers {
                 start: 2,
@@ -1724,6 +1733,7 @@ mod tests {
 
     #[test]
     fn the_dump_line_for_every_variant_formats() {
+        let _device_guard = super::super::device::device_test_guard();
         // Every variant formats without panicking, and the untyped one
         // says so â€” the dump's whole point.
         let all = vec![
@@ -2111,6 +2121,7 @@ mod tests {
     /// draw 1, no draw 2) â€” asserted orange, so the cap cannot return.
     #[test]
     fn a_later_draw_is_recorded_after_an_in_stream_clear() {
+        let _device_guard = super::super::device::device_test_guard();
         let Some(runtime) = Runtime::get() else { return };
         if super::super::device::too_starved_to_submit() {
             return;
@@ -2145,6 +2156,7 @@ mod tests {
     /// pair of assertions could not both hold.
     #[test]
     fn a_clear_between_draws_is_not_collapsed() {
+        let _device_guard = super::super::device::device_test_guard();
         let Some(runtime) = Runtime::get() else { return };
         if super::super::device::too_starved_to_submit() {
             return;
@@ -2173,6 +2185,7 @@ mod tests {
 
     #[test]
     fn typed_root_records_dump_their_payloads() {
+        let _device_guard = super::super::device::device_test_guard();
         let cases: Vec<(Record, &str)> = vec![
             (
                 Record::SetDescriptorHeaps { heaps: vec![0x101, 0x202] },
