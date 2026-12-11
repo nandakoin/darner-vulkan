@@ -1552,7 +1552,24 @@ fn record_draw(
             }
             // Root-table shadow writes (B3 stage 2): guest heap records
             // at the bound table handle -> View -> buffer range -> set 1.
-            // Sampler/texture ranges count unwritten (stage 3).
+            // Sampler/texture ranges count unwritten (stage 3). Writes
+            // whose computed binding the layout never declared are
+            // skipped by name-count (binding formula pending DS2
+            // adjudication: measured writes at 1026/1027 vs shader-read
+            // 1276/1277 at 8313601 — dstBinding errors, no silent hits).
+            let declared_bindings: std::collections::HashSet<u32> = roots
+                .cbvs
+                .iter()
+                .map(|s| *s as u32)
+                .chain(roots.srvs.iter().map(|s| super::descriptor::ROOT_SRV_BASE + *s as u32))
+                .chain(roots.uavs.iter().map(|s| super::descriptor::ROOT_UAV_BASE + *s as u32))
+                .chain(
+                    roots
+                        .uav_images
+                        .iter()
+                        .map(|s| super::descriptor::ROOT_UAV_IMAGE_BASE + *s as u32),
+                )
+                .collect();
             for (slot, ranges) in &tables {
                 let bound = state
                     .root_tables
@@ -1586,6 +1603,9 @@ fn record_draw(
                         let Some(binding) = table_binding(tb.kind, tb.first, i) else {
                             continue;
                         };
+                        if !declared_bindings.contains(&binding) {
+                            continue;
+                        }
                         super::descriptor::write_buffer(
                             runtime,
                             sets[1],
