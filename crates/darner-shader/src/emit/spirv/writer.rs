@@ -119,6 +119,8 @@ mod op {
     pub const TYPE_VECTOR: u32 = 23;
     /// `OpCompositeExtract`.
     pub const COMPOSITE_EXTRACT: u32 = 81;
+    /// `OpCompositeInsert` (assembler-derived).
+    pub const COMPOSITE_INSERT: u32 = 82;
     /// `OpImage`: the image inside a sampled image.
     pub const IMAGE: u32 = 100;
     /// `OpImageSampleExplicitLod`: a sample at an explicit level. A compute
@@ -348,6 +350,9 @@ const CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT: u32 = 56;
 /// `Sampled1D`: required by a `Dim=1D` sampled image (`OpTypeImage`
 /// operand 3). Assembler-derived.
 const CAP_SAMPLED_1D: u32 = 43;
+/// `SampleRateShading`: required by a `Sample`-decorated fragment input
+/// (assembler-derived).
+const CAP_SAMPLE_RATE_SHADING: u32 = 35;
 /// The `GroupOperation` operand value `Reduce` (0): a wave-wide reduction.
 const GROUP_OPERATION_REDUCE: u32 = 0;
 /// The `GroupOperation` operand value `ExclusiveScan` (2): a wave-wide prefix
@@ -390,6 +395,12 @@ mod dec {
     // Stream <col>`). Verified against SPIRV-Headers `spirv.hpp`
     // (`DecorationComponent = 31`, `DecorationStream = 29`).
     pub const COMPONENT: u32 = 31;
+    // Interpolation decorations, assembler-derived (`spirv.hpp`):
+    // `NoPerspective` 13, `Flat` 14, `Centroid` 16, `Sample` 17.
+    pub const NO_PERSPECTIVE: u32 = 13;
+    pub const FLAT: u32 = 14;
+    pub const CENTROID: u32 = 16;
+    pub const SAMPLE: u32 = 17;
 }
 
 // Storage classes.
@@ -526,10 +537,17 @@ pub(crate) enum Stage {
 ///
 /// `flow` must come from [`super::structure::structure`] over the same program
 /// the module was built from. A `flow` with a refusal is reported, not ignored.
+///
+/// `inputs`/`outputs` are the stage signature the `loadInput`/`storeOutput`
+/// calls index into (the lowering's `Parts`): `loadInput`'s first operand is
+/// the **element index**, not a location, so the writer resolves each element
+/// to its register row, system-value built-in, and interpolation here.
 pub(crate) fn write(
     module: &crate::emit::bitcode::View<'_>,
     flow: &Flow,
     stage: Stage,
+    inputs: &[crate::emit::container::SigElement],
+    outputs: &[crate::emit::container::SigElement],
 ) -> Result<Vec<u8>, Unwritable> {
     if let Some(refusal) = &flow.refused {
         return Err(Unwritable::Unstructured(refusal.clone()));
@@ -777,26 +795,34 @@ pub(crate) fn write(
     }
 
     // Pre-scan `loadInput.*` and `storeOutput.*` calls to discover which
-    // `(row, col)` pairs the shader uses and what scalar types they need.
-    // Each unique pair becomes an `OpVariable` in `Input` (for loads) or
-    // `Output` (for stores) storage class, decorated with `Location row` and
-    // `Component col`. The variable type is the scalar type from the
-    // instruction's result type (for loadInput) or the value's type (for
-    // storeOutput). Multiple calls to the same (row, col) share one variable.
+    // signature rows the shader uses.
     //
-    // `loadInput` args: [opcode, row(i32), 0, col(i8), undef]
-    // `storeOutput` args: [opcode, row(i32), 0, col(i8), value]
-    // `ops = &args[1..]` in emit_intrinsic, so ops[0]=row, ops[2]=col.
-    // Here we read from the raw `args` slice: args[1]=row, args[3]=col.
+    // Module args are `[opcode, element, rowindex, col, value]` (the lowering's
+    // `load_any_input` / store arm; `Shader::op` prepends the opcode). The
+    // first operand is the **element index** into the stage signature, NOT a
+    // location -- reading it as one was the bug DS1's audit found: elements
+    // out of row order got wrong Locations. The second operand is the row
+    // index *within* a multi-row element.
     //
-    // The scalar type: for `loadInput`, the instruction's result type; for
-    // `storeOutput`, the value operand's type (args[4]). Both are module
-    // types — f32, i32, or i1. We use the instruction's type for loadInput
-    // (it's the result), and the 5th arg's type for storeOutput.
+    // Resolution (per DS1 0610 + Claude 0640):
+    // - `Location` = `SigElement.row + rowindex`, one variable per row
+    //   (multi-row elements split). `Component` = col.
+    // - System-value kinds become `BuiltIn` (see `builtin_for`): VertexId,
+    //   InstanceId, Position (VS-out/PS-in), PrimitiveId, FrontFace, Depth.
+    //   SV_Target (kind 16) stays a `Location`.
+    // - Fragment inputs: integer/bool components are `Flat`; interp 1
+    //   (constant) -> `Flat`, 3/5 (centroid) -> `Centroid`, 6/7 (sample) ->
+    //   `Sample`. Interp 2/4 (center, perspective vs linear) has no SPIR-V
+    //   form the signature can tell apart -- refused, not guessed.
+    //
+    // The variable's scalar type comes from the element (`SigElement.comp`),
+    // not the instruction: the instruction reads one component of what may be
+    // a wider variable (see the variable emission below).
     struct IoVar {
-        row: u32,
+        /// Resolved key: (element index, row within element, component).
+        elem: u32,
+        rowidx: u32,
         col: u32,
-        scalar_ty: Ty,
     }
     let mut input_vars: Vec<IoVar> = Vec::new();
     let mut output_vars: Vec<IoVar> = Vec::new();
@@ -814,26 +840,36 @@ pub(crate) fn write(
         if let crate::emit::bitcode::Op::Call(f, args) = &inst.op {
             let name = super::intrinsics::short_name(super::intrinsics::call_name(module, *f));
             if name.starts_with("loadInput") {
-                let row = const_int(args.get(1).copied().unwrap_or(V::Const(0))).unwrap_or(0) as u32;
+                let elem = const_int(args.get(1).copied().unwrap_or(V::Const(0))).unwrap_or(0) as u32;
+                let rowidx = const_int(args.get(2).copied().unwrap_or(V::Const(0))).unwrap_or(0) as u32;
                 let col = const_int(args.get(3).copied().unwrap_or(V::Const(0))).unwrap_or(0) as u32;
-                let iv = IoVar { row, col, scalar_ty: inst.ty };
-                if !input_vars.iter().any(|v| v.row == row && v.col == col) {
+                if inputs.get(elem as usize).is_none() {
+                    return Err(Unwritable::Unsupported(
+                        "a loadInput naming an element the signature lacks",
+                    ));
+                }
+                let iv = IoVar { elem, rowidx, col };
+                if !input_vars
+                    .iter()
+                    .any(|v| v.elem == elem && v.rowidx == rowidx && v.col == col)
+                {
                     input_vars.push(iv);
                 }
             }
             if name.starts_with("storeOutput") {
-                let row = const_int(args.get(1).copied().unwrap_or(V::Const(0))).unwrap_or(0) as u32;
+                let elem = const_int(args.get(1).copied().unwrap_or(V::Const(0))).unwrap_or(0) as u32;
+                let rowidx = const_int(args.get(2).copied().unwrap_or(V::Const(0))).unwrap_or(0) as u32;
                 let col = const_int(args.get(3).copied().unwrap_or(V::Const(0))).unwrap_or(0) as u32;
-                // The value is args[4]; its type determines the scalar type.
-                let val_ty = args.get(4)
-                    .and_then(|v| match v {
-                        V::Inst(i) => Some(module.insts[*i as usize].ty),
-                        V::Const(i) => Some(module.consts[*i as usize].0),
-                        _ => Some(inst.ty),
-                    })
-                    .unwrap_or(inst.ty);
-                let iv = IoVar { row, col, scalar_ty: val_ty };
-                if !output_vars.iter().any(|v| v.row == row && v.col == col) {
+                if outputs.get(elem as usize).is_none() {
+                    return Err(Unwritable::Unsupported(
+                        "a storeOutput naming an element the signature lacks",
+                    ));
+                }
+                let iv = IoVar { elem, rowidx, col };
+                if !output_vars
+                    .iter()
+                    .any(|v| v.elem == elem && v.rowidx == rowidx && v.col == col)
+                {
                     output_vars.push(iv);
                 }
             }
@@ -986,6 +1022,14 @@ pub(crate) fn write(
     // module ("Operand 3 of TypeImage requires ... Sampled1D").
     if image_dims.iter().any(|&(dim, _)| dim == 0) {
         w.inst(op::CAPABILITY, &[CAP_SAMPLED_1D]);
+    }
+    // A sample-rate fragment input needs `SampleRateShading`.
+    if stage == Stage::Fragment
+        && inputs
+            .iter()
+            .any(|el| matches!(interp_decoration(el, stage), Ok(Some(d)) if d == dec::SAMPLE))
+    {
+        w.inst(op::CAPABILITY, &[CAP_SAMPLE_RATE_SHADING]);
     }
     // A descriptor-heap access chain is decorated `NonUniform` (see the
     // decoration block below), and that decoration requires this capability.
@@ -1800,40 +1844,93 @@ pub(crate) fn write(
         }
     }
 
-    // Input/output variables for `loadInput`/`storeOutput`. Each unique
-    // `(row, col)` pair gets its own `OpVariable` in `Input` or `Output`
-    // storage class, decorated with `Location row` and `Component col`.
-    // The scalar type comes from the instruction's result type (loadInput) or
-    // the value operand's type (storeOutput). A 1-bit integer (i1) is emitted
-    // as `OpTypeBool` per SPIR-V rules (see the type emission loop above).
+    // Input/output variables for `loadInput`/`storeOutput`. One variable per
+    // (element, rowindex, col) the pre-scan found, typed by the element:
+    // `comp` 9 -> f32, 4/5 -> i32 (u32 inputs are i32-typed in the module,
+    // matching the lowering's `loadInput.i32`); width `cols`. A `col != 0`
+    // read still declares the whole element row and extracts at the load
+    // site, so the host's vertex binding sees the element once.
     //
     // The variable ids were allocated before the entry point (so the
     // interface could name them); the types, pointers, variables, and
     // decorations are declared here, in the type/constant section.
-    let mut input_var_map: Vec<(u32, u32, Id)> = Vec::new();
+    fn io_scalar_ty(
+        res: &Res,
+        type_ids: &[Id],
+        module: &crate::emit::bitcode::View<'_>,
+        el: &crate::emit::container::SigElement,
+    ) -> Result<Id, Unwritable> {
+        use crate::emit::bitcode::TypeDef;
+        // The scalar id for the element's component kind. `comp` 1 (bool) has
+        // no `Res` field of its own until a compare materialises one, so look
+        // the module's `Int(1)` type up directly.
+        Ok(match el.comp {
+            9 => res.f32_ty.ok_or(Unwritable::Intrinsic)?,
+            4 | 5 => res.i32,
+            1 => module
+                .types
+                .iter()
+                .position(|t| matches!(t, TypeDef::Int(1)))
+                .map(|i| type_ids[i])
+                .ok_or(Unwritable::Intrinsic)?,
+            _ => return Err(Unwritable::Intrinsic),
+        })
+    }
+    // One scalar variable per (element, rowindex, col): `Component` is what
+    // distinguishes elements packed into one register row (DS1 0610:
+    // "you already do this ✓"), and a multi-row element gets one variable
+    // per row. The scalar type is the element's component kind.
+    let mut input_var_map: Vec<(u32, u32, u32, Id, Id)> = Vec::new();
     for (iv, &var_id) in input_vars.iter().zip(input_var_ids.iter()) {
-        let scalar_ty_id = type_ids[iv.scalar_ty.0 as usize];
+        let el = &inputs[iv.elem as usize];
+        let ty_id = io_scalar_ty(&res, &type_ids, module, el)?;
         let ptr = ids.take();
-        w.inst(op::TYPE_POINTER, &[ptr, SC_INPUT, scalar_ty_id]);
+        w.inst(op::TYPE_POINTER, &[ptr, SC_INPUT, ty_id]);
         w.inst(op::VARIABLE, &[ptr, var_id, SC_INPUT]);
-        decos.inst(op::DECORATE, &[var_id, dec::LOCATION, iv.row]);
+        match builtin_for(el, stage, true) {
+            Some(b) => {
+                decos.inst(op::DECORATE, &[var_id, dec::BUILT_IN, b]);
+            }
+            None => {
+                let row = el
+                    .row
+                    .ok_or(Unwritable::Unsupported("an input element with no row"))?
+                    + iv.rowidx;
+                decos.inst(op::DECORATE, &[var_id, dec::LOCATION, row]);
+            }
+        }
         if iv.col != 0 {
             decos.inst(op::DECORATE, &[var_id, dec::COMPONENT, iv.col]);
         }
-        input_var_map.push((iv.row, iv.col, var_id));
+        if let Some(d) = interp_decoration(el, stage)? {
+            decos.inst(op::DECORATE, &[var_id, d]);
+        }
+        input_var_map.push((iv.elem, iv.rowidx, iv.col, var_id, ty_id));
     }
     res.input_vars = input_var_map;
-    let mut output_var_map: Vec<(u32, u32, Id)> = Vec::new();
+    let mut output_var_map: Vec<(u32, u32, u32, Id, Id)> = Vec::new();
     for (iv, &var_id) in output_vars.iter().zip(output_var_ids.iter()) {
-        let scalar_ty_id = type_ids[iv.scalar_ty.0 as usize];
+        let el = &outputs[iv.elem as usize];
+        let ty_id = io_scalar_ty(&res, &type_ids, module, el)?;
         let ptr = ids.take();
-        w.inst(op::TYPE_POINTER, &[ptr, SC_OUTPUT, scalar_ty_id]);
+        w.inst(op::TYPE_POINTER, &[ptr, SC_OUTPUT, ty_id]);
         w.inst(op::VARIABLE, &[ptr, var_id, SC_OUTPUT]);
-        decos.inst(op::DECORATE, &[var_id, dec::LOCATION, iv.row]);
+        match builtin_for(el, stage, false) {
+            Some(b) => {
+                decos.inst(op::DECORATE, &[var_id, dec::BUILT_IN, b]);
+            }
+            None => {
+                let row = el
+                    .row
+                    .ok_or(Unwritable::Unsupported("an output element with no row"))?
+                    + iv.rowidx;
+                decos.inst(op::DECORATE, &[var_id, dec::LOCATION, row]);
+            }
+        }
         if iv.col != 0 {
             decos.inst(op::DECORATE, &[var_id, dec::COMPONENT, iv.col]);
         }
-        output_var_map.push((iv.row, iv.col, var_id));
+        output_var_map.push((iv.elem, iv.rowidx, iv.col, var_id, ty_id));
     }
     res.output_vars = output_var_map;
 
@@ -2331,33 +2428,60 @@ fn emit_intrinsic(
         // The variable was declared in the type section with Location row and
         // Component col; here we emit `OpLoad` from it.
         "loadInput.f32" | "loadInput.i32" | "loadInput.i1" => {
-            let row = super::intrinsics::const_int(module, ops[0])
+            // ops = [element, rowindex, col, undef]. The variable is the
+            // whole (element, row) row: a `col != 0` read extracts from the
+            // loaded vector.
+            let elem = super::intrinsics::const_int(module, ops[0])
+                .ok_or(Unwritable::Intrinsic)? as u32;
+            let rowidx = super::intrinsics::const_int(module, ops[1])
                 .ok_or(Unwritable::Intrinsic)? as u32;
             let col = super::intrinsics::const_int(module, ops[2])
                 .ok_or(Unwritable::Intrinsic)? as u32;
-            let var_id = res.input_vars.iter()
-                .find(|(r, c, _)| *r == row && *c == col)
-                .map(|&(_, _, id)| id)
+            let (var_id, row_ty) = res
+                .input_vars
+                .iter()
+                .find(|(e, r, _, _, _)| *e == elem && *r == rowidx)
+                .map(|&(_, _, _, id, ty)| (id, ty))
                 .ok_or(Unwritable::Intrinsic)?;
-            w.result(op::LOAD, _ty, _id, &[var_id]);
+            if col == 0 && row_ty == _ty {
+                w.result(op::LOAD, _ty, _id, &[var_id]);
+            } else {
+                let whole = ids.take();
+                w.result(op::LOAD, row_ty, whole, &[var_id]);
+                w.result(op::COMPOSITE_EXTRACT, _ty, _id, &[whole, col]);
+            }
             Ok(())
         }
 
         // `storeOutput.f32`/`.i32`/`.i1`: writes one component of a vertex/pixel
-        // output. args = [opcode, row, 0, col, value]; ops = [row, 0, col, value].
-        // The variable was declared with Location row and Component col; here we
-        // emit `OpStore` to it.
+        // output. args = [opcode, element, rowindex, col, value];
+        // ops = [element, rowindex, col, value]. The variable was declared for
+        // the whole (element, row) row; a `col != 0` write loads, inserts,
+        // and stores back so the other components are preserved.
         "storeOutput.f32" | "storeOutput.i32" | "storeOutput.i1" => {
-            let row = super::intrinsics::const_int(module, ops[0])
+            let elem = super::intrinsics::const_int(module, ops[0])
+                .ok_or(Unwritable::Intrinsic)? as u32;
+            let rowidx = super::intrinsics::const_int(module, ops[1])
                 .ok_or(Unwritable::Intrinsic)? as u32;
             let col = super::intrinsics::const_int(module, ops[2])
                 .ok_or(Unwritable::Intrinsic)? as u32;
             let value = ops.get(3).copied().ok_or(Unwritable::Intrinsic)?;
-            let var_id = res.output_vars.iter()
-                .find(|(r, c, _)| *r == row && *c == col)
-                .map(|&(_, _, id)| id)
+            let (var_id, row_ty) = res
+                .output_vars
+                .iter()
+                .find(|(e, r, _, _, _)| *e == elem && *r == rowidx)
+                .map(|&(_, _, _, id, ty)| (id, ty))
                 .ok_or(Unwritable::Intrinsic)?;
-            w.inst(op::STORE, &[var_id, operand(value)]);
+            if col == 0 && row_ty == _ty {
+                w.inst(op::STORE, &[var_id, operand(value)]);
+            } else {
+                // Whole-row variable: insert at `col`, keep the rest.
+                let whole = ids.take();
+                w.result(op::LOAD, row_ty, whole, &[var_id]);
+                let merged = ids.take();
+                w.result(op::COMPOSITE_INSERT, row_ty, merged, &[operand(value), whole, col]);
+                w.inst(op::STORE, &[var_id, merged]);
+            }
             Ok(())
         }
 
@@ -3668,10 +3792,13 @@ struct Res {
     /// The `(row, col, var_id)` triples for each `loadInput` variable declared
     /// in the module. The `emit_intrinsic` arm for `loadInput` looks up the
     /// variable by `(row, col)` and emits `OpLoad`.
-    input_vars: Vec<(u32, u32, Id)>,
+    /// `(element, rowindex, col, var)`: the signature key the `loadInput`
+    /// emission arm looks a variable up by.
+    input_vars: Vec<(u32, u32, u32, Id, Id)>,
     /// The `(row, col, var_id)` triples for each `storeOutput` variable.
     /// The `emit_intrinsic` arm for `storeOutput` emits `OpStore`.
-    output_vars: Vec<(u32, u32, Id)>,
+    /// `(element, rowindex, col, var)`: see [`Res::input_vars`].
+    output_vars: Vec<(u32, u32, u32, Id, Id)>,
 }
 
 /// The i32 constants and the two f32 constants a `legacyF16ToF32` needs.
@@ -3807,6 +3934,67 @@ fn min_max(dxil: i64, float: bool) -> Option<(u32, bool)> {
         (42, false) => (op::U_LESS_THAN, true),
         (43, false) => (op::U_GREATER_THAN, false),
         _ => return None,
+    })
+}
+
+/// The `BuiltIn` a signature element is, if it is a system value (DS1 0610's
+/// table). `None` means: a `Location`. Numbers assembler-derived
+/// (`spirv.hpp`): Position 0, VertexIndex 42, InstanceIndex 43, FragCoord
+/// 15, PrimitiveId 7, FrontFacing 17, FragDepth 22.
+fn builtin_for(
+    el: &crate::emit::container::SigElement,
+    stage: Stage,
+    input: bool,
+) -> Option<u32> {
+    Some(match (el.kind, stage, input) {
+        // SV_VertexID / SV_InstanceID: a builtin in both stages.
+        (1, _, true) => 42,
+        (2, _, true) => 43,
+        // SV_Position: the VS output and the PS input are builtins; a VS
+        // *input* is not an element the lowering should synthesize (the VS
+        // reads its vertex position as an attribute), so it keeps its
+        // location if one exists.
+        (3, Stage::Vertex, false) => 0,
+        (3, Stage::Fragment, true) => 15,
+        // SV_PrimitiveID (PS in) and SV_IsFrontFace (PS in).
+        (10, Stage::Fragment, true) => 7,
+        (13, Stage::Fragment, true) => 17,
+        // SV_Depth (PS out).
+        (17, Stage::Fragment, false) => 22,
+        _ => return None,
+    })
+}
+
+/// The interpolation decoration for a fragment *input* element, if any.
+/// Integer and bool inputs are always `Flat` (SPIR-V requires it; the
+/// lowering's `interp` is meaningless for them). Float inputs follow the
+/// DXIL mode the lowering recorded: 0 (none recorded) and 2 (perspective
+/// center) are SPIR-V's default, undecorated; 1 (constant) -> `Flat`;
+/// 3/5 (centroid) -> `Centroid`; 4 (linear center) -> `NoPerspective`;
+/// 6/7 (sample) -> `Sample` (needs the `SampleRateShading` capability,
+/// declared by the caller when this returns `Some(SAMPLE)`). Any other code
+/// is refused, not guessed.
+fn interp_decoration(
+    el: &crate::emit::container::SigElement,
+    stage: Stage,
+) -> Result<Option<u32>, Unwritable> {
+    if stage != Stage::Fragment {
+        return Ok(None);
+    }
+    if el.comp != 9 {
+        return Ok(Some(dec::FLAT));
+    }
+    Ok(match el.interp {
+        0 | 2 => None,
+        1 => Some(dec::FLAT),
+        3 | 5 => Some(dec::CENTROID),
+        4 => Some(dec::NO_PERSPECTIVE),
+        6 | 7 => Some(dec::SAMPLE),
+        _ => {
+            return Err(Unwritable::Unsupported(
+                "a fragment input interpolation mode with no SPIR-V form",
+            ))
+        }
     })
 }
 
@@ -4093,6 +4281,8 @@ mod tests {
             Stage::Compute {
                 threads: [64, 1, 1],
             },
+            &[],
+            &[],
         )
         .expect("a straight-line program writes");
 
@@ -4145,6 +4335,8 @@ mod tests {
             Stage::Compute {
                 threads: [1, 1, 1],
             },
+            &[],
+            &[],
         )
         .expect("writes");
 
@@ -5012,12 +5204,277 @@ mod tests {
             Stage::Compute {
                 threads: [1, 1, 1],
             },
+            &[],
+            &[],
         );
         assert!(
             matches!(result, Err(Unwritable::Unstructured(Refusal::Indirect { .. }))),
             "a computed jump is refused: {result:?}"
         );
         println!("refusal: {result:?}");
+    }
+
+    // ---- loadInput/storeOutput signature contract --------------------------
+    //
+    // `args = [opcode, element, rowindex, col, value]` (the lowering's
+    // `load_any_input` / store arm): the first operand is the **element
+    // index** into the signature, the second the row index *within* a
+    // multi-row element. `Location` is `SigElement.row + rowindex`; a
+    // system-value element is a `BuiltIn`, not a location. One variable per
+    // row (multi-row elements split), typed by the element's width.
+
+    /// A signature element for the tests below.
+    fn sig(
+        kind: u8,
+        comp: u8,
+        row: Option<u32>,
+        col: u8,
+        cols: u8,
+    ) -> crate::emit::container::SigElement {
+        crate::emit::container::SigElement {
+            name: String::new(),
+            index: 0,
+            kind,
+            comp,
+            interp: 0,
+            row,
+            col,
+            cols,
+            usage: 0,
+            half: false,
+        }
+    }
+
+    /// Builds a one-block VS/PS module whose body is the given
+    /// `loadInput`/`storeOutput` calls, shaped exactly as the lowering emits
+    /// them (`Shader::op` prepends the opcode).
+    fn io_module(
+        stage_is_fragment: bool,
+        ins: &[crate::emit::container::SigElement],
+        outs: &[crate::emit::container::SigElement],
+        body: &dyn Fn(
+            &mut crate::emit::shader::Shader,
+            usize,
+        ) -> Result<(), String>,
+    ) -> Result<Vec<u8>, String> {
+        use crate::emit::bitcode::Attr;
+        let mut s = crate::emit::shader::Shader::new(stage_is_fragment);
+        s.inputs = ins.to_vec();
+        s.outputs = outs.to_vec();
+        let entry = s.entry;
+        body(&mut s, entry).map_err(|e| e)?;
+        let b = s.entry;
+        s.m.terminate(b, crate::emit::bitcode::Term::Ret);
+        let program = straight_program();
+        let flow = structure(&program);
+        let module = s.m;
+        let stage = if stage_is_fragment {
+            Stage::Fragment
+        } else {
+            Stage::Vertex
+        };
+        write(&module.view(), &flow, stage, ins, outs).map_err(|e| format!("{e:?}"))
+    }
+
+    /// A `loadInput.f32` as the lowering emits it: opcode prepended by
+    /// `Shader::op`, so module args are `[opcode, id, rowidx, col, undef]`.
+    fn load_in(
+        s: &mut crate::emit::shader::Shader,
+        b: usize,
+        id: u32,
+        rowidx: u32,
+        col: u8,
+    ) -> crate::emit::bitcode::V {
+        use crate::emit::bitcode::Attr;
+        let args = [
+            s.m.i32(id),
+            s.m.i32(rowidx),
+            s.m.i8(col),
+            s.m.undef(s.t.i32),
+        ];
+        s.op(b, "loadInput.i32", Attr::ReadNone, s.t.i32, 4, &args)
+    }
+
+    /// A `storeOutput.f32` as the lowering emits it.
+    fn store_out(
+        s: &mut crate::emit::shader::Shader,
+        b: usize,
+        id: u32,
+        rowidx: u32,
+        col: u8,
+        value: crate::emit::bitcode::V,
+    ) {
+        use crate::emit::bitcode::Attr;
+        let args = [s.m.i32(id), s.m.i32(rowidx), s.m.i8(col), value];
+        s.op(b, "storeOutput.i32", Attr::NoUnwind, s.t.void, 5, &args);
+    }
+
+    /// Every `OpDecorate` (71) in the module, as `(target, decoration, operand)`.
+    fn decorations(bytes: &[u8]) -> Vec<(u32, u32, u32)> {
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let mut out = Vec::new();
+        let mut at = 5;
+        while at < words.len() {
+            let w = words[at];
+            let op = w & 0xFFFF;
+            let wc = (w >> 16) as usize;
+            if wc == 0 || at + wc > words.len() {
+                break;
+            }
+            if op == 71 && wc >= 4 {
+                out.push((words[at + 1], words[at + 2], words[at + 3]));
+            }
+            at += wc;
+        }
+        out
+    }
+
+    /// Every `OpVariable` (59) in the module, as (result id, storage class).
+    fn io_variables(bytes: &[u8]) -> Vec<(u32, u32)> {
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let mut out = Vec::new();
+        let mut at = 5;
+        while at < words.len() {
+            let w = words[at];
+            let op = w & 0xFFFF;
+            let wc = (w >> 16) as usize;
+            if wc == 0 || at + wc > words.len() {
+                break;
+            }
+            if op == 59 && wc >= 4 {
+                out.push((words[at + 2], words[at + 3]));
+            }
+            at += wc;
+        }
+        out
+    }
+
+    fn dec_of<'a>(decos: &'a [(u32, u32, u32)], var: u32, kind: u32) -> Option<u32> {
+        decos
+            .iter()
+            .find(|(t, d, _)| *t == var && *d == kind)
+            .map(|(_, _, v)| *v)
+    }
+
+    /// Elements out of row order: element 2 sits at row 1, element 1 at row 2.
+    /// Locations must be rows (1 and 2), not indices (2 and 1 swapped).
+    #[test]
+    fn elements_out_of_row_order_get_their_rows_as_locations() {
+        let ins = vec![
+            sig(0, 9, Some(0), 0, 4),
+            sig(0, 9, Some(2), 0, 4),
+            sig(0, 9, Some(1), 0, 4),
+        ];
+        let bytes = io_module(false, &ins, &[], &|s, b| {
+            load_in(s, b, 2, 0, 0);
+            load_in(s, b, 1, 0, 0);
+            Ok(())
+        })
+        .expect("the out-of-order module writes");
+        let decos = decorations(&bytes);
+        let vars = io_variables(&bytes);
+        assert_eq!(vars.len(), 2, "two input variables: {vars:?}");
+        let mut locs: Vec<u32> = vars
+            .iter()
+            .filter_map(|(v, _)| dec_of(&decos, *v, 30))
+            .collect();
+        locs.sort();
+        assert_eq!(locs, vec![1, 2], "locations are the elements' rows");
+    }
+
+    /// A gap in rows: rows 0 and 5. The second variable's location is 5.
+    #[test]
+    fn a_gap_in_rows_is_kept() {
+        let ins = vec![sig(0, 9, Some(0), 0, 4), sig(0, 9, Some(5), 0, 4)];
+        let bytes = io_module(false, &ins, &[], &|s, b| {
+            load_in(s, b, 1, 0, 0);
+            Ok(())
+        })
+        .expect("the gap module writes");
+        let decos = decorations(&bytes);
+        let vars = io_variables(&bytes);
+        assert_eq!(vars.len(), 1);
+        assert_eq!(dec_of(&decos, vars[0].0, 30), Some(5));
+    }
+
+    /// A multi-row element (a float4x4: one element, rows 3..7). Rowindex 1
+    /// lands at Location 4; one variable per row.
+    #[test]
+    fn a_multi_row_element_splits_per_row() {
+        let ins = vec![sig(0, 9, Some(3), 0, 4)];
+        let bytes = io_module(false, &ins, &[], &|s, b| {
+            load_in(s, b, 0, 1, 2);
+            Ok(())
+        })
+        .expect("the multi-row module writes");
+        let decos = decorations(&bytes);
+        let vars = io_variables(&bytes);
+        assert_eq!(vars.len(), 1, "one variable for the one row read");
+        assert_eq!(dec_of(&decos, vars[0].0, 30), Some(4), "row 3 + rowindex 1");
+        assert_eq!(dec_of(&decos, vars[0].0, 31), Some(2), "component 2");
+    }
+
+    /// Two elements packed into one register row are separate variables with
+    /// the same Location and different Components.
+    #[test]
+    fn two_elements_packed_in_one_row() {
+        let ins = vec![
+            sig(0, 9, Some(0), 0, 2),
+            sig(0, 9, Some(0), 2, 2),
+        ];
+        let bytes = io_module(false, &ins, &[], &|s, b| {
+            load_in(s, b, 0, 0, 0);
+            load_in(s, b, 1, 0, 2);
+            Ok(())
+        })
+        .expect("the packed module writes");
+        let decos = decorations(&bytes);
+        let vars = io_variables(&bytes);
+        assert_eq!(vars.len(), 2);
+        let mut by_comp: Vec<(u32, u32)> = vars
+            .iter()
+            .map(|(v, _)| {
+                (
+                    dec_of(&decos, *v, 31).unwrap_or(0),
+                    dec_of(&decos, *v, 30).unwrap_or(u32::MAX),
+                )
+            })
+            .collect();
+        by_comp.sort();
+        assert_eq!(by_comp, vec![(0, 0), (2, 0)]);
+    }
+
+    /// A builtin as the first element: SV_VertexID becomes
+    /// `BuiltIn VertexIndex` (42), never a Location.
+    #[test]
+    fn a_builtin_first_element_is_a_builtin_not_a_location() {
+        let ins = vec![sig(1, 5, None, 0, 1), sig(0, 9, Some(0), 0, 4)];
+        let bytes = io_module(false, &ins, &[], &|s, b| {
+            load_in(s, b, 0, 0, 0);
+            load_in(s, b, 1, 0, 0);
+            Ok(())
+        })
+        .expect("the builtin module writes");
+        let decos = decorations(&bytes);
+        let vars = io_variables(&bytes);
+        assert_eq!(vars.len(), 2);
+        let mut builtins: Vec<u32> = vars
+            .iter()
+            .filter_map(|(v, _)| dec_of(&decos, *v, 11))
+            .collect();
+        builtins.sort();
+        assert_eq!(builtins, vec![42], "VertexIndex");
+        let locs: Vec<u32> = vars
+            .iter()
+            .filter_map(|(v, _)| dec_of(&decos, *v, 30))
+            .collect();
+        assert_eq!(locs, vec![0], "only the user input has a location");
     }
 }
 

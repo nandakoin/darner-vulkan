@@ -65,6 +65,12 @@ pub(crate) struct Lowered {
     /// feature). Present so the emitter does not re-run the lowering to reach
     /// the SPIR-V side. Unused by the D3D12 path.
     pub module: super::bitcode::Module,
+    /// The stage signature as the lowering left it (rows assigned, system
+    /// values appended), for the SPIR-V sink's `loadInput`/`storeOutput`
+    /// locations. `loadInput` indexes it by **element**, not by location.
+    pub inputs: Vec<super::container::SigElement>,
+    /// See [`Lowered::inputs`], for `storeOutput`.
+    pub outputs: Vec<super::container::SigElement>,
     /// Bit n: immediate sampler n is used for comparisons.
     pub cmp_samplers: u64,
     pub root_cbvs: Vec<u8>,
@@ -3632,6 +3638,10 @@ impl<'a> Lower<'a> {
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
+        // The signature as the lowering left it, for the SPIR-V sink;
+        // `finish_with_module` moves the `Shader`, so clone first.
+        let sig_inputs = self.s.inputs.clone();
+        let sig_outputs = self.s.outputs.clone();
         let (dxil, mut module) = {
             let _zone = darner_tracy::zone!("shader: write DXIL");
             self.s.finish_with_module()
@@ -3655,6 +3665,8 @@ impl<'a> Lower<'a> {
             slot_views: std::mem::take(&mut self.slot_entries).into_iter().collect(),
             dxil,
             module,
+            inputs: sig_inputs,
+            outputs: sig_outputs,
             user_data,
             samplers: self.samplers,
         })

@@ -70,7 +70,7 @@ pub fn empty_compute(threads: [u32; 3]) -> Vec<u8> {
         inputs: Vec::new(),
     };
     let flow = structure::structure(&program);
-    write(&m.view(), &flow, Stage::Compute { threads })
+    write(&m.view(), &flow, Stage::Compute { threads }, &[], &[])
         .expect("an empty compute shader always writes")
 }
 
@@ -98,10 +98,12 @@ pub(crate) fn translate_module(
     module: &crate::emit::bitcode::Module,
     program: &crate::ir::Program,
     stage: writer::Stage,
+    inputs: &[crate::emit::container::SigElement],
+    outputs: &[crate::emit::container::SigElement],
 ) -> Result<Vec<u8>, writer::Unwritable> {
     let run = std::panic::AssertUnwindSafe(|| {
         let flow = structure::structure(program);
-        writer::write(&module.view(), &flow, stage)
+        writer::write(&module.view(), &flow, stage, inputs, outputs)
     });
     match std::panic::catch_unwind(run) {
         Ok(result) => result,
@@ -185,7 +187,7 @@ pub(crate) fn diamond_control_flow_compute(threads: [u32; 3]) -> Vec<u8> {
     };
 
     let m: Module = s.m;
-    translate_module(&m, &program, Stage::Compute { threads })
+    translate_module(&m, &program, Stage::Compute { threads }, &[], &[])
         .expect("a diamond control-flow compute shader always translates")
 }
 
@@ -219,7 +221,7 @@ pub fn uav_declare_compute(threads: [u32; 3]) -> Vec<u8> {
         inputs: Vec::new(),
     };
     let flow = structure::structure(&program);
-    write(&m.view(), &flow, Stage::Compute { threads })
+    write(&m.view(), &flow, Stage::Compute { threads }, &[], &[])
         .expect("a UAV-declaring compute shader always writes")
 }
 
@@ -271,7 +273,7 @@ pub fn uav_write_compute(threads: [u32; 3]) -> Vec<u8> {
         inputs: Vec::new(),
     };
     let flow = structure::structure(&program);
-    write(&m.view(), &flow, Stage::Compute { threads })
+    write(&m.view(), &flow, Stage::Compute { threads }, &[], &[])
         .expect("a UAV-writing compute shader always writes")
 }
 
@@ -332,7 +334,7 @@ pub fn user_data_to_uav_compute(threads: [u32; 3]) -> Vec<u8> {
         inputs: Vec::new(),
     };
     let flow = structure::structure(&program);
-    write(&m.view(), &flow, Stage::Compute { threads })
+    write(&m.view(), &flow, Stage::Compute { threads }, &[], &[])
         .expect("a user-data-reading compute shader always writes")
 }
 
@@ -390,7 +392,7 @@ pub fn f16_to_f32_to_uav_compute(threads: [u32; 3]) -> Vec<u8> {
         inputs: Vec::new(),
     };
     let flow = structure::structure(&program);
-    write(&m.view(), &flow, Stage::Compute { threads })
+    write(&m.view(), &flow, Stage::Compute { threads }, &[], &[])
         .expect("an f16-widening compute shader always writes")
 }
 
@@ -449,7 +451,7 @@ pub fn casts_to_uav_compute(threads: [u32; 3]) -> Vec<u8> {
         inputs: Vec::new(),
     };
     let flow = structure::structure(&program);
-    write(&m.view(), &flow, Stage::Compute { threads })
+    write(&m.view(), &flow, Stage::Compute { threads }, &[], &[])
         .expect("a casting compute shader always writes")
 }
 
@@ -511,7 +513,7 @@ pub fn root_srv_to_uav_compute(threads: [u32; 3]) -> Vec<u8> {
         inputs: Vec::new(),
     };
     let flow = structure::structure(&program);
-    write(&m.view(), &flow, Stage::Compute { threads })
+    write(&m.view(), &flow, Stage::Compute { threads }, &[], &[])
         .expect("a root-SRV-reading compute shader always writes")
 }
 
@@ -568,7 +570,7 @@ pub fn root_cbv_to_uav_compute(threads: [u32; 3]) -> Vec<u8> {
         inputs: Vec::new(),
     };
     let flow = structure::structure(&program);
-    write(&m.view(), &flow, Stage::Compute { threads })
+    write(&m.view(), &flow, Stage::Compute { threads }, &[], &[])
         .expect("a root-CBV-reading compute shader always writes")
 }
 
@@ -616,7 +618,7 @@ pub fn atomic_add_compute(threads: [u32; 3]) -> Vec<u8> {
         inputs: Vec::new(),
     };
     let flow = structure::structure(&program);
-    write(&m.view(), &flow, Stage::Compute { threads })
+    write(&m.view(), &flow, Stage::Compute { threads }, &[], &[])
         .expect("an atomic compute shader always writes")
 }
 
@@ -664,7 +666,7 @@ pub fn atomic_compare_exchange_compute(threads: [u32; 3]) -> Vec<u8> {
         inputs: Vec::new(),
     };
     let flow = structure::structure(&program);
-    write(&m.view(), &flow, Stage::Compute { threads })
+    write(&m.view(), &flow, Stage::Compute { threads }, &[], &[])
         .expect("an atomic compare-exchange compute shader always writes")
 }
 
@@ -716,7 +718,7 @@ pub fn get_dimensions_to_uav_compute(threads: [u32; 3]) -> Vec<u8> {
         inputs: Vec::new(),
     };
     let flow = structure::structure(&program);
-    write(&m.view(), &flow, Stage::Compute { threads })
+    write(&m.view(), &flow, Stage::Compute { threads }, &[], &[])
         .expect("a getDimensions compute shader always writes")
 }
 
@@ -808,7 +810,7 @@ pub fn gather_to_uav_compute(threads: [u32; 3]) -> Vec<u8> {
         inputs: Vec::new(),
     };
     let flow = structure::structure(&program);
-    write(&m.view(), &flow, Stage::Compute { threads })
+    write(&m.view(), &flow, Stage::Compute { threads }, &[], &[])
         .expect("a gathering compute shader always writes")
 }
 
@@ -867,7 +869,7 @@ pub fn texture_load_to_uav_compute(threads: [u32; 3]) -> Vec<u8> {
         inputs: Vec::new(),
     };
     let flow = structure::structure(&program);
-    write(&m.view(), &flow, Stage::Compute { threads })
+    write(&m.view(), &flow, Stage::Compute { threads }, &[], &[])
         .expect("a texel-fetching compute shader always writes")
 }
 
@@ -927,7 +929,7 @@ pub fn sample_cmp_to_uav_compute(threads: [u32; 3]) -> Vec<u8> {
         inputs: Vec::new(),
     };
     let flow = structure::structure(&program);
-    write(&m.view(), &flow, Stage::Compute { threads })
+    write(&m.view(), &flow, Stage::Compute { threads }, &[], &[])
         .expect("a compare-sampling compute shader always writes")
 }
 
@@ -987,7 +989,7 @@ pub fn sample3d_to_uav_compute(threads: [u32; 3]) -> Vec<u8> {
         inputs: Vec::new(),
     };
     let flow = structure::structure(&program);
-    write(&m.view(), &flow, Stage::Compute { threads })
+    write(&m.view(), &flow, Stage::Compute { threads }, &[], &[])
         .expect("a 3D-sampling compute shader always writes")
 }
 
@@ -1045,7 +1047,7 @@ pub fn texture_load3d_to_uav_compute(threads: [u32; 3]) -> Vec<u8> {
         inputs: Vec::new(),
     };
     let flow = structure::structure(&program);
-    write(&m.view(), &flow, Stage::Compute { threads })
+    write(&m.view(), &flow, Stage::Compute { threads }, &[], &[])
         .expect("a 3D texel-fetching compute shader always writes")
 }
 
@@ -1097,7 +1099,7 @@ pub fn wave_vote_to_uav_compute(threads: [u32; 3]) -> Vec<u8> {
         inputs: Vec::new(),
     };
     let flow = structure::structure(&program);
-    write(&m.view(), &flow, Stage::Compute { threads })
+    write(&m.view(), &flow, Stage::Compute { threads }, &[], &[])
         .expect("a voting compute shader always writes")
 }
 
@@ -1144,7 +1146,7 @@ pub fn wave_read_first_to_uav_compute(threads: [u32; 3]) -> Vec<u8> {
         inputs: Vec::new(),
     };
     let flow = structure::structure(&program);
-    write(&m.view(), &flow, Stage::Compute { threads })
+    write(&m.view(), &flow, Stage::Compute { threads }, &[], &[])
         .expect("a broadcasting compute shader always writes")
 }
 
@@ -1202,7 +1204,7 @@ pub fn wave_active_add_to_uav_compute(threads: [u32; 3]) -> Vec<u8> {
         inputs: Vec::new(),
     };
     let flow = structure::structure(&program);
-    write(&m.view(), &flow, Stage::Compute { threads })
+    write(&m.view(), &flow, Stage::Compute { threads }, &[], &[])
         .expect("a wave-reducing compute shader always writes")
 }
 
@@ -1262,7 +1264,7 @@ pub fn f64_wave_sum_to_uav_compute(threads: [u32; 3]) -> Vec<u8> {
         inputs: Vec::new(),
     };
     let flow = structure::structure(&program);
-    write(&m.view(), &flow, Stage::Compute { threads })
+    write(&m.view(), &flow, Stage::Compute { threads }, &[], &[])
         .expect("an f64 wave-reducing compute shader always writes")
 }
 
@@ -1327,7 +1329,7 @@ pub fn i64_atomic_add_to_uav_compute(threads: [u32; 3]) -> Vec<u8> {
         inputs: Vec::new(),
     };
     let flow = structure::structure(&program);
-    write(&m.view(), &flow, Stage::Compute { threads })
+    write(&m.view(), &flow, Stage::Compute { threads }, &[], &[])
         .expect("an i64-atomic compute shader always writes")
 }
 
@@ -1381,7 +1383,7 @@ pub fn wave_active_bit_to_uav_compute(threads: [u32; 3]) -> Vec<u8> {
         inputs: Vec::new(),
     };
     let flow = structure::structure(&program);
-    write(&m.view(), &flow, Stage::Compute { threads })
+    write(&m.view(), &flow, Stage::Compute { threads }, &[], &[])
         .expect("a wave-bitwise compute shader always writes")
 }
 
@@ -1437,7 +1439,7 @@ pub fn wave_prefix_to_uav_compute(threads: [u32; 3]) -> Vec<u8> {
         inputs: Vec::new(),
     };
     let flow = structure::structure(&program);
-    write(&m.view(), &flow, Stage::Compute { threads })
+    write(&m.view(), &flow, Stage::Compute { threads }, &[], &[])
         .expect("a wave-prefix compute shader always writes")
 }
 
@@ -1489,7 +1491,7 @@ pub fn wave_active_ballot_to_uav_compute(threads: [u32; 3]) -> Vec<u8> {
         inputs: Vec::new(),
     };
     let flow = structure::structure(&program);
-    write(&m.view(), &flow, Stage::Compute { threads })
+    write(&m.view(), &flow, Stage::Compute { threads }, &[], &[])
         .expect("a balloting compute shader always writes")
 }
 
@@ -1537,7 +1539,7 @@ pub fn quad_read_to_uav_compute(threads: [u32; 3]) -> Vec<u8> {
         inputs: Vec::new(),
     };
     let flow = structure::structure(&program);
-    write(&m.view(), &flow, Stage::Compute { threads })
+    write(&m.view(), &flow, Stage::Compute { threads }, &[], &[])
         .expect("a quad-reading compute shader always writes")
 }
 
@@ -1584,7 +1586,7 @@ pub fn wave_lane_index_to_uav_compute(threads: [u32; 3]) -> Vec<u8> {
         inputs: Vec::new(),
     };
     let flow = structure::structure(&program);
-    write(&m.view(), &flow, Stage::Compute { threads })
+    write(&m.view(), &flow, Stage::Compute { threads }, &[], &[])
         .expect("a lane-index compute shader always writes")
 }
 
@@ -1636,7 +1638,7 @@ pub fn texture_store_to_uav_compute(threads: [u32; 3]) -> Vec<u8> {
         inputs: Vec::new(),
     };
     let flow = structure::structure(&program);
-    write(&m.view(), &flow, Stage::Compute { threads })
+    write(&m.view(), &flow, Stage::Compute { threads }, &[], &[])
         .expect("a texture-store compute shader always writes")
 }
 
@@ -1681,7 +1683,7 @@ pub fn tertiary_fma_to_uav_compute(threads: [u32; 3]) -> Vec<u8> {
         inputs: Vec::new(),
     };
     let flow = structure::structure(&program);
-    write(&m.view(), &flow, Stage::Compute { threads })
+    write(&m.view(), &flow, Stage::Compute { threads }, &[], &[])
         .expect("a tertiary-fma compute shader always writes")
 }
 
@@ -1733,7 +1735,7 @@ pub fn thread_ids_to_uav_compute(threads: [u32; 3]) -> Vec<u8> {
         inputs: Vec::new(),
     };
     let flow = structure::structure(&program);
-    write(&m.view(), &flow, Stage::Compute { threads })
+    write(&m.view(), &flow, Stage::Compute { threads }, &[], &[])
         .expect("a thread-id compute shader always writes")
 }
 
@@ -1787,7 +1789,7 @@ pub fn unary_glsl_to_uav_compute(threads: [u32; 3]) -> Vec<u8> {
         inputs: Vec::new(),
     };
     let flow = structure::structure(&program);
-    write(&m.view(), &flow, Stage::Compute { threads })
+    write(&m.view(), &flow, Stage::Compute { threads }, &[], &[])
         .expect("a unary-glsl compute shader always writes")
 }
 
@@ -1833,7 +1835,7 @@ pub fn unary_bits_to_uav_compute(threads: [u32; 3]) -> Vec<u8> {
         inputs: Vec::new(),
     };
     let flow = structure::structure(&program);
-    write(&m.view(), &flow, Stage::Compute { threads })
+    write(&m.view(), &flow, Stage::Compute { threads }, &[], &[])
         .expect("a unary-bits compute shader always writes")
 }
 
@@ -1879,7 +1881,7 @@ pub fn quad_swap_to_uav_compute(threads: [u32; 3]) -> Vec<u8> {
         inputs: Vec::new(),
     };
     let flow = structure::structure(&program);
-    write(&m.view(), &flow, Stage::Compute { threads })
+    write(&m.view(), &flow, Stage::Compute { threads }, &[], &[])
         .expect("a quad-swap compute shader always writes")
 }
 
@@ -1948,7 +1950,7 @@ pub fn typed_buffer_copy_compute(threads: [u32; 3]) -> Vec<u8> {
         inputs: Vec::new(),
     };
     let flow = structure::structure(&program);
-    write(&m.view(), &flow, Stage::Compute { threads })
+    write(&m.view(), &flow, Stage::Compute { threads }, &[], &[])
         .expect("a typed-buffer compute shader always writes")
 }
 
@@ -2049,7 +2051,7 @@ fn sample_variant_at(threads: [u32; 3], intrinsic: &'static str, sampler_index: 
         inputs: Vec::new(),
     };
     let flow = structure::structure(&program);
-    write(&m.view(), &flow, Stage::Compute { threads })
+    write(&m.view(), &flow, Stage::Compute { threads }, &[], &[])
         .expect("a sampling compute shader always writes")
 }
 
@@ -2101,7 +2103,7 @@ pub(crate) fn unknown_intrinsic_compute(name: &str) -> Result<Vec<u8>, writer::U
         inputs: Vec::new(),
     };
     let flow = structure::structure(&program);
-    write(&m.view(), &flow, Stage::Compute { threads: [1, 1, 1] })
+    write(&m.view(), &flow, Stage::Compute { threads: [1, 1, 1] }, &[], &[])
 }
 
 /// A compute shader that emits one group barrier, for the writer's test.
@@ -2159,5 +2161,5 @@ pub(crate) fn barrier_compute() -> Result<Vec<u8>, writer::Unwritable> {
         inputs: Vec::new(),
     };
     let flow = structure::structure(&program);
-    write(&m.view(), &flow, Stage::Compute { threads: [1, 1, 1] })
+    write(&m.view(), &flow, Stage::Compute { threads: [1, 1, 1] }, &[], &[])
 }

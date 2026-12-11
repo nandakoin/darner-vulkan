@@ -1027,7 +1027,7 @@ fn emit_program(
             _ => None,
         };
         match stage {
-            Some(stage) => match spirv::translate_module(&l.module, p, stage) {
+            Some(stage) => match spirv::translate_module(&l.module, p, stage, &l.inputs, &l.outputs) {
                 Ok(bytes) => bytes,
                 // A shader the writer cannot express leaves `spirv` empty, and
                 // an empty blob is a *silently missing* shader once the host
