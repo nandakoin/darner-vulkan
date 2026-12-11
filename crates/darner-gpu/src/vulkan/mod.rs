@@ -39,6 +39,7 @@ pub(crate) mod coverage;
 pub(crate) mod descriptor;
 pub(crate) mod device;
 pub(crate) mod format;
+pub(crate) mod guest_cmds;
 pub(crate) mod frame;
 pub(crate) mod memory;
 pub(crate) mod pipeline;
@@ -66,6 +67,28 @@ pub fn bringup_buffer(resource: usize, case: u32) -> u64 {
 /// host. See [`present_boot::record_guest_clear`].
 pub fn record_guest_clear(colour: [f32; 4]) {
     present_boot::record_guest_clear(colour)
+}
+
+/// Record/replay: records a guest command-list call into the per-list stream
+/// and bumps the histogram. Called from list entry points under Vulkan bring-up,
+/// before their early return. See [`guest_cmds`].
+pub fn record_cmd(r: guest_cmds::Record) {
+    guest_cmds::record(r)
+}
+
+/// Record/replay: clears the per-list stream. Called from `list::reset`.
+pub fn clear_cmd_stream() {
+    guest_cmds::clear_stream()
+}
+
+/// Record/replay: the histogram of recorded command kinds, as `(name, count)`.
+pub fn cmd_histogram() -> Vec<(&'static str, u64)> {
+    guest_cmds::histogram()
+}
+
+/// Record/replay: total recorded commands.
+pub fn cmd_total() -> u64 {
+    guest_cmds::total()
 }
 
 /// How many hard stops the boot has taken, and where. Under bring-up, a stop

@@ -176,6 +176,20 @@ pub(crate) fn show() -> Option<bool> {
             "vulkan: presented the guest's own clear colour (M1 first rung)"
         );
         tracing::info!("{}", super::coverage::Coverage::read().line());
+        // The record/replay histogram: what the guest actually called.
+        let hist = super::guest_cmds::histogram();
+        if !hist.is_empty() {
+            let total = super::guest_cmds::total();
+            let summary = hist
+                .iter()
+                .map(|(k, c)| format!("{k}={c}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            tracing::info!(
+                total,
+                "vulkan: guest command histogram (recorded, not yet replayed): {summary}"
+            );
+        }
     }
     shown
 }
