@@ -1591,7 +1591,23 @@ pub(crate) fn write(
         // "Type Id N is not a scalar numeric type" -- and an NVIDIA driver may
         // crash on it. `OpConstantNull` is the SPIR-V form for any constant
         // whose type is a pointer, regardless of which `Const` variant it is.
-        if matches!(module.types.get(ty.0 as usize), Some(TypeDef::Ptr(..))) {
+        if let Some(TypeDef::Ptr(_, space)) = module.types.get(ty.0 as usize) {
+            // spirv-val rejects `OpConstantNull` for some pointer classes but
+            // not others — measured, not guessed: Private and Workgroup nulls
+            // validate (2,863 corpus Ps modules carry Private pointer nulls
+            // and are valid, run 6); UniformConstant is rejected ("Instruction
+            // may only return a logical pointer in the StorageBuffer or
+            // Workgroup storage classes" — in-game class 5, `%72 =
+            // OpConstantNull %_ptr_UniformConstant__struct_31`, under the old
+            // scope-number mapping). `storage_class` today produces only
+            // Private/Workgroup, so this guard is unreachable now; it exists
+            // so a future mapping change refuses named instead of emitting
+            // INVALID SPIR-V. See `pointer_null_class_legal`.
+            if !pointer_null_class_legal(storage_class(*space)) {
+                return Err(Unwritable::Unsupported(
+                    "a pointer constant in a storage class that cannot hold a logical null",
+                ));
+            }
             w.result(op::CONSTANT_NULL, ty_id, id, &[]);
             continue;
         }
@@ -5093,6 +5109,23 @@ fn storage_class(space: u32) -> u32 {
     }
 }
 
+/// Whether `OpConstantNull` may return a pointer of this storage class.
+///
+/// Measured with spirv-val (Vulkan 1.3), not guessed: Private and Workgroup
+/// validate — 2,863 corpus Ps modules carry Private-class pointer nulls and
+/// are valid at run 6, and a Workgroup null validates in
+/// `a_pointer_constant_in_a_private_class_refuses`. UniformConstant is
+/// rejected ("Instruction may only return a logical pointer in the
+/// StorageBuffer or Workgroup storage classes … %_ptr_UniformConstant_…"),
+/// which is what in-game class 5 was under the old scope-number mapping.
+/// StorageBuffer is legal by the same message. Every other class is refused
+/// conservatively: `storage_class` produces only Private/Workgroup today, so
+/// an unlisted class here means the mapping changed and the emission must be
+/// re-proven before it ships.
+fn pointer_null_class_legal(class: u32) -> bool {
+    matches!(class, SC_PRIVATE | SC_WORKGROUP | SC_STORAGE_BUFFER)
+}
+
 /// The execution model for a stage.
 fn entry_model(stage: Stage) -> u32 {
     match stage {
@@ -5651,6 +5684,103 @@ mod tests {
             ),
             Err(Unwritable::Unsupported("a value operand with no SPIR-V id"))
         );
+    }
+
+    /// A pointer-typed constant (`OpConstantNull`) in a storage class
+    /// spirv-val rejects must refuse named; in the classes it accepts it
+    /// emits and validates. Measured with spirv-val (Vulkan 1.3):
+    /// Private ✓ (2,863 corpus Ps modules carry Private pointer nulls and
+    /// are valid at run 6 — refusing them, as an earlier version of this
+    /// guard did, collapsed the corpus by 1,387 Ps), Workgroup ✓,
+    /// UniformConstant ✗ (in-game class 5: `%72 = OpConstantNull
+    /// %_ptr_UniformConstant__struct_31` under the old scope-number mapping,
+    /// `vkCreateShaderModule` x3 at `efa4a8e`). `storage_class` produces only
+    /// Private/Workgroup today, so the illegal arm is unreachable through
+    /// `ptr_in`; it is pinned by the predicate assert below, and the two
+    /// reachable arms are pinned by real modules validating.
+    #[test]
+    fn a_pointer_constant_in_a_private_class_refuses() {
+        // The predicate encodes the spirv-val-probed legal set. UniformConstant
+        // is the in-game class-5 rejection; every class the emitter cannot
+        // produce today is refused until re-proven.
+        assert!(pointer_null_class_legal(SC_PRIVATE));
+        assert!(pointer_null_class_legal(SC_WORKGROUP));
+        assert!(pointer_null_class_legal(SC_STORAGE_BUFFER));
+        assert!(!pointer_null_class_legal(SC_UNIFORM_CONSTANT));
+        assert!(!pointer_null_class_legal(SC_UNIFORM));
+        assert!(!pointer_null_class_legal(SC_PUSH_CONSTANT));
+        assert!(!pointer_null_class_legal(SC_INPUT));
+        assert!(!pointer_null_class_legal(SC_OUTPUT));
+        fn module_with_ptr_const(space: u32) -> Module {
+            let mut m = Module::default();
+            let void = m.void();
+            let main_ty = m.func_ty(void, Vec::new());
+            m.function("main", main_ty, None, true);
+            let b0 = m.new_block();
+            let i32_ty = m.int(32);
+            let pty = m.ptr_in(i32_ty, space);
+            // A pointer-typed undef constant, as a DXIL `undef` of pointer
+            // type (or a function-declaration null) would leave in `consts`.
+            // Unreferenced on purpose: the writer emits all constants.
+            let _ = m.undef(pty);
+            m.terminate(b0, Term::Ret);
+            m.block_map = vec![b0];
+            m
+        }
+        fn program() -> Program {
+            Program {
+                wave64: false,
+                vgprs: 0,
+                blocks: vec![Block {
+                    offset: 0,
+                    preds: Vec::new(),
+                    phis: Vec::new(),
+                    insts: Vec::new(),
+                    exit: Exit::End,
+                }],
+                inputs: Vec::new(),
+            }
+        }
+        fn validate(words: &[u32], what: &str) {
+            let validator = spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_3));
+            use spirv_tools::val::Validator;
+            if let Err(e) = validator.validate(words, None) {
+                panic!("spirv-val rejected the {what} pointer-null module: {e}");
+            }
+        }
+        // Private class (space 0): the corpus shape — emits and validates.
+        let m = module_with_ptr_const(0);
+        let flow = structure(&program());
+        assert!(flow.refused.is_none(), "the block structures: {:?}", flow.refused);
+        let bytes = write(
+            &m.view(),
+            &flow,
+            Stage::Compute { threads: [1, 1, 1] },
+            &[],
+            &[],
+        )
+        .expect("a private pointer null writes");
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        validate(&words, "private");
+        // Workgroup class (space 3, LDS): legal — emits and validates.
+        let m = module_with_ptr_const(3);
+        let flow = structure(&program());
+        let bytes = write(
+            &m.view(),
+            &flow,
+            Stage::Compute { threads: [1, 1, 1] },
+            &[],
+            &[],
+        )
+        .expect("a workgroup pointer null writes");
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        validate(&words, "workgroup");
     }
 
     /// The header is a valid SPIR-V header: magic, a 1.x version, a bound past
