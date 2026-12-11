@@ -93,6 +93,10 @@ pub struct ReplayState {
     /// The last `SetPipeline`, as the joined "stage:hash" key the frame
     /// counts use, so a blocked draw can be attributed to a pipeline hash.
     pub pipeline: Option<String>,
+    /// The bound pipeline's recorded fixed-function descriptor
+    /// (input layout, formats, blend/depth/rasterizer) — the pso
+    /// consumer's input, carried beside the pipeline key.
+    pub pipeline_desc: Option<crate::pipeline::RecordedPipeline>,
     /// Vertex buffers by slot: (guest address, size, stride). Slots are
     /// sparse â€” `SetVertexBuffers` sets a range starting at `start`.
     pub vertex_buffers: Vec<Option<(u64, u32, u32)>>,
@@ -241,8 +245,9 @@ pub fn walk(frame: u64, stream: &[Record]) -> WalkReport {
     };
     for r in stream {
         match r {
-            Record::SetPipeline { shaders } => {
+            Record::SetPipeline { shaders, desc } => {
                 state.pipeline = Some(pipeline_key(shaders));
+                state.pipeline_desc = desc.clone().map(|b| *b);
                 rep.set_pipelines += 1;
             }
             Record::SetVertexBuffers { start, views } => {
@@ -504,13 +509,26 @@ pub fn dump_record(r: &Record) -> String {
         Record::Resolve => "Resolve".into(),
         Record::Barrier => "Barrier".into(),
         Record::ExecuteIndirect => "ExecuteIndirect".into(),
-        Record::SetPipeline { shaders } => format!(
-            "SetPipeline [{}]",
+        Record::SetPipeline { shaders, desc } => format!(
+            "SetPipeline [{}]{}",
             shaders
                 .iter()
                 .map(|(s, h)| format!("{s}:{h}"))
                 .collect::<Vec<_>>()
-                .join(", ")
+                .join(", "),
+            match desc {
+                Some(d) => format!(
+                    " desc(elements={}, rtv={:?}, dsv={}, blend={}, depth={}, cull={}, ccw={})",
+                    d.elements.len(),
+                    d.rtv_formats,
+                    d.dsv_format,
+                    d.blend_enable,
+                    d.depth_enable,
+                    d.cull_mode,
+                    d.front_ccw
+                ),
+                None => " desc=none".to_string(),
+            }
         ),
         Record::SetVertexBuffers { start, views } => format!(
             "SetVertexBuffers start={start} views=[{}]",
@@ -894,8 +912,9 @@ pub fn execute(
 
     for r in stream {
         match r {
-            Record::SetPipeline { shaders } => {
+            Record::SetPipeline { shaders, desc } => {
                 state.pipeline = Some(pipeline_key(shaders));
+                state.pipeline_desc = desc.clone().map(|b| *b);
             }
             Record::SetVertexBuffers { start, views } => {
                 for (i, v) in views.iter().enumerate() {
@@ -1493,6 +1512,7 @@ mod tests {
         vec![
             Record::SetPipeline {
                 shaders: vec![("vs", "aaa111".into()), ("ps", "bbb222".into())],
+                desc: None,
             },
             Record::SetRenderTargets {
                 rtvs: vec![0x1000],
@@ -1573,6 +1593,7 @@ mod tests {
         let stream = vec![
             Record::SetPipeline {
                 shaders: vec![("vs", "d166c341".into()), ("ps", "e370f602".into())],
+                desc: None,
             },
             Record::SetRenderTargets {
                 rtvs: vec![0x1000],
@@ -1599,6 +1620,7 @@ mod tests {
         let stream = vec![
             Record::SetPipeline {
                 shaders: vec![("vs", "aaa".into())],
+                desc: None,
             },
             Record::SetRenderTargets {
                 rtvs: vec![0x1000],
@@ -1629,6 +1651,7 @@ mod tests {
         let stream = vec![
             Record::SetPipeline {
                 shaders: vec![("vs", "aaa".into())],
+                desc: None,
             },
             Record::SetRenderTargets {
                 rtvs: vec![0x1000],
@@ -1653,6 +1676,7 @@ mod tests {
         let stream = vec![
             Record::SetPipeline {
                 shaders: vec![("vs", "aaa".into())],
+                desc: None,
             },
             Record::SetVertexBuffers {
                 start: 0,
@@ -1714,6 +1738,7 @@ mod tests {
         let mut stream2 = stream.clone();
         stream2.push(Record::SetPipeline {
             shaders: vec![("vs", "aaa".into())],
+            desc: None,
         });
         stream2.push(Record::SetRenderTargets {
             rtvs: vec![0x1000],
@@ -1770,6 +1795,7 @@ mod tests {
             Record::Execute,
             Record::SetPipeline {
                 shaders: vec![("vs", "h".into())],
+                desc: None,
             },
             Record::SetVertexBuffers {
                 start: 0,
@@ -1890,6 +1916,7 @@ mod tests {
         vec![
             Record::SetPipeline {
                 shaders: vec![("vertex", vs.into()), ("pixel", ps.into())],
+                desc: None,
             },
             Record::SetRenderTargets {
                 rtvs: vec![0x1000],

@@ -360,6 +360,50 @@ impl GraphicsState {
             })
             .collect()
     }
+
+    /// Owned plain-data copy of this graphics state for the Vulkan
+    /// recorder (`Record::SetPipeline` payload; DS2 pso Option A).
+    /// Raw D3D12 enum values; mapping (and its named refusals) is the
+    /// consumer's job.
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn recorded_desc(&self) -> super::RecordedPipeline {
+        let t = &self.blend.RenderTarget[0];
+        super::RecordedPipeline {
+            elements: self
+                .elements()
+                .into_iter()
+                .map(|e| super::RecordedElement {
+                    slot: e.slot,
+                    format: e.format,
+                    offset: e.offset,
+                    per_instance: e.per_instance,
+                })
+                .collect(),
+            rtv_formats: self.targets.RTFormats[..self.targets.NumRenderTargets as usize]
+                .iter()
+                .map(|f| f.0 as u32)
+                .collect(),
+            dsv_format: self.depth_format.0 as u32,
+            blend_enable: t.BlendEnable.as_bool(),
+            blend: [
+                t.SrcBlend.0 as u32,
+                t.DestBlend.0 as u32,
+                t.BlendOp.0 as u32,
+                t.SrcBlendAlpha.0 as u32,
+                t.DestBlendAlpha.0 as u32,
+                t.BlendOpAlpha.0 as u32,
+            ],
+            logic_op: t.LogicOp.0 as u32,
+            write_mask: t.RenderTargetWriteMask as u32,
+            depth_enable: self.depth.DepthEnable.as_bool(),
+            depth_write: self.depth.DepthWriteMask.0 != 0,
+            depth_func: self.depth.DepthFunc.0 as u32,
+            sample_count: self.samples.Count,
+            cull_mode: self.rasterizer.CullMode.0 as u32,
+            front_ccw: self.rasterizer.FrontCounterClockwise.as_bool(),
+            fill_solid: self.rasterizer.FillMode.0 == D3D12_FILL_MODE_SOLID.0,
+        }
+    }
 }
 
 /// One input element: vertex buffer slot, byte offset, format.

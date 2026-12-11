@@ -587,6 +587,64 @@ pub(crate) fn shader_hashes(this: This) -> Vec<(&'static str, String)> {
     p.shaders.iter().map(|s| (s.stage, s.hash.clone())).collect()
 }
 
+/// One recorded input-layout element (owned plain data; `offset` has
+/// `D3D12_APPEND_ALIGNED_ELEMENT` already resolved, as the host path
+/// resolves it). `format` is the raw DXGI_FORMAT value.
+#[cfg(feature = "vulkan")]
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct RecordedElement {
+    pub slot: u32,
+    pub format: u32,
+    pub offset: u32,
+    pub per_instance: bool,
+}
+
+/// A graphics pipeline's declared fixed-function state, owned plain
+/// data for the Vulkan recorder (`Record::SetPipeline` payload; DS2
+/// `pso.rs` Option A). Raw D3D12 enum values as u32 — mapping to
+/// Vulkan is the consumer's job, with named refusals for the
+/// unmappable. `None` from [`recorded_desc`] for compute pipelines
+/// and null pipelines.
+#[cfg(feature = "vulkan")]
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct RecordedPipeline {
+    /// Input-layout elements in declaration order (list index = the
+    /// VS Input location the emitter numbers by, per the pso contract).
+    pub elements: Vec<RecordedElement>,
+    /// RTV formats (DXGI_FORMAT values) in attachment order.
+    pub rtv_formats: Vec<u32>,
+    /// DSV format (DXGI_FORMAT value; 0 = none).
+    pub dsv_format: u32,
+    /// Attachment 0 blend state (raw D3D12 enum values).
+    pub blend_enable: bool,
+    pub blend: [u32; 6],
+    pub logic_op: u32,
+    pub write_mask: u32,
+    /// Depth-stencil state (attachment-0 relevant subset).
+    pub depth_enable: bool,
+    pub depth_write: bool,
+    pub depth_func: u32,
+    /// MSAA sample count.
+    pub sample_count: u32,
+    /// Rasterizer state (raw D3D12 enum values).
+    pub cull_mode: u32,
+    pub front_ccw: bool,
+    pub fill_solid: bool,
+}
+
+/// The recorded fixed-function descriptor of a pipeline, for the
+/// Vulkan recorder's `SetPipeline` payload. Available from creation:
+/// the graphics state is owned by the pending host pipeline, not by
+/// the (possibly still-queued) host pipeline itself.
+#[cfg(feature = "vulkan")]
+pub(crate) fn recorded_desc(this: This) -> Option<RecordedPipeline> {
+    if this.is_null() {
+        return None;
+    }
+    let p = pipeline(this);
+    p.host.graphics.as_ref().map(|g| g.recorded_desc())
+}
+
 /// The translation of a recorded shader, with its refusal reason when it has
 /// none (Claude 1040 Q3: a refusal must always carry a named reason; a bare
 /// `None` from [`Shader::translated`] loses it — the `OnceLock` stores the

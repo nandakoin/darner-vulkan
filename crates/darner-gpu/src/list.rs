@@ -2009,6 +2009,7 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
     #[cfg(feature = "vulkan")]
     crate::vulkan::record_cmd(this as usize, crate::vulkan::guest_cmds::Record::SetPipeline {
         shaders: crate::pipeline::shader_hashes(pipeline),
+        desc: crate::pipeline::recorded_desc(pipeline).map(Box::new),
     });
     crate::pipeline::bound(pipeline);
     with_state(this, |_, state| state.set_pipeline(pipeline));

@@ -63,7 +63,14 @@ pub enum Record {
     /// per-pipeline draw/dispatch ranking Claude asked for in 0470. The hash
     /// is the BLAKE3 first 8 bytes of the shader container bytes (not the
     /// pipeline pointer, which changes between runs).
-    SetPipeline { shaders: Vec<(&'static str, String)> },
+    SetPipeline {
+        shaders: Vec<(&'static str, String)>,
+        /// The pipeline's declared fixed-function state (input layout,
+        /// RTV/DSV formats, blend/depth/rasterizer), recorded at bind
+        /// time for the pso consumer (DS2 Option A). `None` for compute
+        /// pipelines.
+        desc: Option<Box<crate::pipeline::RecordedPipeline>>,
+    },
     /// `IASetVertexBuffers`: the first slot, and per slot the guest address,
     /// size and stride of the buffer (`VertexView`). The replay consumer
     /// resolves the address through the address table (`vulkan/addresses.rs`)
@@ -229,7 +236,7 @@ impl FrameCounts {
                 Record::CopyTexture => fc.copy_texture += 1,
                 Record::CopyResource => fc.copy_resource += 1,
                 Record::Barrier => fc.barrier += 1,
-                Record::SetPipeline { shaders } => {
+                Record::SetPipeline { shaders, .. } => {
                     fc.set_pipeline += 1;
                     let key = shaders.iter().map(|(s, h)| format!("{s}:{h}")).collect::<Vec<_>>().join(" ");
                     current_pipe = Some(key.clone());
@@ -633,10 +640,10 @@ mod tests {
     fn frame_counts_track_pipelines() {
         let _lock = lock();
         let _ = take_stream();
-        record(1, Record::SetPipeline { shaders: vec![("vs", "abc12345".into()), ("ps", "def67890".into())] });
+        record(1, Record::SetPipeline { shaders: vec![("vs", "abc12345".into()), ("ps", "def67890".into())], desc: None });
         record(1, Record::Draw { vertices: 3, instances: 1, start_vertex: 0, start_instance: 0 });
         record(1, Record::Draw { vertices: 6, instances: 1, start_vertex: 0, start_instance: 0 });
-        record(1, Record::SetPipeline { shaders: vec![("cs", "fff00000".into())] });
+        record(1, Record::SetPipeline { shaders: vec![("cs", "fff00000".into())], desc: None });
         record(1, Record::DrawIndexed { indices: 12, instances: 1, start_index: 0, vertex_offset: 0, start_instance: 0 });
         record(1, Record::Dispatch { x: 1, y: 1, z: 1 });
         let _ = take_stream();
