@@ -235,6 +235,7 @@ mod tests {
     /// ends, and resets so the same buffer can be recorded again.
     #[test]
     fn a_pool_records_ends_and_resets() {
+        let _device_guard = super::super::device::device_test_guard();
         let Some(runtime) = Runtime::get() else {
             return;
         };
@@ -264,6 +265,7 @@ mod tests {
     /// allocated each time, and `ready` counts it.
     #[test]
     fn a_given_back_buffer_is_reused() {
+        let _device_guard = super::super::device::device_test_guard();
         let Some(runtime) = Runtime::get() else {
             return;
         };

@@ -18,6 +18,7 @@ use ash::vk;
 /// The device comes up and reports the features the port needs.
 #[test]
 fn device_comes_up() {
+    let _device_guard = super::device::device_test_guard();
     let Some(runtime) = Runtime::get() else {
         eprintln!("vulkan: no device on this machine, skipping");
         return;
@@ -59,6 +60,7 @@ fn device_comes_up() {
 /// The whole bottom of the stack in one test.
 #[test]
 fn buffer_round_trip() {
+    let _device_guard = super::device::device_test_guard();
     let Some(runtime) = Runtime::get() else {
         eprintln!("vulkan: no device on this machine, skipping");
         return;
@@ -262,6 +264,7 @@ fn buffer_round_trip() {
 /// Every heap kind resolves to a memory type on this card.
 #[test]
 fn memory_kinds_resolve() {
+    let _device_guard = super::device::device_test_guard();
     let Some(runtime) = Runtime::get() else {
         eprintln!("vulkan: no device on this machine, skipping");
         return;

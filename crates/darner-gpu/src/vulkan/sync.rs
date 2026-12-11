@@ -284,6 +284,7 @@ mod tests {
     /// A timeline starts at 0, and a submission that signals 1 reaches it.
     #[test]
     fn a_timeline_counts_up_with_a_submission() {
+        let _device_guard = super::super::device::device_test_guard();
         let Some(runtime) = Runtime::get() else {
             return;
         };
@@ -310,6 +311,7 @@ mod tests {
     /// A wait on a value nobody signals times out rather than hanging.
     #[test]
     fn a_wait_on_an_unreached_value_times_out() {
+        let _device_guard = super::super::device::device_test_guard();
         let Some(runtime) = Runtime::get() else {
             return;
         };
@@ -328,6 +330,7 @@ mod tests {
     /// its signal proves it ran.
     #[test]
     fn a_recorded_buffer_is_submitted_and_waited_for() {
+        let _device_guard = super::super::device::device_test_guard();
         use super::super::cmd::Pool;
 
         let Some(runtime) = Runtime::get() else {
@@ -371,6 +374,7 @@ mod tests {
     /// window.
     #[test]
     fn a_frame_submit_waits_on_one_binary_semaphore_and_signals_another() {
+        let _device_guard = super::super::device::device_test_guard();
         use super::super::cmd::Pool;
 
         let Some(runtime) = Runtime::get() else {

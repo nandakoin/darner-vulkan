@@ -569,6 +569,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_cleared_frame_presents_on_a_real_window() {
+        let _device_guard = super::super::device::device_test_guard();
         let Some(runtime) = Runtime::get() else {
             eprintln!("skip: no Vulkan device (the card or the loader is not available)");
             return;
@@ -623,6 +624,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_frame_whose_picture_came_through_the_texture_path_presents() {
+        let _device_guard = super::super::device::device_test_guard();
         use super::super::memory::Kind;
         use super::super::resource::{
             self, Desc, Resource, DIMENSION_TEXTURE2D, FLAG_ALLOW_RENDER_TARGET,
