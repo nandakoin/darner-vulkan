@@ -488,14 +488,17 @@ fn make(
                         synth = Some((slot, buf));
                     }
                 }
-                // Format authority is the VS's declared input types
-                // (meta), not the recorded DXGI format: D3D12
-                // reinterprets freely (guest layouts declare float
-                // where the VS reads uint — measured Loc3/4 mismatch),
-                // Vulkan requires exact numeric-type match. Same bytes,
-                // meta-typed attribute.
+                // Format authority is the VS words themselves: validation
+                // compares attribute format against the Input variable
+                // pointee type in the module, and meta kinds disagreed
+                // with the words at Loc3/4 (measured: meta-driven
+                // R32_SFLOAT vs uint32). Scan wins; meta kind is the
+                // fallback for locations the scan cannot classify.
+                let scanned = vs_input_formats(&vs_words);
                 for attr in attributes.iter_mut() {
-                    if let Some((width, kind)) = by_loc.get(&attr.location) {
+                    if let Some(f) = scanned.get(&attr.location) {
+                        attr.format = *f;
+                    } else if let Some((width, kind)) = by_loc.get(&attr.location) {
                         attr.format = synth_format(*kind, *width);
                     }
                 }
@@ -806,6 +809,104 @@ fn zero_vertex_buffer(runtime: &Runtime) -> Option<vk::Buffer> {
     unsafe { device.unmap_memory(memory.0) };
     *held = Some((buffer, memory.0));
     Some(buffer)
+}
+
+/// Location -> VkFormat read straight off the VS words: Input
+/// variables' pointee scalar type + width (the exact comparison the
+/// validation layer performs). Only 16/32-bit scalar families map;
+/// anything else is absent here and the meta-kind fallback applies.
+fn vs_input_formats(words: &[u32]) -> std::collections::HashMap<u32, vk::Format> {
+    // SPIR-V numbers (spirv.hpp): OpTypeFloat=21 OpTypeInt=22
+    // OpTypeVector=23 OpTypePointer=32 OpVariable=59 OpDecorate=71;
+    // Location=30; Input storage class=1.
+    #[derive(Clone, Copy)]
+    enum Ty {
+        Float(u32),        // bits
+        Int(u32, bool),    // bits, signed
+        Vector(u32, u32),  // element type id, count
+        Pointer(u32),      // pointee type id
+    }
+    let mut types: std::collections::HashMap<u32, Ty> = std::collections::HashMap::new();
+    let mut loc_of: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+    let mut inputs: Vec<(u32, u32)> = Vec::new(); // (variable id, pointee type id)
+    let mut i = 5usize;
+    while i < words.len() {
+        let word = words[i];
+        let wc = (word >> 16) as usize;
+        let op = word & 0xffff;
+        if wc == 0 {
+            break;
+        }
+        let ops = &words[i + 1..(i + wc).min(words.len())];
+        match op {
+            21 if ops.len() >= 2 => {
+                types.insert(ops[0], Ty::Float(ops[1]));
+            }
+            22 if ops.len() >= 3 => {
+                types.insert(ops[0], Ty::Int(ops[1], ops[2] == 1));
+            }
+            23 if ops.len() >= 3 => {
+                types.insert(ops[0], Ty::Vector(ops[1], ops[2]));
+            }
+            32 if ops.len() >= 3 => {
+                types.insert(ops[0], Ty::Pointer(ops[2]));
+            }
+            71 if ops.len() >= 3 && ops[1] == 30 => {
+                loc_of.insert(ops[0], ops[2]);
+            }
+            59 if ops.len() >= 3 && ops[2] == 1 => {
+                if let Some(Ty::Pointer(pointee)) = types.get(&ops[0]).copied() {
+                    inputs.push((ops[1], pointee));
+                }
+            }
+            _ => {}
+        }
+        i += wc;
+    }
+    let mut out = std::collections::HashMap::new();
+    for (id, pointee) in inputs {
+        let Some(&loc) = loc_of.get(&id) else { continue };
+        // (is_float, bits, count); integer signedness split below.
+        let (class, bits, count) = match types.get(&pointee) {
+            Some(Ty::Float(b)) => (0u8, *b, 1),
+            Some(Ty::Int(b, s)) => (if *s { 1 } else { 2 }, *b, 1),
+            Some(Ty::Vector(elem, n)) => match types.get(elem) {
+                Some(Ty::Float(b)) => (0, *b, *n),
+                Some(Ty::Int(b, s)) => (if *s { 1 } else { 2 }, *b, *n),
+                _ => continue,
+            },
+            _ => continue,
+        };
+        let fmt = match (class, bits, count) {
+            (0, 32, 1) => vk::Format::R32_SFLOAT,
+            (0, 32, 2) => vk::Format::R32G32_SFLOAT,
+            (0, 32, 3) => vk::Format::R32G32B32_SFLOAT,
+            (0, 32, _) => vk::Format::R32G32B32A32_SFLOAT,
+            (0, 16, 1) => vk::Format::R16_SFLOAT,
+            (0, 16, 2) => vk::Format::R16G16_SFLOAT,
+            (0, 16, 3) => vk::Format::R16G16B16_SFLOAT,
+            (0, 16, _) => vk::Format::R16G16B16A16_SFLOAT,
+            (1, 32, 1) => vk::Format::R32_SINT,
+            (1, 32, 2) => vk::Format::R32G32_SINT,
+            (1, 32, 3) => vk::Format::R32G32B32_SINT,
+            (1, 32, _) => vk::Format::R32G32B32A32_SINT,
+            (1, 16, 1) => vk::Format::R16_SINT,
+            (1, 16, 2) => vk::Format::R16G16_SINT,
+            (1, 16, 3) => vk::Format::R16G16B16_SINT,
+            (1, 16, _) => vk::Format::R16G16B16A16_SINT,
+            (2, 32, 1) => vk::Format::R32_UINT,
+            (2, 32, 2) => vk::Format::R32G32_UINT,
+            (2, 32, 3) => vk::Format::R32G32B32_UINT,
+            (2, 32, _) => vk::Format::R32G32B32A32_UINT,
+            (2, 16, 1) => vk::Format::R16_UINT,
+            (2, 16, 2) => vk::Format::R16G16_UINT,
+            (2, 16, 3) => vk::Format::R16G16B16_UINT,
+            (2, 16, _) => vk::Format::R16G16B16A16_UINT,
+            _ => continue,
+        };
+        out.insert(loc, fmt);
+    }
+    out
 }
 
 fn push_range_of(layout: &descriptor::Layout) -> u32 {
