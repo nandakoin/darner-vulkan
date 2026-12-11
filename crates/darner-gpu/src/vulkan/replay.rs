@@ -1623,6 +1623,28 @@ fn make_mirrored_image(
     } else {
         0
     };
+    // View-side checks BEFORE allocating anything: a failure after
+    // create (upload/view) leaks the image+slot, and the retry
+    // loop then recreates it every frame until the suballocator
+    // exhausts (the 7f4b18e OOM spam, 19,726 lines).
+    let is_depth = super::format::is_depth(view_format as i32);
+    let aspect = if is_depth {
+        vk::ImageAspectFlags::DEPTH
+    } else {
+        vk::ImageAspectFlags::COLOR
+    };
+    let view_format_vk = super::format::vk_format_exact(view_format as i32);
+    if view_format_vk == vk::Format::UNDEFINED {
+        return None;
+    }
+    // SRV dimension word: 2 = TEXTURE1D, 3 = TEXTURE2D (v1 scope).
+    let view_dim = match srv_dim {
+        Some(2) => vk::ImageViewType::TYPE_1D,
+        Some(3) => vk::ImageViewType::TYPE_2D,
+        Some(_) => return None,
+        None if dimension == TEX1D => vk::ImageViewType::TYPE_1D,
+        None => vk::ImageViewType::TYPE_2D,
+    };
     // The image: typeless resources take the view's format (the one
     // format actually read); typed resources keep their own.
     let image_format = if super::format::is_typeless(res_format as i32) {
@@ -1651,7 +1673,11 @@ fn make_mirrored_image(
     )?;
     let image = match resource {
         super::resource::Resource::Image { image, .. } => image,
-        _ => return None,
+        other => {
+            // SAFETY: never submitted; nothing references it.
+            unsafe { super::resource::destroy(runtime, &allocator, other, slot) };
+            return None;
+        }
     };
     // SAFETY: fresh image with TRANSFER_DST|SAMPLED (create over-declares),
     // no other submission using it; `linear` is the packed mip 0.
@@ -1687,27 +1713,22 @@ fn make_mirrored_image(
         );
     }
     if !uploaded {
+        // SAFETY: the upload's own timeline wait completed (or the
+        // copy never ran); the image is this call's alone.
+        unsafe {
+            super::resource::destroy(
+                runtime,
+                &allocator,
+                super::resource::Resource::Image {
+                    image,
+                    format: vk::Format::UNDEFINED,
+                },
+                slot,
+            )
+        };
         return None;
     }
-    let is_depth = super::format::is_depth(view_format as i32);
-    let aspect = if is_depth {
-        vk::ImageAspectFlags::DEPTH
-    } else {
-        vk::ImageAspectFlags::COLOR
-    };
     transition_general(runtime, image, u32::from(mip_levels), 1, aspect);
-    let view_format_vk = super::format::vk_format_exact(view_format as i32);
-    if view_format_vk == vk::Format::UNDEFINED {
-        return None;
-    }
-    // SRV dimension word: 2 = TEXTURE1D, 3 = TEXTURE2D (v1 scope).
-    let view_dim = match srv_dim {
-        Some(2) => vk::ImageViewType::TYPE_1D,
-        Some(3) => vk::ImageViewType::TYPE_2D,
-        Some(_) => return None,
-        None if dimension == TEX1D => vk::ImageViewType::TYPE_1D,
-        None => vk::ImageViewType::TYPE_2D,
-    };
     let device = runtime.device();
     let make_view = |view_type: vk::ImageViewType| {
         let info = vk::ImageViewCreateInfo::default()
@@ -1724,7 +1745,21 @@ fn make_mirrored_image(
         // SAFETY: plain creation on a live image.
         unsafe { device.create_image_view(&info, None) }.ok()
     };
-    let sampled = make_view(view_dim)?;
+    let Some(sampled) = make_view(view_dim) else {
+        // SAFETY: upload completed (timeline waited); idle image.
+        unsafe {
+            super::resource::destroy(
+                runtime,
+                &allocator,
+                super::resource::Resource::Image {
+                    image,
+                    format: vk::Format::UNDEFINED,
+                },
+                slot,
+            )
+        };
+        return None;
+    };
     let storage = if is_depth {
         None
     } else {
