@@ -815,9 +815,10 @@ fn zero_vertex_buffer(runtime: &Runtime) -> Option<vk::Buffer> {
 /// validation layer performs). Only 16/32-bit scalar families map;
 /// anything else is absent here and the meta-kind fallback applies.
 fn vs_input_formats(words: &[u32]) -> std::collections::HashMap<u32, vk::Format> {
-    // SPIR-V numbers (spirv.hpp): OpTypeFloat=21 OpTypeInt=22
-    // OpTypeVector=23 OpTypePointer=32 OpVariable=59 OpDecorate=71;
-    // Location=30; Input storage class=1.
+    // SPIR-V numbers (spirv.hpp; writer.rs TYPE_INT=21/TYPE_FLOAT=22 —
+    // swapped here once, caught by the Loc3/4 uint32 mismatch):
+    // OpTypeInt=21 OpTypeFloat=22 OpTypeVector=23 OpTypePointer=32
+    // OpVariable=59 OpDecorate=71; Location=30; Input storage class=1.
     #[derive(Clone, Copy)]
     enum Ty {
         Float(u32),        // bits
@@ -838,10 +839,10 @@ fn vs_input_formats(words: &[u32]) -> std::collections::HashMap<u32, vk::Format>
         }
         let ops = &words[i + 1..(i + wc).min(words.len())];
         match op {
-            21 if ops.len() >= 2 => {
+            22 if ops.len() >= 2 => {
                 types.insert(ops[0], Ty::Float(ops[1]));
             }
-            22 if ops.len() >= 3 => {
+            21 if ops.len() >= 3 => {
                 types.insert(ops[0], Ty::Int(ops[1], ops[2] == 1));
             }
             23 if ops.len() >= 3 => {
@@ -1010,4 +1011,43 @@ fn unbacked_capability(runtime: &Runtime, words: &[u32]) -> Option<&'static str>
         i += wc;
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The word scan must read OpTypeInt=21 / OpTypeFloat=22 (spirv.hpp;
+    /// writer.rs TYPE_INT/TYPE_FLOAT). Swapped once in DS1's scan —
+    /// uint32 inputs at Loc3/4 came back R32_SFLOAT in-game across
+    /// three reruns. This hand-built module pins the assignment:
+    /// Loc3 = uint32 scalar, Loc4 = float32 scalar.
+    #[test]
+    fn input_formats_read_pointee_types_from_the_words() {
+        let inst = |op: u32, ops: &[u32]| {
+            let mut v = vec![((ops.len() as u32 + 1) << 16) | op];
+            v.extend_from_slice(ops);
+            v
+        };
+        let mut words = vec![0x0723_0203, 0x0001_0000, 0, 0, 0];
+        words.extend(inst(21, &[4, 32, 0])); // OpTypeInt %4 = 32-bit unsigned
+        words.extend(inst(22, &[5, 32])); // OpTypeFloat %5 = 32-bit
+        words.extend(inst(32, &[9, 1, 4])); // OpTypePointer Input %4
+        words.extend(inst(32, &[10, 1, 5])); // OpTypePointer Input %5
+        words.extend(inst(71, &[11, 30, 3])); // OpDecorate %11 Location 3
+        words.extend(inst(71, &[12, 30, 4])); // OpDecorate %12 Location 4
+        words.extend(inst(59, &[9, 11, 1])); // OpVariable Input %11
+        words.extend(inst(59, &[10, 12, 1])); // OpVariable Input %12
+        let got = vs_input_formats(&words);
+        assert_eq!(
+            got.get(&3).map(|f| f.as_raw()),
+            Some(vk::Format::R32_UINT.as_raw()),
+            "Loc3 is uint32"
+        );
+        assert_eq!(
+            got.get(&4).map(|f| f.as_raw()),
+            Some(vk::Format::R32_SFLOAT.as_raw()),
+            "Loc4 is float32"
+        );
+    }
 }
