@@ -1785,6 +1785,12 @@ fn mirrored_placed(
         Some(desc_words[1]),
         desc_words[3],
     );
+    // Only successes are cached: a texture whose pages have not
+    // streamed in yet (uncommitted) or whose detile failed this
+    // frame must retry on a later frame, not stay gated forever.
+    if made.is_none() {
+        return None;
+    }
     let mut held = PLACED_IMAGES.lock().unwrap_or_else(|e| e.into_inner());
     held.entry(key)
         .or_insert(made)
@@ -1862,6 +1868,11 @@ fn mirrored_image_registry(
         srv_dim,
         base_mip,
     );
+    // Only successes are cached (see mirrored_placed): failures
+    // retry on later frames once pages stream in.
+    if made.is_none() {
+        return None;
+    }
     let mut held = GUEST_IMAGES.lock().unwrap_or_else(|e| e.into_inner());
     held.entry(key)
         .or_insert(made)
