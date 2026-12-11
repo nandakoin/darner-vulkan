@@ -587,6 +587,149 @@ pub(crate) fn shader_hashes(this: This) -> Vec<(&'static str, String)> {
     p.shaders.iter().map(|s| (s.stage, s.hash.clone())).collect()
 }
 
+/// The translation of a recorded shader, with its refusal reason when it has
+/// none (Claude 1040 Q3: a refusal must always carry a named reason; a bare
+/// `None` from [`Shader::translated`] loses it — the `OnceLock` stores the
+/// `Option` and not the string).
+///
+/// `translated_with_reason(hash_prefix, stage)` resolves the recorded
+/// 16-hex-char prefix to the unique `Shader` in the table by prefix
+/// (the table is keyed by full BLAKE3, the recorder carries the first 16
+/// hex chars of `Shader::hash`). It **fails loudly** when two entries
+/// share the prefix (a collision is a table bug, never a guess), logs the
+/// full hash on lookup, and returns:
+///
+/// * `Ok(&Translated)` — the shader translated; the words come from
+///   `translated.host` through `vulkan::shader::words`;
+/// * `Err(reason)` — refused, with the reason: no entry matches, the
+///   prefix is ambiguous, the stage does not match the entry, or the
+///   translation itself refused (the emitter's error, kept below).
+#[cfg(feature = "vulkan")]
+pub(crate) fn translated_with_reason(
+    hash_prefix: &str,
+    stage: &str,
+) -> Result<&'static Translated, String> {
+    let shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(map) = shaders.as_ref() else {
+        return Err(format!(
+            "no shader table is live yet, so {stage}:{hash_prefix} cannot be looked up"
+        ));
+    };
+    let mut found: Option<&Shader> = None;
+    for s in map.values() {
+        if s.hash.starts_with(hash_prefix) {
+            if found.is_some() {
+                let a = found.unwrap().hash.clone();
+                let b = s.hash.clone();
+                return Err(format!(
+                    "prefix {hash_prefix} is ambiguous: {a} and {b} share it; \
+                     refusing to guess which shader a draw means"
+                ));
+            }
+            found = Some(s);
+        }
+    }
+    let Some(shader) = found else {
+        return Err(format!(
+            "no shader in the table starts with {hash_prefix} ({stage}); it was never \
+             bound to a pipeline this run"
+        ));
+    };
+    // The full hash, logged on lookup (Claude 1040 Q3, second condition).
+    tracing::debug!(
+        prefix = %hash_prefix,
+        stage,
+        full_hash = %shader.hash,
+        "vulkan: shader lookup by prefix"
+    );
+    if shader.stage != stage {
+        return Err(format!(
+            "the shader {hash_prefix} is a {} shader in the table, not the {stage} \
+             this pipeline key names",
+            shader.stage
+        ));
+    }
+    match shader.translated() {
+        Some(t) => Ok(leak_ref(t)),
+        None => Err(format!(
+            "shader {hash_prefix} ({stage}) does not translate: {}",
+            translation_error(shader)
+        )),
+    }
+}
+
+/// Why [`Shader::translated`] is `None` for `shader`, named.
+///
+/// The `OnceLock<Option<Translated>>` discards the `Err(String)` from
+/// `translate`, so the reason is *re-derived* cheaply here: the same
+/// `translate` call the cell ran, asking only for its error. That is a
+/// second translation attempt only on the refusal path, and refusals are
+/// logged once (the cell is set), so the cost is a log line, not a hot
+/// path. The `quad` cell / quad variants are not consulted: the replay
+/// consumer uses the plain translation.
+#[cfg(feature = "vulkan")]
+fn translation_error(shader: &Shader) -> String {
+    match translate(&shader.container, false) {
+        Ok(_) => "it translates but is not in the table's cell (a bug; ask DS1)".to_string(),
+        Err(e) => e,
+    }
+}
+
+/// A `&Translated` that outlives the table lock: the `Shader` is held by
+/// `Arc` in a table entry that is never removed (the table only grows —
+/// see [`shader`]), so the reference is stable for the process. The
+/// value comes from `OnceLock<Option<Translated>>`, whose contents are
+/// never replaced once set.
+///
+/// # Safety
+/// The caller must not hold this past a table clear. There is no clear:
+/// entries are inserted by [`shader`] and never removed, and
+/// `Translated` is never moved out of its `OnceLock`. The lifetime is
+/// therefore effectively `'static`; this helper is the one place that
+/// claim is made, so it stays easy to audit if that ever changes.
+#[cfg(feature = "vulkan")]
+fn leak_ref(t: &Translated) -> &'static Translated {
+    // SAFETY: see the doc above — the cell is never cleared or replaced,
+    // and the table never removes entries.
+    unsafe { &*(t as *const Translated) }
+}
+
+/// The translated SPIR-V words for a recorded `(hash prefix, stage)` pair,
+/// or why there are none (Claude 1040 Q3, the toggle-off path).
+///
+/// Composes [`translated_with_reason`] with `vulkan::shader::words`, so
+/// every refusal — unknown hash, ambiguous prefix, stage mismatch,
+/// emitter refusal, empty SPIR-V — is a named `Err`, never a bare `None`.
+#[cfg(feature = "vulkan")]
+pub(crate) fn translated_words_for_hash(
+    hash_prefix: &str,
+    stage: &str,
+) -> Option<Vec<u32>> {
+    match translated_with_reason(hash_prefix, stage) {
+        Ok(t) => match crate::vulkan::shader::words(&t.host) {
+            Ok(w) => Some(w),
+            Err(r) => {
+                tracing::error!(
+                    hash = %hash_prefix,
+                    stage,
+                    reason = %r.reason(),
+                    "vulkan: replay: a translated shader has no SPIR-V words"
+                );
+                None
+            }
+        },
+        Err(reason) => {
+            tracing::error!(
+                hash = %hash_prefix,
+                stage,
+                reason = %reason,
+                "vulkan: replay: refusing a draw whose shader lookup failed"
+            );
+            None
+        }
+    }
+}
+
 /// The host pipeline of a title pipeline; `None` if one of its shaders does
 /// not translate, the host refuses it, or it is still being made (its first
 /// use starts that, see [`make`]).

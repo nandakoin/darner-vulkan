@@ -160,14 +160,26 @@ pub(crate) fn show() -> Option<bool> {
     let Some(driver) = held.as_mut() else {
         return None;
     };
+    // The format the executor's pipelines must be made for: this driver's
+    // swapchain selected it, so it cannot disagree with the image drawn.
+    // Set every frame, so a resize/rebuild is picked up without a rebuild
+    // hook having to remember.
+    super::replay::set_present_format(driver.format());
     let n = SHOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-    // Replay: take the recorded command stream and walk it. The last ClearRtv
-    // before Present is almost always the backbuffer clear (games clear the
-    // backbuffer last, then present). This is a heuristic -- not a resource
-    // bridge -- but it is the cheapest path to showing the guest's own clear
-    // colour on the swapchain image instead of the breathing placeholder.
-    let stream = super::guest_cmds::take_stream();
+    // Replay: take the recorded command stream in **execute order** and walk
+    // it. The last ClearRtv before Present is almost always the backbuffer
+    // clear (games clear the backbuffer last, then present). This is a
+    // heuristic -- not a resource bridge -- but it is the cheapest path to
+    // showing the guest's own clear colour on the swapchain image instead of
+    // the breathing placeholder.
+    //
+    // The order is `ExecuteCommandLists`' argument order (Claude 1150 Q1,
+    // option (b)): `queue::execute` pushes the submitted list pointers onto
+    // the order vector, and [`super::guest_cmds::take_frame_stream`] drains
+    // in that order (plus a counted HashMap-order fallback for any list
+    // that recorded but was never submitted this frame).
+    let stream = super::guest_cmds::take_frame_stream();
     let fc = super::guest_cmds::frame_counts();
     // Replay scaffold: walk the drained stream once (state + blocked-reason
     // counts into coverage) and optionally dump it. This decides nothing
@@ -189,7 +201,17 @@ pub(crate) fn show() -> Option<bool> {
     // The colour to present: the last guest clear if we found one, else the
     // recorded `record_guest_clear` (which may be from an earlier list), else
     // the breathing near-black.
-    let (colour, from_guest) = if let Some(c) = last_guest_clear {
+    //
+    // Proof 2a (Claude 1040 Q1): with the magenta kill-switch clear on, the
+    // frame presented is magenta regardless of the guest's clear. That is
+    // the weaker proof on purpose — it needs no draw at all, only the
+    // present path — and it is named as 2a so nobody mistakes it for the
+    // draw proof (2). The magenta branch is chosen here, at the one place
+    // the presented colour is decided, so `from_guest` stays false and the
+    // log does not claim the guest chose it.
+    let (colour, from_guest) = if super::replay::magenta_clear_on() {
+        (super::replay::MAGENTA, false)
+    } else if let Some(c) = last_guest_clear {
         (c, true)
     } else {
         match guest_clear() {
@@ -199,7 +221,42 @@ pub(crate) fn show() -> Option<bool> {
     };
 
     let clear = Clear { colour, store: true };
-    let shown = driver.present_clear(runtime, clear);
+
+    // Proof 2 (Claude 1150 Q1/Q2): with the draw kill-switch on, the frame
+    // is drawn — the guest's clear first, then `replay::execute` recording
+    // the first resolvable draw with the solid pair into the acquired
+    // image (option (b)); with it off, the guest's own translated shaders
+    // off the same drained stream. The `052a` counting and the blocked-
+    // reason counts run in `walk` either way.
+    let solid_on = super::replay::solid_draw_asked();
+    let stream_ref = &stream;
+    // One path for both toggle states: `execute` reads the kill-switch
+    // itself — solid pair when on, the guest's own translated shaders (with
+    // named refusals, never a silent black) when off. The magenta clear
+    // above has already chosen this frame's clear; the draw is recorded
+    // over it in the same pass. The report escapes through the cell; the
+    // present result is the `Option<bool>` the rest of `show` consumes.
+    let mut captured: Option<super::replay::ExecReport> = None;
+    let shown = driver.present_drawn(runtime, clear, |rt, cmd, extent| {
+        let rep = super::replay::execute(rt, cmd, extent, stream_ref);
+        captured = Some(rep.clone());
+        rep
+    });
+    if let Some(rep) = &captured {
+        tracing::info!(
+            frame = n,
+            drawn = rep.drawn,
+            solid_replaced = rep.solid_replaced,
+            refused = rep.refused,
+            not_recorded = rep.not_recorded,
+            skipped_refused_dispatches = rep.skipped_refused_dispatches,
+            approximate = rep.approximate,
+            kill_switch = if solid_on { "draw-solid" } else { "off" },
+            "vulkan: replay execute report (draws translated: {}): first_draw={:?}",
+            rep.drawn,
+            rep.first_draw_pipeline
+        );
+    }
 
     // Claude's 0520 order: log whenever the frame shape changes, with frame
     // index and pipeline hashes per shape. Also log every 60 frames as a

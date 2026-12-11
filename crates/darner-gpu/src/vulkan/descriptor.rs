@@ -29,7 +29,7 @@
 //! | `space1`, `u<i>` (texture) | set 1, binding `ROOT_UAV_IMAGE_BASE + i` as a **storage image** | typed texture UAVs (`textureStore`) |
 //! | `ResourceDescriptorHeap[]` | set 2, binding 0, a bindless array | every view, `nonuniformEXT`-indexed |
 //! | `SamplerDescriptorHeap[]` | set 2, binding 1, a bindless array | every sampler, same |
-//! | `ResourceDescriptorHeap[]` (sampled) | set 2, binding 2, `COMBINED_IMAGE_SAMPLER` | textures read with `sample` |
+//! | `ResourceDescriptorHeap[]` (sampled) | set 2, binding 2, `SAMPLED_IMAGE` | textures read with `sample` (sampler from binding 1) |
 //! | `ResourceDescriptorHeap[]` (storage) | set 2, binding 3, `STORAGE_IMAGE` | textures written with `textureStore` |
 //!
 //! A typed texture UAV gets its own base (`ROOT_UAV_IMAGE_BASE`) rather than
@@ -117,20 +117,20 @@ pub(crate) const SET_COUNT: u32 = 3;
 /// `HEAP_VIEWS` is the bindless `ResourceDescriptorHeap[]` as **buffers**
 /// (`STORAGE_BUFFER`): the title reads raw buffers through it
 /// (`rawBufferStore` to the loop-report slot, structured loads). `HEAP_IMAGES`
-/// is the same heap as **sampled images** (`COMBINED_IMAGE_SAMPLER`): a texture
+/// is the same heap as **bare sampled images** (`SAMPLED_IMAGE`): a texture
 /// read through `ResourceDescriptorHeap[index]` with `createHandleFromHeap`
-/// needs an `OpTypeImage`/`OpTypeSampledImage`, which only a
-/// `SAMPLED_IMAGE`/`COMBINED_IMAGE_SAMPLER` descriptor can be -- a
-/// `STORAGE_BUFFER` cannot be sampled. `COMBINED_IMAGE_SAMPLER` rather than
-/// `SAMPLED_IMAGE` + a separate sampler because the title's heap sampler
-/// travels with the view in the same heap index, so the shader gets a ready
-/// `OpTypeSampledImage` from one index and no separate sampler binding.
-/// `HEAP_SAMPLERS` remains for the cases the title samples with an explicit
-/// sampler index (a `SamplerDescriptorHeap[]` read).
+/// needs an `OpTypeImage` with `sampled = 1`, which only a
+/// `SAMPLED_IMAGE` descriptor can be -- a `STORAGE_BUFFER` cannot be
+/// sampled. Bare, not `COMBINED_IMAGE_SAMPLER`, and the sampler is a
+/// separate heap (`HEAP_SAMPLERS`, binding 1) combined per sample with
+/// `OpSampledImage` in the emitter: the title's sampler index is a runtime
+/// value (`lower.rs` builds `[image, sampler]` args), not necessarily the
+/// image's index, so baking it into the image descriptor would be wrong.
+/// One array variable per distinct `(Dim, arrayed)` aliases this binding.
 ///
 /// `HEAP_UAV_IMAGES` is the heap's **storage** images (`STORAGE_IMAGE`): a
 /// `textureStore` through `ResourceDescriptorHeap[index]` writes an
-/// `OpTypeImage` declared `sampled = 2`, which a `COMBINED_IMAGE_SAMPLER`
+/// `OpTypeImage` declared `sampled = 2`, which a `SAMPLED_IMAGE`
 /// (`sampled = 1`) cannot be. It is a separate array, not a reuse of
 /// `HEAP_IMAGES`, because the descriptor type differs -- one binding, one type.
 /// Same bindless shape as the other heaps.
@@ -275,12 +275,17 @@ impl Layout {
                 .binding(HEAP_SAMPLERS)
                 .descriptor_type(vk::DescriptorType::SAMPLER)
                 .descriptor_count(runtime.features.max_sampler_descriptors.max(1)),
+            // Bare sampled images: the emitter declares `OpTypeImage`
+            // `sampled = 1` arrays here (one per `(Dim, arrayed)`, all
+            // aliased to this binding) and combines with the sampler heap
+            // via `OpSampledImage` per sample. A `COMBINED_IMAGE_SAMPLER`
+            // binding would make those pipelines fail to validate.
             vk::DescriptorSetLayoutBinding::default()
                 .binding(HEAP_IMAGES)
-                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
                 .descriptor_count(runtime.features.max_sampled_images.max(1)),
             // Storage images for `textureStore`: an `OpTypeImage` declared
-            // `sampled = 2`, which a `COMBINED_IMAGE_SAMPLER` cannot be.
+            // `sampled = 2`, which a `SAMPLED_IMAGE` cannot be.
             vk::DescriptorSetLayoutBinding::default()
                 .binding(HEAP_UAV_IMAGES)
                 .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
@@ -458,10 +463,11 @@ impl Pool {
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::STORAGE_BUFFER)
                 .descriptor_count(sets * views),
-            // The image heap (set 2, binding 2) is `COMBINED_IMAGE_SAMPLER`,
-            // one per `ResourceDescriptorHeap` slot the title may sample from.
+            // The image heap (set 2, binding 2) is bare `SAMPLED_IMAGE`,
+            // one per `ResourceDescriptorHeap` slot the title may sample
+            // from; the sampler lives in the separate sampler heap.
             vk::DescriptorPoolSize::default()
-                .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .ty(vk::DescriptorType::SAMPLED_IMAGE)
                 .descriptor_count(sets * views),
             // The storage-image heap (set 2, binding 3) for `textureStore`,
             // sized by the card's own storage-image limit.
@@ -608,37 +614,36 @@ pub(crate) fn write_image(
     unsafe { runtime.device().update_descriptor_sets(&[write], &[]) };
 }
 
-/// Writes one sampled image **and its sampler** into the bindless image heap
+/// Writes one bare sampled image into the bindless image heap
 /// (set 2, binding [`HEAP_IMAGES`]).
 ///
-/// The image heap is `COMBINED_IMAGE_SAMPLER`: one descriptor carries both the
-/// image view and the sampler, so the shader reads `ResourceDescriptorHeap[i]`
-/// and gets a ready `OpTypeSampledImage` with no separate sampler binding. This
-/// is the write the title's `createHandleFromHeap(index, sampler=false)` leads
-/// to when the heap slot holds a texture.
+/// The image heap is `SAMPLED_IMAGE`: the descriptor carries the image view
+/// only, and the sampler comes from the separate sampler heap
+/// ([`write_sampler`], binding [`HEAP_SAMPLERS`]), combined per sample with
+/// `OpSampledImage` in the emitter. This is the write the title's
+/// `createHandleFromHeap(index, sampler=false)` leads to when the heap slot
+/// holds a texture.
 ///
 /// `layout` is the layout the image will be in when the shader samples it -- the
 /// port keeps in-use images in `GENERAL`, or `SHADER_READ_ONLY_OPTIMAL` for a
 /// sampled-only one.
-pub(crate) fn write_combined(
+pub(crate) fn write_sampled_image(
     runtime: &Runtime,
     set: vk::DescriptorSet,
     array_element: u32,
     view: vk::ImageView,
-    sampler: vk::Sampler,
     layout: vk::ImageLayout,
 ) {
     let image_info = [vk::DescriptorImageInfo::default()
         .image_view(view)
-        .sampler(sampler)
         .image_layout(layout)];
     let write = vk::WriteDescriptorSet::default()
         .dst_set(set)
         .dst_binding(HEAP_IMAGES)
         .dst_array_element(array_element)
-        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
         .image_info(&image_info);
-    // SAFETY: the set, view and sampler outlive the call; the set is writable
+    // SAFETY: the set and view outlive the call; the set is writable
     // after binding.
     unsafe { runtime.device().update_descriptor_sets(&[write], &[]) };
 }
@@ -1019,15 +1024,15 @@ mod tests {
         }
     }
 
-    /// The image heap (set 2, binding [`HEAP_IMAGES`]) takes a
-    /// `COMBINED_IMAGE_SAMPLER`: a real image view plus a sampler written into
-    /// one heap slot, which is what the title's `ResourceDescriptorHeap[i]`
-    /// texture read needs. A `COMBINED_IMAGE_SAMPLER` descriptor with a missing
-    /// sampler or a `STORAGE_BUFFER`-typed binding would be a validation error,
+    /// The image heap (set 2, binding [`HEAP_IMAGES`]) takes a bare
+    /// `SAMPLED_IMAGE`: a real image view written into one heap slot, which is
+    /// what the title's `ResourceDescriptorHeap[i]` texture read needs (the
+    /// sampler is a separate heap slot, combined in-shader). Writing the
+    /// wrong descriptor type into this binding would be a validation error,
     /// so reaching the end without one is the proof the texture path's
     /// descriptor is well-formed.
     #[test]
-    fn the_image_heap_takes_a_combined_image_sampler() {
+    fn the_image_heap_takes_a_sampled_image() {
         let Some(runtime) = Runtime::get() else {
             return;
         };
@@ -1081,15 +1086,10 @@ mod tests {
         // SAFETY: plain creation.
         let sampler = unsafe { runtime.device().create_sampler(&sampler_info, None) }.expect("sampler");
 
-        // Write the combined image sampler into heap slot 7.
-        write_combined(
-            runtime,
-            set2,
-            7,
-            view,
-            sampler,
-            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-        );
+        // Write the bare sampled image into heap slot 7, and its sampler
+        // into the sampler heap (the two-heap shape the emitter declares).
+        write_sampled_image(runtime, set2, 7, view, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        write_sampler(runtime, set2, 7, sampler);
 
         // Reaching here without a driver error is the assertion.
         // SAFETY: nothing was bound or submitted.
@@ -1109,7 +1109,7 @@ mod tests {
     /// which is what the title's `textureStore` through
     /// `ResourceDescriptorHeap[i]` needs. A `STORAGE_IMAGE` needs
     /// `STORAGE` usage and `GENERAL` layout, and the descriptor type must be
-    /// `STORAGE_IMAGE` -- a `COMBINED_IMAGE_SAMPLER` there would be a
+    /// `STORAGE_IMAGE` -- a `SAMPLED_IMAGE` there would be a
     /// validation error, so reaching the end is the proof the write path for
     /// typed UAVs is well-formed.
     #[test]

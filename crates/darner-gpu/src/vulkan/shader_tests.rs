@@ -1303,8 +1303,9 @@ fn atomic_compare_exchange_dispatches_and_reads_back() {
 /// heap (`createHandleFromHeap` → an access chain into the sampled-image heap)
 /// and writes the red channel to a root UAV.
 ///
-/// The host uploads a 1×1 texture of a known colour, binds it as a
-/// `COMBINED_IMAGE_SAMPLER` at set 2 binding 2 (the image heap), dispatches one
+/// The host uploads a 1×1 texture of a known colour, binds it as a bare
+/// `SAMPLED_IMAGE` at set 2 binding 2 (the image heap) with the sampler in
+/// the separate sampler heap at binding 1, dispatches one
 /// thread, and reads the UAV back. The readback proves `sample.f32` lowered to
 /// `OpImageSampleExplicitLod` and that the texel reached the UAV.
 #[test]
@@ -1357,7 +1358,7 @@ fn sample_texture_dispatches_and_reads_back() {
         .stage_flags(vk::ShaderStageFlags::COMPUTE);
     let heap_binding = vk::DescriptorSetLayoutBinding::default()
         .binding(2)
-        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
         .descriptor_count(1)
         .stage_flags(vk::ShaderStageFlags::COMPUTE);
     let set2_bindings = [sampler_heap_binding, heap_binding];
@@ -1451,7 +1452,7 @@ fn sample_texture_dispatches_and_reads_back() {
     let sampler = unsafe { device.create_sampler(&sampler_info, None) }.expect("vkCreateSampler");
 
     // The descriptor pool: one storage buffer (set 1), one sampler and one
-    // combined image sampler (set 2's two heap bindings).
+    // bare sampled image (set 2's two heap bindings).
     let pool_sizes = [
         vk::DescriptorPoolSize::default()
             .ty(vk::DescriptorType::STORAGE_BUFFER)
@@ -1460,7 +1461,7 @@ fn sample_texture_dispatches_and_reads_back() {
             .ty(vk::DescriptorType::SAMPLER)
             .descriptor_count(1),
         vk::DescriptorPoolSize::default()
-            .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .ty(vk::DescriptorType::SAMPLED_IMAGE)
             .descriptor_count(1),
     ];
     let pool_info = vk::DescriptorPoolCreateInfo::default().pool_sizes(&pool_sizes).max_sets(3);
@@ -1483,15 +1484,16 @@ fn sample_texture_dispatches_and_reads_back() {
         .dst_binding(2048)
         .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
         .buffer_info(&buf_writes);
+    // Bare sampled image: view only, no sampler baked in (the sampler is
+    // the separate binding-1 write below, combined in-shader).
     let img_write = vk::DescriptorImageInfo::default()
         .image_view(view)
-        .sampler(sampler)
         .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
     let img_writes = [img_write];
     let heap_write = vk::WriteDescriptorSet::default()
         .dst_set(set2)
         .dst_binding(2)
-        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
         .image_info(&img_writes);
     // The sampler heap (binding 1): the shader loads its sampler from here, at
     // the index the fixture names, which is why the two are separate writes.

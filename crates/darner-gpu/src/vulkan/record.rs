@@ -638,6 +638,93 @@ pub(crate) fn draw_clear_frame(
     unsafe { device.cmd_pipeline_barrier2(cmd, &dependency) };
 }
 
+/// One drawn frame into a swapchain-bound image: the clear, then the
+/// caller's draws in the same open pass, then out to `PRESENT_SRC_KHR`.
+///
+/// [`draw_clear_frame`]'s sibling for the replay consumer (Claude 1150
+/// option (b)): the clear comes from the guest's own records, the draws
+/// from the drained stream. `record` runs between the clear and the pass
+/// end, drawing into the acquired image's view; what it records is the
+/// caller's count. The barriers are the same edges [`draw_clear_frame`]
+/// uses — `UNDEFINED` in (an acquire discards), out to present src.
+pub(crate) fn drawn_frame<F>(
+    runtime: &Runtime,
+    cmd: vk::CommandBuffer,
+    image: vk::Image,
+    view: vk::ImageView,
+    extent: vk::Extent2D,
+    clear: Clear,
+    record: F,
+) where
+    F: FnOnce(&Runtime, vk::CommandBuffer),
+{
+    let device = runtime.device();
+    let range = vk::ImageSubresourceRange {
+        aspect_mask: vk::ImageAspectFlags::COLOR,
+        base_mip_level: 0,
+        level_count: 1,
+        base_array_layer: 0,
+        layer_count: 1,
+    };
+    let to_colour = vk::ImageMemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
+        .src_access_mask(vk::AccessFlags2::empty())
+        .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+        .dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+        .old_layout(vk::ImageLayout::UNDEFINED)
+        .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .image(image)
+        .subresource_range(range);
+    let dependency =
+        vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&to_colour));
+    // SAFETY: `cmd` is recording and the barrier names a live image.
+    unsafe { device.cmd_pipeline_barrier2(cmd, &dependency) };
+
+    let colour = Colour {
+        view,
+        resolve: vk::ImageView::null(),
+        load: vk::AttachmentLoadOp::CLEAR,
+        store: if clear.store {
+            vk::AttachmentStoreOp::STORE
+        } else {
+            vk::AttachmentStoreOp::DONT_CARE
+        },
+        layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+        clear: vk::ClearValue {
+            color: vk::ClearColorValue {
+                float32: clear.colour,
+            },
+        },
+    };
+    let area = vk::Rect2D {
+        offset: vk::Offset2D { x: 0, y: 0 },
+        extent,
+    };
+    begin_rendering(runtime, cmd, area, &[colour], None);
+    set_viewport(runtime, cmd, 0.0, 0.0, extent.width as f32, extent.height as f32, 0.0, 1.0);
+    set_scissor(runtime, cmd, 0, 0, extent.width, extent.height);
+    record(runtime, cmd);
+    end_rendering(runtime, cmd);
+
+    let from_colour = vk::ImageMemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+        .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+        .dst_stage_mask(vk::PipelineStageFlags2::BOTTOM_OF_PIPE)
+        .dst_access_mask(vk::AccessFlags2::empty())
+        .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+        .new_layout(vk::ImageLayout::PRESENT_SRC_KHR)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .image(image)
+        .subresource_range(range);
+    let dependency =
+        vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&from_colour));
+    // SAFETY: `cmd` is recording and the barrier names a live image.
+    unsafe { device.cmd_pipeline_barrier2(cmd, &dependency) };
+}
+
 /// One frame's last step before present: put the picture the pass drew onto
 /// the swapchain's image.
 ///

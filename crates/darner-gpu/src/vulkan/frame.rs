@@ -146,6 +146,18 @@ impl Driver {
         self.surface
     }
 
+    /// The format the chain presents at (may differ from what was asked).
+    /// A caller making a pipeline for the acquired image needs this before
+    /// it can know the pipeline's colour format; zero when there is no
+    /// chain. [`Self::present_drawn`]'s caller reads it here, not from a
+    /// static, so the format and the image can never disagree.
+    pub(crate) fn format(&self) -> vk::Format {
+        self.present
+            .as_ref()
+            .map(|p| p.format)
+            .unwrap_or(vk::Format::UNDEFINED)
+    }
+
     /// The extent the swapchain is presenting at, or zero when the swapchain
     /// is being rebuilt.
     pub(crate) fn extent(&self) -> vk::Extent2D {
@@ -271,6 +283,88 @@ impl Driver {
             return None;
         }
         // Present, waiting on the signal the submit just made.
+        match frame.present(runtime, present, self.family) {
+            Ok(()) => Some(true),
+            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => Some(false),
+            Err(e) => {
+                tracing::warn!("vulkan: presenting a frame failed ({e})");
+                None
+            }
+        }
+    }
+
+    /// Records and presents one frame that is *drawn*, not cleared: the
+    /// guest's clear first, then the caller's draws into the same pass.
+    ///
+    /// This is [`Self::present_clear`]'s sibling for the replay consumer
+    /// (Claude 1150 option (b)): replay at Present, straight into the
+    /// acquired swapchain image. `record` runs inside the open pass, after
+    /// the clear and before the pass ends, and returns what it recorded;
+    /// the caller counts refusals from that. A consumer that records
+    /// nothing (no resolvable draw) still presents the clear, exactly as
+    /// [`Self::present_clear`] would.
+    ///
+    /// Returns `true` when a frame reached the screen, `false` when the
+    /// swapchain was rebuilt and the caller should try again, and `None` on
+    /// a real failure — the same contract as [`Self::present_clear`],
+    /// because a caller should not have to tell the two apart.
+    pub(crate) fn present_drawn<F>(
+        &mut self,
+        runtime: &Runtime,
+        clear: Clear,
+        record: F,
+    ) -> Option<bool>
+    where
+        F: FnOnce(&Runtime, vk::CommandBuffer, vk::Extent2D) -> super::replay::ExecReport,
+    {
+        let (Some(present), Some(frame), Some(pool)) =
+            (self.present.as_mut(), self.frame.as_mut(), self.pool.as_mut())
+        else {
+            return Some(false);
+        };
+        // A zero extent is a minimised window: nothing to present.
+        if present.extent.width == 0 || present.extent.height == 0 {
+            return Some(false);
+        }
+        // Retire the previous frame on this slot before anything reuses it.
+        if !frame.wait_slot_fence(runtime) {
+            return None;
+        }
+        let index = match frame.acquire(runtime, present) {
+            Ok(index) => index,
+            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => return Some(false),
+            Err(e) => {
+                tracing::warn!("vulkan: acquiring a swapchain image failed ({e})");
+                return None;
+            }
+        };
+        let image = present.image(index);
+        let view = present.view(index);
+        let extent = present.extent;
+        let cmd = pool.begin(runtime)?;
+        record::drawn_frame(runtime, cmd, image, view, extent, clear, |rt, c| {
+            let _ = record(rt, c, extent);
+        });
+        if !pool.end(runtime, cmd) {
+            tracing::error!("vulkan: a frame's command buffer did not close");
+            return None;
+        }
+        if !frame.reset_slot_fence(runtime) {
+            pool.give_back(cmd);
+            return None;
+        }
+        let queued = super::sync::submit_frame(
+            runtime,
+            self.family,
+            cmd,
+            frame.wait_semaphore(),
+            frame.signal_semaphore(index),
+            frame.slot_fence(),
+        );
+        pool.give_back_fenced(cmd, frame.slot_fence());
+        if !queued {
+            return None;
+        }
         match frame.present(runtime, present, self.family) {
             Ok(()) => Some(true),
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => Some(false),

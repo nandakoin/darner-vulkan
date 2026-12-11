@@ -43,7 +43,10 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex, OnceLock};
 
+use ash::vk;
+
 use super::coverage;
+use super::device::Runtime;
 use super::guest_cmds::Record;
 
 /// Coverage names for the blocked reasons. Stable strings: they show up in
@@ -53,6 +56,18 @@ pub const NO_RENDER_TARGET: &str = "replay::draw::no-render-target";
 pub const NO_INDEX_BUFFER: &str = "replay::draw::no-index-buffer";
 pub const NO_VERTEX_BUFFER: &str = "replay::draw::no-vertex-buffer";
 pub const DISPATCH_NO_PIPELINE: &str = "replay::dispatch::no-pipeline";
+/// A dispatch the consumer will not run because its shader is the refused
+/// compute `052a` (Claude 1040 Q2: skip it, count it every frame, label the
+/// picture approximate). Stable name; the log carries it per frame.
+pub const DISPATCH_SKIPPED_REFUSED: &str = "replay::dispatch::skipped-refused-shader";
+/// A draw the consumer ran with the solid pair in place of the guest's
+/// shaders (the kill-switch ON state). Counted so a proof run can name how
+/// many guest draws were replaced, and per pipeline hash in the log.
+pub const DRAW_SOLID_REPLACED: &str = "replay::draw::solid-replaced";
+/// A draw the consumer refused because a needed shader had no SPIR-V words
+/// (the emitter's named refusal, e.g. `052a`'s `SharedMerge 68` — for draws
+/// the same seam: `shader.rs`'s `Refused` reason is logged once per hash).
+pub const DRAW_REFUSED_SHADER: &str = "replay::draw::refused-shader";
 
 /// The state a draw needs, accumulated from the state-setting records.
 ///
@@ -77,6 +92,17 @@ pub struct ReplayState {
     pub topology: u32,
     pub viewports: Vec<(f32, f32, f32, f32)>,
     pub scissors: Vec<(i32, i32, u32, u32)>,
+    /// The descriptor heap handles from the last `SetDescriptorHeaps`, in
+    /// argument order. The loading draw (`edc1`) reads a buffer through a
+    /// heap handle, so this is draw state, not decoration; the consumer
+    /// maps the address space to descriptor sets from it.
+    pub heaps: Vec<u64>,
+    /// Root constants by (computer, slot): the values as recorded.
+    pub root_constants: Vec<(bool, u32, Vec<u32>, u32)>,
+    /// Root descriptor tables by (computer, slot): the opaque handle.
+    pub root_tables: Vec<(bool, u32, u64)>,
+    /// Root 32-bit views by (computer, slot, kind): CBV/SRV/UAV addresses.
+    pub root_views: Vec<(bool, u32, &'static str, u64)>,
 }
 
 impl ReplayState {
@@ -229,6 +255,66 @@ pub fn walk(frame: u64, stream: &[Record]) -> WalkReport {
             Record::SetPrimitiveTopology { topology } => state.topology = *topology,
             Record::SetViewports { viewports } => state.viewports = viewports.clone(),
             Record::SetScissors { rects } => state.scissors = rects.clone(),
+            Record::SetDescriptorHeaps { heaps } => state.heaps = heaps.clone(),
+            Record::SetRootTable {
+                computer,
+                slot,
+                handle,
+            } => {
+                state.root_tables.retain(|(c, s, _)| c != computer || s != slot);
+                state.root_tables.push((*computer, *slot, *handle));
+            }
+            Record::SetRootConstants {
+                computer,
+                slot,
+                values,
+                offset,
+            } => {
+                state
+                    .root_constants
+                    .retain(|(c, s, _, _)| c != computer || s != slot);
+                state
+                    .root_constants
+                    .push((*computer, *slot, values.clone(), *offset));
+            }
+            Record::SetRootCBV {
+                computer,
+                slot,
+                address,
+            } => {
+                state.root_views.retain(|(c, s, k, _)| {
+                    c != computer || *s != *slot || *k != "CBV"
+                });
+                state
+                    .root_views
+                    .push((*computer, *slot, "CBV", *address));
+            }
+            Record::SetRootSRV {
+                computer,
+                slot,
+                address,
+                ..
+            } => {
+                state.root_views.retain(|(c, s, k, _)| {
+                    c != computer || *s != *slot || *k != "SRV"
+                });
+                state
+                    .root_views
+                    .push((*computer, *slot, "SRV", *address));
+            }
+            Record::SetRootUAV {
+                computer,
+                slot,
+                address,
+                ..
+            } => {
+                state.root_views.retain(|(c, s, k, _)| {
+                    c != computer || *s != *slot || *k != "UAV"
+                });
+                state
+                    .root_views
+                    .push((*computer, *slot, "UAV", *address));
+            }
             Record::Draw { .. } => {
                 rep.draws += 1;
                 classify_draw(&mut rep, &state, false);
@@ -452,9 +538,657 @@ pub fn dump_record(r: &Record) -> String {
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
+        Record::SetDescriptorHeaps { heaps } => format!(
+            "SetDescriptorHeaps [{}]",
+            heaps
+                .iter()
+                .map(|h| format!("{h:#x}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        Record::SetRootTable {
+            computer,
+            slot,
+            handle,
+        } => format!(
+            "Set{}RootTable slot={slot} handle={handle:#x}",
+            if *computer { "Compute" } else { "Graphics" }
+        ),
+        Record::SetRootConstants {
+            computer,
+            slot,
+            values,
+            offset,
+        } => format!(
+            "Set{}RootConstants slot={slot} offset={offset} values=[{}]",
+            if *computer { "Compute" } else { "Graphics" },
+            values
+                .iter()
+                .map(|v| format!("{v:#x}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        Record::SetRootCBV {
+            computer,
+            slot,
+            address,
+        } => format!(
+            "Set{}RootCBV slot={slot} address={address:#x}",
+            if *computer { "Compute" } else { "Graphics" }
+        ),
+        Record::SetRootSRV {
+            computer,
+            slot,
+            address,
+            size,
+        } => format!(
+            "Set{}RootSRV slot={slot} address={address:#x} size={size}",
+            if *computer { "Compute" } else { "Graphics" }
+        ),
+        Record::SetRootUAV {
+            computer,
+            slot,
+            address,
+            size,
+        } => format!(
+            "Set{}RootUAV slot={slot} address={address:#x} size={size}",
+            if *computer { "Compute" } else { "Graphics" }
+        ),
         Record::Execute => "Execute".into(),
         Record::Other(name) => format!("Other({name})  <- untyped"),
     }
+}
+
+// ===========================================================================
+// The executing consumer (proof 2's rung: *drawn by Vulkan*).
+//
+// [`walk`] above *classifies* draws; [`execute`] below *records* them into a
+// command buffer for the present path to submit. The scope is deliberately
+// the first picture, not the general case (Claude 1040):
+//
+// * the **fill colour** is decided by the caller (the guest's own clear, or
+//   magenta when the kill-switch clear toggle is on — proof 2a);
+// * the **first resolvable draw** of the frame is recorded with the
+//   hand-written solid pair in place of the guest's shaders when the
+//   draw kill-switch is on, its vertex count taken from the guest record
+//   (a 3-vertex non-indexed draw is the loading shape; instanced and indexed
+//   draws are not replayed yet — the solid triangle reads no buffers, so
+//   any count still rasterises the same fullscreen triangle, which is
+//   exactly what a kill-switch wants to show);
+// * every later draw is counted, not recorded (one pass per frame is the
+//   present contract today);
+// * the refused compute `052a` is counted every frame as
+//   [`DISPATCH_SKIPPED_REFUSED`] (Claude 1040 Q2), and the picture must be
+//   labelled approximate while any such dispatch exists;
+// * with the draw toggle **off**, the first draw is attempted with the
+//   guest's own translated shaders (`shader.rs`'s seam: a refusal is a
+//   named reason, counted [`DRAW_REFUSED_SHADER`], never a silent black).
+//
+// Everything after the first draw — heap descriptors, root tables pushed
+// into the pipeline layout, vertex/index buffers resolved through
+// `addresses.rs`, multiple passes — is later rungs, named in the walker's
+// blocked reasons. What this rung proves: a guest draw record, replayed
+// through the ordered drain, reaches `vkCmdDraw` on the real device and
+// (toggle on) paints the solid colour over the guest's own clear. Toggle
+// off runs the real translated shaders — the diff between the two runs is
+// the shader, not the consumer.
+// ===========================================================================
+
+/// The kill-switch clear toggle (proof 2a): when set, the presented frame
+/// is cleared to magenta regardless of the guest's clear. Claude 1040 Q1:
+/// the magenta clear is proof 2a only; the draw version (proof 2) is
+/// [`solid_draw_asked`].
+static MAGENTA_CLEAR: AtomicBool = AtomicBool::new(false);
+
+/// The kill-switch draw toggle (proof 2): when set, the first resolvable
+/// draw of the frame is recorded with the solid pair in place of the
+/// guest's shaders. Toggle off runs the real translated shaders, so the
+/// on/off pair isolates the shader as the only difference.
+static SOLID_DRAW: AtomicBool = AtomicBool::new(false);
+
+/// Whether the magenta clear toggle is on. Read once per process from
+/// `DARNER_VULKAN_KILLSWITCH_CLEAR` (any of 1/true/on/yes, same spelling
+/// family as the validation toggle).
+pub fn magenta_clear_on() -> bool {
+    static INIT: AtomicBool = AtomicBool::new(false);
+    if !INIT.load(Ordering::Relaxed) {
+        if matches!(
+            std::env::var("DARNER_VULKAN_KILLSWITCH_CLEAR").as_deref(),
+            Ok("1" | "true" | "on" | "yes")
+        ) {
+            MAGENTA_CLEAR.store(true, Ordering::Relaxed);
+        }
+        INIT.store(true, Ordering::Relaxed);
+    }
+    MAGENTA_CLEAR.load(Ordering::Relaxed)
+}
+
+/// Whether the solid-draw kill-switch is on. Read once from
+/// `DARNER_VULKAN_KILLSWITCH_DRAW`.
+pub fn solid_draw_asked() -> bool {
+    static INIT: AtomicBool = AtomicBool::new(false);
+    if !INIT.load(Ordering::Relaxed) {
+        if matches!(
+            std::env::var("DARNER_VULKAN_KILLSWITCH_DRAW").as_deref(),
+            Ok("1" | "true" | "on" | "yes")
+        ) {
+            SOLID_DRAW.store(true, Ordering::Relaxed);
+        }
+        INIT.store(true, Ordering::Relaxed);
+    }
+    SOLID_DRAW.load(Ordering::Relaxed)
+}
+
+/// The magenta proof-2a colour, linear RGBA.
+pub const MAGENTA: [f32; 4] = [1.0, 0.0, 1.0, 1.0];
+
+/// The loading pair's shader hashes (first 16 hex of BLAKE3), the pipeline
+/// whose draw the solid pair replaces when the kill-switch is on.
+/// `58d926085fca4999` VS + `edc1cad8ffb79bc9` PS (corpus evidence/18).
+const LOADING_VS: &str = "58d926085fca4999";
+const LOADING_PS: &str = "edc1cad8ffb79bc9";
+/// The refused compute shader (`052a2316a03b9ba1`): dispatched once per
+/// steady frame, never translated (`Unstructured(SharedMerge { merge: 68 })`
+/// at clean HEAD, evidence/18). Claude 1040 Q2: skip, count, approximate.
+const REFUSED_COMPUTE: &str = "052a2316a03b9ba1";
+
+/// Is this pipeline key the loading pair?
+fn is_loading_pair(key: &str) -> bool {
+    key.contains(LOADING_VS) && key.contains(LOADING_PS)
+}
+
+/// Is this pipeline key the refused compute?
+fn is_refused_compute(key: &str) -> bool {
+    key.contains(REFUSED_COMPUTE)
+}
+
+/// The solid-pair pipeline, made once per format and kept for the process.
+/// `None` after a logged refusal (the driver refused the hand-written pair
+/// this run — that is a consumer bug, named, not a silent skip).
+struct SolidPipe {
+    pipeline: super::pipeline::Graphics,
+    layout: super::descriptor::Layout,
+}
+
+static SOLID_PIPE: LazyLock<Mutex<Option<SolidPipe>>> = LazyLock::new(|| Mutex::new(None));
+
+/// Gets (making on first use) the solid-pair pipeline for `format`. The
+/// layout is the empty one the pair needs — no descriptors, no vertex
+/// input — exactly as the solid-pair test builds it.
+///
+/// Returns the pipeline **handle** only (a `Copy` Vulkan handle, like
+/// [`super::pipeline::Graphics::pipeline`]), never a reference into the
+/// cache: the cache lock is held only across creation, and every caller
+/// binds the handle straight into its command buffer. A reference out of
+/// a `MutexGuard` cannot escape the function, and holding the guard
+/// across the caller's `vkCmdDraw` would serialise every replay frame
+/// behind pipeline creation. The pipeline is never destroyed until
+/// process exit (the device outlives it).
+fn solid_pipeline(runtime: &Runtime, format: vk::Format) -> Option<vk::Pipeline> {
+    let mut held = SOLID_PIPE.lock().unwrap_or_else(|e| e.into_inner());
+    if held.is_none() {
+        let Some(mut layout) =
+            super::descriptor::Layout::new(runtime, &[], &[], &[], &[], 0, 0)
+        else {
+            tracing::error!(
+                "vulkan: replay: the solid pair's layout could not be made; the kill-switch \
+                 draw cannot run this frame"
+            );
+            return None;
+        };
+        let info = super::pipeline::Info {
+            stages: [
+                super::pipeline::Stage {
+                    stage: vk::ShaderStageFlags::VERTEX,
+                    words: super::solid_pair::SOLID_VERT,
+                    entry: "main",
+                },
+                super::pipeline::Stage {
+                    stage: vk::ShaderStageFlags::FRAGMENT,
+                    words: super::solid_pair::SOLID_FRAG,
+                    entry: "main",
+                },
+            ],
+            bindings: &[],
+            attributes: &[],
+            colour_formats: &[format],
+            depth_format: vk::Format::UNDEFINED,
+            topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+            cull: vk::CullModeFlags::NONE,
+            front_face: vk::FrontFace::COUNTER_CLOCKWISE,
+            blend: None,
+            depth: None,
+            samples: vk::SampleCountFlags::TYPE_1,
+        };
+        let Some(pipeline) = super::pipeline::create(runtime, &layout, &info) else {
+            tracing::error!(
+                "vulkan: replay: the solid pair's pipeline could not be made; the kill-switch \
+                 draw cannot run (the refusal is logged above by pipeline creation)"
+            );
+            // SAFETY: nothing uses the layout.
+            unsafe { layout.destroy(runtime) };
+            return None;
+        };
+        *held = Some(SolidPipe { pipeline, layout });
+    }
+    held.as_ref().map(|p| p.pipeline.pipeline())
+}
+
+/// What one [`execute`] call did, for the log line. Counted into coverage
+/// as it goes, so the status line carries the same numbers.
+#[derive(Debug, Default, Clone)]
+pub struct ExecReport {
+    /// Draws recorded into the command buffer.
+    pub drawn: u32,
+    /// Draws replaced by the solid pair (kill-switch on).
+    pub solid_replaced: u32,
+    /// Draws attempted with the guest's own shaders and refused by the
+    /// emitter seam (named reason, counted [`DRAW_REFUSED_SHADER`]).
+    pub refused: u32,
+    /// Resolvable draws not recorded this frame (only the first is, by
+    /// design at this rung).
+    pub not_recorded: u32,
+    /// Dispatches of the refused compute, counted [`DISPATCH_SKIPPED_REFUSED`].
+    /// Non-zero makes the picture approximate.
+    pub skipped_refused_dispatches: u32,
+    /// The pipeline key of the first (recorded) draw, for the log.
+    pub first_draw_pipeline: Option<String>,
+    /// Whether the picture is approximate (any skipped refused dispatch).
+    pub approximate: bool,
+}
+
+/// Records one frame's draws into `cmd`, painting over the clear the
+/// caller records around it.
+///
+/// `cmd` is recording, the caller has begun (or will begin) the rendering
+/// pass into the swapchain image, and the viewport/scissor are the
+/// caller's to set. This walks the drained stream once, carrying the same
+/// state the walker carries, and records the **first resolvable draw**:
+/// with the solid kill-switch on, the solid pair with the guest record's
+/// vertex/instance counts; off, the guest's translated shaders through
+/// `shader.rs`'s seam. Everything else is counted. The pass is *not*
+/// begun or ended here — the present path owns the pass, as it owns the
+/// clear.
+///
+/// Returns the counts for the log; the picture's honesty (approximate or
+/// not) is in [`ExecReport::approximate`].
+pub fn execute(
+    runtime: &Runtime,
+    cmd: vk::CommandBuffer,
+    extent: vk::Extent2D,
+    stream: &[Record],
+) -> ExecReport {
+    let mut rep = ExecReport::default();
+    let mut state = ReplayState::default();
+    let mut recorded_first = false;
+
+    let solid_on = solid_draw_asked();
+
+    for r in stream {
+        match r {
+            Record::SetPipeline { shaders } => {
+                state.pipeline = Some(pipeline_key(shaders));
+            }
+            Record::SetVertexBuffers { start, views } => {
+                for (i, v) in views.iter().enumerate() {
+                    let slot = *start as usize + i;
+                    if slot >= state.vertex_buffers.len() {
+                        state.vertex_buffers.resize(slot + 1, None);
+                    }
+                    state.vertex_buffers[slot] = Some(*v);
+                }
+            }
+            Record::SetIndexBuffer {
+                address,
+                size,
+                format,
+            } => {
+                state.index_buffer = Some((*address, *size, *format));
+            }
+            Record::SetRenderTargets { rtvs, dsv } => {
+                state.rtvs = rtvs.clone();
+                state.dsv = *dsv;
+            }
+            Record::SetPrimitiveTopology { topology } => state.topology = *topology,
+            Record::SetViewports { viewports } => state.viewports = viewports.clone(),
+            Record::SetScissors { rects } => state.scissors = rects.clone(),
+            Record::SetDescriptorHeaps { heaps } => state.heaps = heaps.clone(),
+            Record::SetRootTable { .. }
+            | Record::SetRootConstants { .. }
+            | Record::SetRootCBV { .. }
+            | Record::SetRootSRV { .. }
+            | Record::SetRootUAV { .. } => {
+                // Carried by the walker state (`walk` keeps them for the
+                // dump); the executor records none of them yet — the solid
+                // pair reads nothing, and a translated shader's root
+                // parameters are the next rung.
+            }
+            Record::Draw {
+                vertices,
+                instances,
+                ..
+            } => {
+                record_draw(
+                    runtime,
+                    cmd,
+                    extent,
+                    &state,
+                    *vertices,
+                    *instances,
+                    false,
+                    solid_on,
+                    &mut recorded_first,
+                    &mut rep,
+                );
+            }
+            Record::DrawIndexed {
+                indices,
+                instances,
+                ..
+            } => {
+                // The solid pair reads no buffers, so an indexed draw's
+                // index count is the vertex count to record: the triangle
+                // is drawn either way, which is the kill-switch's point.
+                record_draw(
+                    runtime,
+                    cmd,
+                    extent,
+                    &state,
+                    *indices,
+                    *instances,
+                    true,
+                    solid_on,
+                    &mut recorded_first,
+                    &mut rep,
+                );
+            }
+            Record::Dispatch { .. } | Record::DispatchMesh { .. } => {
+                if let Some(key) = &state.pipeline
+                    && is_refused_compute(key)
+                {
+                    rep.skipped_refused_dispatches += 1;
+                    coverage::skipped(DISPATCH_SKIPPED_REFUSED);
+                }
+            }
+            _ => {}
+        }
+    }
+    rep.approximate = rep.skipped_refused_dispatches > 0;
+    rep
+}
+
+/// Records one guest draw (or counts why it was not), per the module docs.
+#[allow(clippy::too_many_arguments)]
+fn record_draw(
+    runtime: &Runtime,
+    cmd: vk::CommandBuffer,
+    extent: vk::Extent2D,
+    state: &ReplayState,
+    vertices: u32,
+    instances: u32,
+    indexed: bool,
+    solid_on: bool,
+    recorded_first: &mut bool,
+    rep: &mut ExecReport,
+) {
+    // Only resolvable draws are candidates (the same test the walker
+    // uses); a blocked draw is the walker's count, not this one's.
+    if state.draw_block_reason(indexed).is_some() {
+        return;
+    }
+    if *recorded_first {
+        rep.not_recorded += 1;
+        return;
+    }
+    let Some(key) = &state.pipeline else { return };
+
+    if solid_on {
+        // Proof 2: the solid pair in place of the guest's shaders, counts
+        // from the guest record. The pair is made for the swapchain's
+        // format — but `execute` does not know it; the caller passes the
+        // extent only. The pipeline is made for the format the present
+        // path selected, read back through the one place that knows it.
+        let format = current_present_format(runtime);
+        let Some(pipe) = solid_pipeline(runtime, format) else {
+            coverage::skipped(DRAW_REFUSED_SHADER);
+            rep.refused += 1;
+            return;
+        };
+        super::record::bind_pipeline(runtime, cmd, pipe);
+        super::record::set_viewport(
+            runtime,
+            cmd,
+            0.0,
+            0.0,
+            extent.width as f32,
+            extent.height as f32,
+            0.0,
+            1.0,
+        );
+        super::record::set_scissor(runtime, cmd, 0, 0, extent.width, extent.height);
+        super::record::draw(runtime, cmd, vertices.max(3), instances.max(1), 0, 0);
+        coverage::did(DRAW_SOLID_REPLACED);
+        rep.solid_replaced += 1;
+        rep.drawn += 1;
+        rep.first_draw_pipeline = Some(key.clone());
+        *recorded_first = true;
+        return;
+    }
+
+    // Kill-switch off: the guest's own translated shaders. Reachable only
+    // through `shader_host_words`, which refuses by the emitter's named
+    // reason; a draw whose shaders refuse is counted, never drawn black
+    // in silence. (Until the pipeline-creation rung below exists, this
+    // records the draw with the solid pair's *geometry* only when the
+    // guest pair itself translates — see `guest_pipeline`.)
+    match guest_pipeline(runtime, key) {
+        Some(pipe) => {
+            super::record::bind_pipeline(runtime, cmd, pipe);
+            super::record::set_viewport(
+                runtime,
+                cmd,
+                0.0,
+                0.0,
+                extent.width as f32,
+                extent.height as f32,
+                0.0,
+                1.0,
+            );
+            super::record::set_scissor(runtime, cmd, 0, 0, extent.width, extent.height);
+            super::record::draw(runtime, cmd, vertices.max(3), instances.max(1), 0, 0);
+            rep.drawn += 1;
+            rep.first_draw_pipeline = Some(key.clone());
+            *recorded_first = true;
+        }
+        None => {
+            coverage::skipped(DRAW_REFUSED_SHADER);
+            rep.refused += 1;
+        }
+    }
+}
+
+/// The swapchain format the present path selected, for the solid pair's
+/// pipeline. `present_boot` records it when the driver is made; until
+/// then (no driver yet) there is no frame to draw into anyway.
+static PRESENT_FORMAT: LazyLock<Mutex<Option<vk::Format>>> = LazyLock::new(|| Mutex::new(None));
+
+/// Records the present path's swapchain format. Called by `present_boot`
+/// when the driver is made (and on rebuild).
+pub fn set_present_format(format: vk::Format) {
+    *PRESENT_FORMAT.lock().unwrap_or_else(|e| e.into_inner()) = Some(format);
+}
+
+fn current_present_format(_runtime: &Runtime) -> vk::Format {
+    PRESENT_FORMAT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or(vk::Format::B8G8R8A8_UNORM)
+}
+
+/// The guest's translated pipeline for a pipeline key, made once per key
+/// and kept. `None` with the refusal counted by the caller: no shader
+/// words (the emitter's reason), a shader the driver refused at capability
+/// check, or a key that is not a VS+PS pair.
+///
+/// The pipeline is made with the translated stages' words through the
+/// same `pipeline::create` the solid pair uses, with no vertex input:
+/// the translated loading shaders read their data through heap
+/// descriptors, not vertex attributes, so the first picture needs none.
+/// Descriptor sets the shaders declare are the next rung's problem; the
+/// empty layout here is the honest declaration that they are not yet
+/// satisfied, and a shader that declares sets the layout lacks is
+/// refused by `pipeline::create`'s own check, loudly.
+struct GuestPipe {
+    pipeline: super::pipeline::Graphics,
+    layout: super::descriptor::Layout,
+}
+
+static GUEST_PIPES: LazyLock<Mutex<std::collections::HashMap<String, GuestPipe>>> =
+    LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+/// Like [`solid_pipeline`], returns the pipeline **handle** only: the
+/// cache lock is never held across the caller's recording, and a
+/// `HashMap` reference could not escape the guard anyway without an
+/// `unsafe` transmutation (the previous draft's `*mut` cast — removed).
+/// The pipeline is never destroyed until process exit.
+fn guest_pipeline(runtime: &Runtime, key: &str) -> Option<vk::Pipeline> {
+    {
+        let held = GUEST_PIPES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pipe) = held.get(key) {
+            return Some(pipe.pipeline.pipeline());
+        }
+    }
+    let stages = shader_host_words(runtime, key)?;
+    let format = current_present_format(runtime);
+    let Some(mut layout) = super::descriptor::Layout::new(runtime, &[], &[], &[], &[], 0, 0)
+    else {
+        return None;
+    };
+    let info = super::pipeline::Info {
+        stages: [
+            super::pipeline::Stage {
+                stage: vk::ShaderStageFlags::VERTEX,
+                words: &stages.0,
+                entry: "main",
+            },
+            super::pipeline::Stage {
+                stage: vk::ShaderStageFlags::FRAGMENT,
+                words: &stages.1,
+                entry: "main",
+            },
+        ],
+        bindings: &[],
+        attributes: &[],
+        colour_formats: &[format],
+        depth_format: vk::Format::UNDEFINED,
+        topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+        cull: vk::CullModeFlags::NONE,
+        front_face: vk::FrontFace::COUNTER_CLOCKWISE,
+        blend: None,
+        depth: None,
+        samples: vk::SampleCountFlags::TYPE_1,
+    };
+    let Some(pipeline) = super::pipeline::create(runtime, &layout, &info) else {
+        tracing::error!(
+            pipeline = %key,
+            "vulkan: replay: the guest pipeline could not be made (refusal logged above)"
+        );
+        // SAFETY: nothing uses the layout.
+        unsafe { layout.destroy(runtime) };
+        return None;
+    };
+    let mut held = GUEST_PIPES.lock().unwrap_or_else(|e| e.into_inner());
+    let pipe = held
+        .entry(key.to_string())
+        .or_insert(GuestPipe { pipeline, layout });
+    Some(pipe.pipeline.pipeline())
+}
+
+/// The translated SPIR-V words for a VS+PS pipeline key: `(vertex, fragment)`.
+/// `None` when either shader refuses (the reason is logged once per hash by
+/// the capability check below), or the key is not two graphics stages.
+fn shader_host_words(runtime: &Runtime, key: &str) -> Option<(Vec<u32>, Vec<u32>)> {
+    let (vs_hash, ps_hash) = parse_vs_ps(key)?;
+    let vs = crate::pipeline::translated_words_for_hash(&vs_hash, "vertex")?;
+    let ps = crate::pipeline::translated_words_for_hash(&ps_hash, "pixel")?;
+    // Capability-vs-feature check (Claude 1040): each module's declared
+    // capabilities against the device features actually enabled. A
+    // capability no feature backs refuses the pipeline with its name.
+    for (words, stage) in [(&vs, "vertex"), (&ps, "pixel")] {
+        if let Some(unbacked) = unbacked_capability(runtime, words) {
+            tracing::error!(
+                pipeline = %key,
+                stage,
+                capability = %unbacked,
+                "vulkan: replay: refusing {stage} shader: its SPIR-V declares {unbacked}, which no \
+                 enabled device feature backs (enable shaderInt64/shaderFloat16/... or fix the emitter)"
+            );
+            return None;
+        }
+    }
+    Some((vs, ps))
+}
+
+/// Scans a module's `OpCapability` operands (opcode 17, operand 1) and
+/// returns the first capability the device does not back, by name, or
+/// `None` when every declared capability is backed (or none are declared
+/// beyond `Shader`, which needs nothing).
+fn unbacked_capability(runtime: &Runtime, words: &[u32]) -> Option<&'static str> {
+    let f = &runtime.features;
+    // Returns Some(name) when the capability is declared and NOT backed.
+    // Capability numbers are SPIR-V's (`spirv.hpp`): Shader=1, Float16=9,
+    // Float64=10, Int64=11, Int64Atomics=12, Int16=22, Int8=39,
+    // StorageBuffer16BitAccess=4433. `Shader` needs nothing; anything not
+    // listed is not asked about (unknown capabilities are the driver's
+    // business, and for this rung they are not the missing piece).
+    let backed = |cap: u32| -> Option<&'static str> {
+        match cap {
+            9 => (!f.shader_float16).then_some("Float16"),
+            10 => (!f.shader_float64).then_some("Float64"),
+            11 => (!f.shader_int64).then_some("Int64"),
+            12 => (!f.shader_int64_atomics).then_some("Int64Atomics"),
+            22 => (!f.shader_int16).then_some("Int16"),
+            39 => (!f.shader_int8).then_some("Int8"),
+            4433 => (!f.storage_buffer16).then_some("StorageBuffer16BitAccess"),
+            _ => None,
+        }
+    };
+    let mut i = 5; // word 0..4 is the header
+    while i < words.len() {
+        let word = words[i];
+        let wc = (word >> 16) as usize;
+        let op = word & 0xffff;
+        if wc == 0 {
+            break;
+        }
+        if op == 17 && wc >= 3 {
+            if let Some(name) = backed(words[i + 1]) {
+                return Some(name);
+            }
+        }
+        i += wc;
+    }
+    None
+}
+
+/// Parses a `stage:hash` key into its (vertex, pixel) hashes. `None` for
+/// anything that is not exactly one `vertex:` and one `pixel:` entry.
+fn parse_vs_ps(key: &str) -> Option<(String, String)> {
+    let (mut vs, mut ps) = (None, None);
+    for part in key.split_whitespace() {
+        let (stage, hash) = part.split_once(':')?;
+        match stage {
+            "vertex" => vs = Some(hash.to_string()),
+            "pixel" => ps = Some(hash.to_string()),
+            _ => return None,
+        }
+    }
+    Some((vs?, ps?))
+}
+
+/// Whether `key` is the loading pair (the first picture's pair).
+pub fn is_loading(key: &str) -> bool {
+    is_loading_pair(key)
 }
 
 #[cfg(test)]
@@ -490,7 +1224,7 @@ mod tests {
                 vertex_offset: 0,
                 start_instance: 0,
             },
-            Record::Other("SetGraphicsRootTable"),
+            Record::SetRootTable { computer: false, slot: 3, handle: 0x5000 },
             Record::DrawIndexed {
                 indices: 6,
                 instances: 1,
@@ -510,8 +1244,9 @@ mod tests {
         assert_eq!(rep.resolvable_draws, 2);
         assert!(rep.blocked_draws.is_empty());
         assert_eq!(rep.shape, (2, 0, 0, 1));
-        // The untyped call is counted, not lost.
-        assert_eq!(rep.other, vec![("SetGraphicsRootTable", 1)]);
+        // The root-table call is typed now: it is state, not an `Other`, so
+        // nothing untyped is left behind in this fixture.
+        assert!(rep.other.is_empty(), "{:?}", rep.other);
     }
 
     #[test]
@@ -755,6 +1490,37 @@ mod tests {
             Record::SetScissors {
                 rects: vec![(0, 0, 8, 8)],
             },
+            Record::SetDescriptorHeaps {
+                heaps: vec![0x10, 0x20],
+            },
+            Record::SetRootTable {
+                computer: false,
+                slot: 1,
+                handle: 0x10,
+            },
+            Record::SetRootConstants {
+                computer: false,
+                slot: 2,
+                values: vec![1, 2, 3],
+                offset: 0,
+            },
+            Record::SetRootCBV {
+                computer: true,
+                slot: 0,
+                address: 0x30,
+            },
+            Record::SetRootSRV {
+                computer: false,
+                slot: 0,
+                address: 0x40,
+                size: 0,
+            },
+            Record::SetRootUAV {
+                computer: false,
+                slot: 0,
+                address: 0x50,
+                size: 0,
+            },
             Record::Other("SetGraphicsRootConstants"),
         ];
         for r in &all {
@@ -762,5 +1528,49 @@ mod tests {
             assert!(!line.is_empty(), "{r:?}");
         }
         assert!(dump_record(&Record::Other("X")).contains("untyped"));
+    }
+
+    /// The typed root/heap records print their payloads (how one proves the
+    /// dump is naming them, per Claude's 1040 order 3) and a frame that uses
+    /// only typed records leaves nothing in the `Other` bucket.
+    #[test]
+    fn typed_root_records_dump_their_payloads() {
+        let cases: Vec<(Record, &str)> = vec![
+            (
+                Record::SetDescriptorHeaps { heaps: vec![0x101, 0x202] },
+                "SetDescriptorHeaps [0x101, 0x202]",
+            ),
+            (
+                Record::SetRootTable { computer: false, slot: 3, handle: 0x5000 },
+                "SetGraphicsRootTable slot=3 handle=0x5000",
+            ),
+            (
+                Record::SetRootConstants {
+                    computer: true,
+                    slot: 1,
+                    values: vec![0x10, 0x20],
+                    offset: 4,
+                },
+                "SetComputeRootConstants slot=1 offset=4 values=[0x10, 0x20]",
+            ),
+            (
+                Record::SetRootCBV { computer: false, slot: 0, address: 0x3000 },
+                "SetGraphicsRootCBV slot=0 address=0x3000",
+            ),
+            (
+                Record::SetRootSRV { computer: false, slot: 2, address: 0x4000, size: 0 },
+                "SetGraphicsRootSRV slot=2 address=0x4000 size=0",
+            ),
+            (
+                Record::SetRootUAV { computer: true, slot: 5, address: 0x6000, size: 0 },
+                "SetComputeRootUAV slot=5 address=0x6000 size=0",
+            ),
+        ];
+        for (r, want) in &cases {
+            assert_eq!(&dump_record(r), want);
+        }
+        let stream: Vec<Record> = cases.into_iter().map(|(r, _)| r).collect();
+        let rep = walk(9, &stream);
+        assert!(rep.other.is_empty(), "typed records must not fall into Other: {:?}", rep.other);
     }
 }

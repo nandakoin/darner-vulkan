@@ -132,6 +132,33 @@ pub(crate) struct Features {
     /// device must declare the feature or `vkCreateShaderModule`/pipeline
     /// creation fails â€” so it is requested and checked like the rest.
     pub(crate) storage_image_write_without_format: bool,
+    /// `VkPhysicalDeviceFeatures::shaderInt64` (core 1.0): 64-bit integer
+    /// arithmetic in shaders. The SPIR-V `Int64` capability (11). Requested
+    /// when the card has it; the capability-vs-feature check in
+    /// `replay::unbacked_capability` refuses modules naming it without it.
+    pub(crate) shader_int64: bool,
+    /// `VkPhysicalDeviceFeatures::shaderInt16` (core 1.0): 16-bit integer
+    /// arithmetic. The SPIR-V `Int16` capability (22).
+    pub(crate) shader_int16: bool,
+    /// `VkPhysicalDeviceShaderFloat16Int8Features::shaderInt8` (core 1.2):
+    /// 8-bit integer arithmetic. The SPIR-V `Int8` capability (39).
+    pub(crate) shader_int8: bool,
+    /// `VkPhysicalDeviceShaderFloat16Int8Features::shaderFloat16` (core 1.2):
+    /// 16-bit float arithmetic. The SPIR-V `Float16` capability (9).
+    pub(crate) shader_float16: bool,
+    /// `VkPhysicalDeviceFeatures::shaderFloat64` (core 1.0): 64-bit float.
+    /// The SPIR-V `Float64` capability (10).
+    pub(crate) shader_float64: bool,
+    /// `VkPhysicalDeviceShaderAtomicInt64Features` (promoted to core 1.2,
+    /// `VK_KHR_shader_atomic_int64`): atomic ops on 64-bit ints. The SPIR-V
+    /// `Int64Atomics` capability (12) needs both the buffer and the shared
+    /// bit, so this flag is set only when both are reported; the request
+    /// enables both when both are available.
+    pub(crate) shader_int64_atomics: bool,
+    /// `VkPhysicalDevice16BitStorageFeatures::storageBuffer16BitAccess`
+    /// (core 1.1): 16-bit values in storage buffers. The SPIR-V
+    /// `StorageBuffer16BitAccess` capability (4433).
+    pub(crate) storage_buffer16: bool,
     /// `VK_KHR_acceleration_structure` + `VK_KHR_ray_query`: the title's ray
     /// tracing (`crate::rt`).
     pub(crate) ray_query: bool,
@@ -283,13 +310,24 @@ impl Runtime {
 
         let mut layers: Vec<*const i8> = Vec::new();
         if validation_asked_for() {
-            if validation_available(&entry) {
-                layers.push(c"VK_LAYER_KHRONOS_validation".as_ptr());
-            } else {
-                tracing::warn!(
-                    "vulkan: DARNER_VK_VALIDATION is set but the validation layer is not \
-                     installed; the start goes on without it"
-                );
+            // Read the version once (Claude 1040: record it, every proof run
+            // names the layer that spoke). The find also answers
+            // `validation_available`, so one enumeration serves both.
+            match validation_layer_version(&entry) {
+                Some((major, minor, patch)) => {
+                    layers.push(c"VK_LAYER_KHRONOS_validation".as_ptr());
+                    tracing::info!(
+                        layer_version = format_args!("{major}.{minor}.{patch}"),
+                        "vulkan: the Khronos validation layer is enabled (nightly lineage; \
+                         the installed JSON reports api_version 1.4.370)"
+                    );
+                }
+                None => {
+                    tracing::warn!(
+                        "vulkan: DARNER_VK_VALIDATION is set but the validation layer is not \
+                         installed; the start goes on without it"
+                    );
+                }
             }
         }
 
@@ -380,6 +418,27 @@ impl Runtime {
             .descriptor_binding_storage_image_update_after_bind(features.descriptor_indexing)
             .descriptor_binding_uniform_buffer_update_after_bind(features.descriptor_indexing)
             .descriptor_binding_storage_buffer_update_after_bind(features.descriptor_indexing);
+        // Core 1.2 (promoted) `VkPhysicalDeviceShaderFloat16Int8Features`:
+        // `shaderFloat16` (SPIR-V `Float16`, 9) and `shaderInt8` (39). Core in
+        // 1.2, but requested through its pNext struct since ash exposes it
+        // there; the feature is set only when the card reported it.
+        let mut float16_int8 = vk::PhysicalDeviceShaderFloat16Int8Features::default()
+            .shader_float16(features.shader_float16)
+            .shader_int8(features.shader_int8);
+        // Core 1.1 (promoted) 16-bit storage: `StorageBuffer16BitAccess`
+        // capability (4433). Enabling only `storageBuffer16BitAccess` (the
+        // other three bits stay 0) is the minimum the capability check asks
+        // about; the rest belong to other rungs.
+        let mut storage16 = vk::PhysicalDevice16BitStorageFeatures::default()
+            .storage_buffer16_bit_access(features.storage_buffer16);
+        // Core 1.2 (promoted) `shaderInt64Atomics` — **not** a core 1.0 bit:
+        // ash 1.3.281 exposes it only here, with separate buffer/shared
+        // members. The SPIR-V `Int64Atomics` capability (12) needs both
+        // memory classes, so `Features::shader_int64_atomics` is set only
+        // when both are reported, and both are enabled here when they are.
+        let mut atomic_int64 = vk::PhysicalDeviceShaderAtomicInt64Features::default()
+            .shader_buffer_int64_atomics(features.shader_int64_atomics)
+            .shader_shared_int64_atomics(features.shader_int64_atomics);
         // Core 1.0 features live in `VkPhysicalDeviceFeatures2::features`, not
         // in a pNext struct. `shaderStorageImageWriteWithoutFormat` is what a
         // `textureStore` to a format-`Unknown` storage image needs -- the
@@ -387,10 +446,23 @@ impl Runtime {
         // shader does not (DeepSeek 2's `MSG-â€¦-0945` Â§3). Without it the
         // shader's `StorageImageWriteWithoutFormat` capability is undeclared at
         // the device and pipeline creation fails.
+        //
+        // The arithmetic capabilities the translated corpus uses come here
+        // too (Claude 1040 capability order): `shaderInt64` (11),
+        // `shaderInt16` (22) and `shaderFloat64` (10) are core 1.0 bits,
+        // requested only when the card reported them. `shaderInt64Atomics`
+        // (12) is the promoted pNext struct above — it is **not** a core
+        // 1.0 bit in ash 1.3.281. A module declaring one of these on a card
+        // without it is refused by name at the replay consumer
+        // (`replay::unbacked_capability`), not by a driver fault at
+        // pipeline creation.
         features2.features = vk::PhysicalDeviceFeatures::default()
             .shader_storage_image_write_without_format(
                 features.storage_image_write_without_format,
-            );
+            )
+            .shader_int64(features.shader_int64)
+            .shader_int16(features.shader_int16)
+            .shader_float64(features.shader_float64);
         // Each `p_next` chain is built here and lives until the create call
         // returns; every struct is `Default`-initialised with the feature its
         // name says set to what was asked for. (`push_next` is safe: it only
@@ -400,7 +472,10 @@ impl Runtime {
             .push_next(&mut dynamic)
             .push_next(&mut timeline)
             .push_next(&mut address)
-            .push_next(&mut indexing);
+            .push_next(&mut indexing)
+            .push_next(&mut float16_int8)
+            .push_next(&mut storage16)
+            .push_next(&mut atomic_int64);
 
         let priorities = [1.0f32; 3];
         let queue_creates: Vec<vk::DeviceQueueCreateInfo> = Family::ALL
@@ -526,17 +601,39 @@ fn validation_asked_for() -> bool {
 
 /// Whether the loader can find `VK_LAYER_KHRONOS_validation`.
 fn validation_available(entry: &Entry) -> bool {
-    // SAFETY: the loader answers with its own list; we only read the names.
+    validation_layer_version(entry).is_some()
+}
+
+/// The loader-visible version of the validation layer, if present.
+///
+/// Claude's record order (1040): a proof run must name the layer that
+/// produced its findings, because a nightly's messages are not stable
+/// between builds. The loader reports `spec_version` in the same packed
+/// major.minor.patch encoding as `api_version`; the installed nightly
+/// reports api_version 1.4.370 (`VkLayer_khronos_validation.json`,
+/// `%LOCALAPPDATA%\darner\tools\vvl\`), which is what gets logged.
+fn validation_layer_version(entry: &Entry) -> Option<(u32, u32, u32)> {
+    // SAFETY: the loader answers with its own list; we only read the names
+    // and the version numbers.
     let layers = unsafe { entry.enumerate_instance_layer_properties() }.unwrap_or_default();
-    layers.iter().any(|l| {
-        let name = l
-            .layer_name
-            .iter()
-            .take_while(|&&c| c != 0)
-            .map(|&c| c as u8)
-            .collect::<Vec<_>>();
-        name == b"VK_LAYER_KHRONOS_validation"
-    })
+    layers
+        .iter()
+        .find(|l| {
+            let name = l
+                .layer_name
+                .iter()
+                .take_while(|&&c| c != 0)
+                .map(|&c| c as u8)
+                .collect::<Vec<_>>();
+            name == b"VK_LAYER_KHRONOS_validation"
+        })
+        .map(|l| {
+            (
+                vk::api_version_major(l.spec_version),
+                vk::api_version_minor(l.spec_version),
+                vk::api_version_patch(l.spec_version),
+            )
+        })
 }
 
 /// The instance extensions the port asks for: the surface it presents on, and
@@ -676,6 +773,15 @@ unsafe fn read_features(
         let mut address = vk::PhysicalDeviceBufferDeviceAddressFeatures::default();
         let mut indexing = vk::PhysicalDeviceDescriptorIndexingFeatures::default();
         let mut indexing_props = vk::PhysicalDeviceDescriptorIndexingProperties::default();
+        // Core 1.2 (promoted) `shaderFloat16`/`shaderInt8`, read so the
+        // startup capability check can answer about SPIR-V `Float16`/`Int8`.
+        let mut float16_int8 = vk::PhysicalDeviceShaderFloat16Int8Features::default();
+        // Core 1.1 (promoted) 16-bit storage access, for the
+        // `StorageBuffer16BitAccess` capability (4433) the check names.
+        let mut storage16 = vk::PhysicalDevice16BitStorageFeatures::default();
+        // Core 1.2 (promoted) 64-bit atomics (`VK_KHR_shader_atomic_int64`):
+        // buffer and shared bits, both needed for SPIR-V `Int64Atomics` (12).
+        let mut atomic_int64 = vk::PhysicalDeviceShaderAtomicInt64Features::default();
         // `maxMemoryAllocationSize` (the cap the suballocator sizes its
         // blocks to) lives in `VkPhysicalDeviceMaintenance3Properties`, a 1.1
         // struct reached through the properties2 chain.
@@ -686,7 +792,10 @@ unsafe fn read_features(
             .push_next(&mut dynamic)
             .push_next(&mut timeline)
             .push_next(&mut address)
-            .push_next(&mut indexing);
+            .push_next(&mut indexing)
+            .push_next(&mut float16_int8)
+            .push_next(&mut storage16)
+            .push_next(&mut atomic_int64);
         properties2 = properties2
             .push_next(&mut indexing_props)
             .push_next(&mut maintenance3);
@@ -707,6 +816,20 @@ unsafe fn read_features(
             storage_image_write_without_format: core_features
                 .shader_storage_image_write_without_format
                 == vk::TRUE,
+            // The arithmetic capabilities (Claude 1040): each bit read from
+            // where the loader put it — core 1.0 in `features`, the promoted
+            // 1.2/1.1 structs in their pNext structs.
+            shader_int64: core_features.shader_int64 == vk::TRUE,
+            shader_int16: core_features.shader_int16 == vk::TRUE,
+            shader_int8: float16_int8.shader_int8 == vk::TRUE,
+            shader_float16: float16_int8.shader_float16 == vk::TRUE,
+            shader_float64: core_features.shader_float64 == vk::TRUE,
+            // Both memory classes, or the `Int64Atomics` capability (12) is
+            // not backed: the promoted struct has separate buffer/shared
+            // members, and there is no core 1.0 bit for it.
+            shader_int64_atomics: atomic_int64.shader_buffer_int64_atomics == vk::TRUE
+                && atomic_int64.shader_shared_int64_atomics == vk::TRUE,
+            storage_buffer16: storage16.storage_buffer16_bit_access == vk::TRUE,
             dynamic_rendering: dynamic.dynamic_rendering == vk::TRUE,
             timeline: timeline.timeline_semaphore == vk::TRUE,
             device_address: address.buffer_device_address == vk::TRUE,
@@ -779,25 +902,57 @@ fn pick_queues(instance: &Instance, physical: vk::PhysicalDevice) -> Result<[u32
     Ok([graphics, compute, transfer])
 }
 
-/// Skips a test that submits GPU work when the machine is too starved to run
-/// it reliably. Returns `true` when the caller should **not** run.
+/// Whether the GPU tests may **run** at all: the flat floor only.
 ///
-/// A submitting test needs real VRAM headroom, not merely a free byte: the
-/// driver's shader JIT (`LLVM ERROR: out of memory`) and its allocations both
-/// fail when the card is nearly full, and this machine runs ~30 desktop apps
-/// plus a local LLM server that between them hold 15 of 16 GB of VRAM. Two
-/// conditions skip:
+/// Two tiers now (Claude 1040 Q6), each named for what it gates and honest
+/// about what it does not promise:
 ///
-/// * under 512 MiB free outright, or
-/// * more than 92% of the card in use.
+/// * [`tiny_test_headroom`] — for tests that allocate a few megabytes and
+///   read a few texels back. The floor is **512 MiB free**, full stop: no
+///   occupancy test. A readback test does not JIT a title shader library on
+///   the card, and holding it to 92% occupancy would skip it in the
+///   local-LLM steady state (~1.3 GB free) where it would in fact run.
+/// * [`full_submit_headroom`] — for pipeline creation and multi-frame
+///   submits. The driver's shader JIT (`LLVM ERROR: out of memory`) and its
+///   allocations both fail when the card is nearly full, and this machine
+///   runs ~30 desktop apps plus a local LLM server that between them hold
+///   15 of 16 GB. Two conditions skip: under the 512 MiB floor, **or**
+///   more than 92% of the card in use. The second catches that steady
+///   state, which is exactly the `ACCESS_VIOLATION` seen at that occupancy.
 ///
-/// The second is what catches the LLM server's steady state (15010 of 16303
-/// MiB used leaves ~1.3 GB free â€” above a flat floor, but not enough for the
-/// driver to JIT a pipeline, which is exactly the `ACCESS_VIOLATION` seen at
-/// that occupancy). The skip is loud, so a green run on a starved machine is
-/// not mistaken for proof the submitting path works: it says it did not run.
+/// [`too_starved_to_submit`] stays as the **strict** spelling (the full tier)
+/// so existing call sites keep their meaning; new small tests should name
+/// the tier they actually need. Every skip is loud, so a green run on a
+/// starved machine is not mistaken for proof the submitting path works: it
+/// says it did not run.
 #[cfg(test)]
 pub(crate) fn too_starved_to_submit() -> bool {
+    full_submit_headroom()
+}
+
+/// The tiny tier: skip only below the 512 MiB free floor. Returns `true`
+/// when the caller should **not** run. A machine we cannot measure
+/// (`nvidia-smi` unavailable) does not skip at either tier.
+#[cfg(test)]
+pub(crate) fn tiny_test_headroom() -> bool {
+    let Some((free, _total)) = vram_mib() else {
+        return false;
+    };
+    if free < 512 {
+        eprintln!(
+            "vulkan: tiny test: {free} MiB free of the 512 MiB floor; skipping rather \
+             than risking a driver out-of-memory that would be the machine's, not the port's"
+        );
+        true
+    } else {
+        false
+    }
+}
+
+/// The full tier: skip below the floor or above 92% occupancy. Returns
+/// `true` when the caller should **not** run.
+#[cfg(test)]
+pub(crate) fn full_submit_headroom() -> bool {
     let Some((free, total)) = vram_mib() else {
         return false;
     };
@@ -806,9 +961,9 @@ pub(crate) fn too_starved_to_submit() -> bool {
     let mostly_full = total > 0 && occupied * 100 / total > 92;
     if free < 512 || mostly_full {
         eprintln!(
-            "vulkan: {free} MiB of {total} MiB VRAM free ({occupied} used); skipping a \
-             GPU-submitting test rather than risking a driver JIT out-of-memory or a device \
-             loss that would be the machine's, not the port's"
+            "vulkan: full submit: {free} MiB of {total} MiB VRAM free ({occupied} used); \
+             skipping a GPU-submitting test rather than risking a driver JIT out-of-memory \
+             or a device loss that would be the machine's, not the port's"
         );
         true
     } else {
@@ -845,8 +1000,27 @@ fn log_features(f: &Features) {
         descriptor_buffer = on(f.descriptor_buffer),
         ray_query = on(f.ray_query),
         mesh_shader = on(f.mesh_shader),
+        // The arithmetic capabilities (Claude 1040): logged so a proof run's
+        // device line says which SPIR-V capabilities are backed before the
+        // capability-vs-feature check refuses anything.
+        shader_int64 = on(f.shader_int64),
+        shader_int16 = on(f.shader_int16),
+        shader_int8 = on(f.shader_int8),
+        shader_float16 = on(f.shader_float16),
+        shader_float64 = on(f.shader_float64),
+        shader_int64_atomics = on(f.shader_int64_atomics),
+        storage_buffer16 = on(f.storage_buffer16),
         "vulkan: features"
     );
+    if !f.shader_int64 || !f.shader_float16 {
+        // Not fatal: the capability check refuses affected pipelines by
+        // name. Said once, here, so a black screenshot is not a mystery.
+        tracing::warn!(
+            "vulkan: this card lacks an arithmetic capability the translated corpus uses \
+             (shaderInt64/shaderFloat16); shaders declaring it will be refused by name at \
+             replay, not drawn"
+        );
+    }
     tracing::info!(
         samplers = f.max_sampler_descriptors,
         sampled_images = f.max_sampled_images,

@@ -80,6 +80,33 @@ pub enum Record {
     /// `IASetPrimitiveTopology`: the D3D12 topology enum (0..=12). The
     /// consumer maps it to `VkPrimitiveTopology` at replay.
     SetPrimitiveTopology { topology: u32 },
+    /// `SetDescriptorHeaps`: the heap handles in argument order. The
+    /// replay consumer maps the address space to descriptor sets at
+    /// replay; the handle identity is what its layout code reads.
+    SetDescriptorHeaps { heaps: Vec<u64> },
+    /// `SetGraphicsRootDescriptorTable` / `SetComputeRootDescriptorTable`:
+    /// root parameter slot + descriptor table handle (the D3D12 opaque
+    /// descriptor handle — the first descriptor's GPU virtual address).
+    SetRootTable { computer: bool, slot: u32, handle: u64 },
+    /// `SetGraphicsRootConstants` / `SetComputeRootConstants`: root
+    /// parameter slot + the values, as this backend will upload them:
+    /// the value slice as given (count = `values.len()`) and `offset`
+    /// (in dwords, as D3D12's `Dest32BitOffset` is).
+    SetRootConstants { computer: bool, slot: u32, values: Vec<u32>, offset: u32 },
+    /// `SetGraphicsRootConstantBufferView` / `SetComputeRootConstantBufferView`:
+    /// root parameter slot + the buffer GPU virtual address.
+    SetRootCBV { computer: bool, slot: u32, address: u64 },
+    /// `SetGraphicsRootShaderResourceView` / `SetComputeRootShaderResourceView`:
+    /// root parameter slot + the buffer GPU virtual address. `size` is
+    /// **0, always**: the rootsize hook's size is computed after the
+    /// record point in `list.rs`, so the recorded payload does not carry
+    /// it (a known, accepted gap — the consumer that needs the size
+    /// reads `rootsize::bound` itself rather than trusting this field).
+    SetRootSRV { computer: bool, slot: u32, address: u64, size: u64 },
+    /// `SetGraphicsRootUnorderedAccessView` / `SetComputeRootUnorderedAccessView`:
+    /// root parameter slot + the buffer GPU virtual address. `size` is
+    /// 0 for the same reason as [`Record::SetRootSRV`]'s.
+    SetRootUAV { computer: bool, slot: u32, address: u64, size: u64 },
     /// `RSSetViewports`: (x, y, width, height) per viewport. The depth range
     /// is dropped: the port uses 0..1, the D3D12 default.
     SetViewports { viewports: Vec<(f32, f32, f32, f32)> },
@@ -116,6 +143,12 @@ impl Record {
             Record::SetPrimitiveTopology { .. } => "SetPrimitiveTopology",
             Record::SetViewports { .. } => "SetViewports",
             Record::SetScissors { .. } => "SetScissors",
+            Record::SetDescriptorHeaps { .. } => "SetDescriptorHeaps",
+            Record::SetRootTable { .. } => "SetRootTable",
+            Record::SetRootConstants { .. } => "SetRootConstants",
+            Record::SetRootCBV { .. } => "SetRootCBV",
+            Record::SetRootSRV { .. } => "SetRootSRV",
+            Record::SetRootUAV { .. } => "SetRootUAV",
             Record::Execute => "Execute",
             Record::Other(name) => name,
         }
@@ -219,7 +252,8 @@ static HISTOGRAM: [AtomicU64; KINDS.len()] = [
     AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
     AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
     AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
-    AtomicU64::new(0),
+    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
 ];
 
 /// All the kinds the histogram tracks, in order. The index into this array is
@@ -231,6 +265,8 @@ pub const KINDS: &[&str] = &[
     "Barrier", "ExecuteIndirect", "SetPipeline",
     "SetVertexBuffers", "SetIndexBuffer", "SetRenderTargets",
     "SetPrimitiveTopology", "SetViewports", "SetScissors",
+    "SetDescriptorHeaps", "SetRootTable", "SetRootConstants", "SetRootCBV",
+    "SetRootSRV", "SetRootUAV",
     "Execute", "Other",
 ];
 
@@ -282,6 +318,119 @@ pub fn take_stream() -> Vec<Record> {
     for (_, stream) in streams.iter_mut() {
         combined.append(stream);
     }
+    finish_drain(combined)
+}
+
+/// The submitted-list order for the frame being presented, in the order
+/// `ExecuteCommandLists` named them (Claude 1150 Q1, option (b)).
+///
+/// `queue::execute` (the no-host path, i.e. the Vulkan backend —
+/// `crate::host::host()` is `None` there) pushes each submitted list
+/// pointer here as it is submitted. `present_boot::show` drains with
+/// [`take_streams_in_order`] using this vector, then clears it.
+/// Two command lists per frame interleave their state — a state call in
+/// list B is not a reset of list A's, it is a later call that overrides
+/// it — so the order is load-bearing, not cosmetic (Claude 1040).
+///
+/// Capped: a runaway title (or a bug pushing forever) cannot grow this
+/// without bound. Excess is dropped with a count (the dropped lists'
+/// records still drain — see the fallback in [`take_frame_stream`]).
+static SUBMITTED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+/// How many submitted list pointers the vector keeps before dropping.
+const SUBMITTED_CAP: usize = 4096;
+
+/// Appends one `ExecuteCommandLists` submission's list pointers, in
+/// argument order. Called from `queue::execute` on the Vulkan path.
+pub fn submitted_lists(lists: &[usize]) {
+    let mut held = SUBMITTED.lock().unwrap_or_else(|e| e.into_inner());
+    for &l in lists {
+        if held.len() < SUBMITTED_CAP {
+            held.push(l);
+        } else {
+            // Said once per overflow batch via the coverage counter; the
+            // records are not lost (the drain's fallback takes them).
+            super::coverage::skipped("guest_cmds::submitted-order-overflow");
+        }
+    }
+}
+
+/// Takes the submitted-order vector (and clears it).
+fn take_submitted() -> Vec<usize> {
+    std::mem::take(&mut *SUBMITTED.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Takes this frame's stream in **execute order** (Claude 1150 Q1).
+///
+/// The streams of the lists `ExecuteCommandLists` submitted since the
+/// last Present, in submission order, followed by any list that recorded
+/// records but was never submitted this frame (in `HashMap` order —
+/// the fallback that keeps "recorded but not submitted" visible rather
+/// than silently dropped; normally empty). The submitted vector is
+/// cleared for the next frame.
+///
+/// This is what `present_boot::show` drains. [`take_stream`] remains
+/// for the empty-order case (no execute seen yet, e.g. a test).
+pub fn take_frame_stream() -> Vec<Record> {
+    let order = take_submitted();
+    if order.is_empty() {
+        return take_stream();
+    }
+    let mut streams = STREAMS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut combined: Vec<Record> = Vec::new();
+    // Submitted lists, in submission order. A list submitted twice in
+    // one frame drains on its first occurrence (the second append is
+    // empty by construction).
+    for &l in &order {
+        if let Some(stream) = streams.get_mut(&l) {
+            combined.append(stream);
+        }
+    }
+    // Fallback: lists that recorded but were not submitted this frame
+    // (an overflow drop, a list recorded after the last ECL, or the
+    // boot-frame case where ECL has not run yet). Appended after, in
+    // `HashMap` order, so the records the frame produced are all
+    // replayed; the shape log names the fallback when it is non-empty.
+    let mut fallback = 0u32;
+    for (_, stream) in streams.iter_mut() {
+        if !stream.is_empty() {
+            fallback += stream.len() as u32;
+        }
+        combined.append(stream);
+    }
+    if fallback > 0 {
+        super::coverage::skipped("guest_cmds::drain-fallback-records");
+    }
+    finish_drain(combined)
+}
+
+/// Takes the streams of the given lists in the given order, concatenated.
+/// This is the execute-time drain: `ExecuteCommandLists` submits lists in
+/// argument order, and replaying that order wrong (two command lists per
+/// frame interleave their state; a state call in list B is **not** a reset of
+/// list A's state, it is a later call that overrides it) has already been
+/// named a correctness prerequisite by Claude (1040). A list pointer that
+/// has no stream (an empty list, or one never recorded into) contributes
+/// nothing. Each list's stream is drained (cleared), so a list submitted
+/// twice replays once.
+///
+/// Also snapshots the per-frame counts before draining, exactly as
+/// [`take_stream`] does — there is one frame-counts snapshot regardless of
+/// which drain produced the frame.
+pub fn take_streams_in_order(lists: &[usize]) -> Vec<Record> {
+    let mut streams = STREAMS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut combined: Vec<Record> = Vec::new();
+    for &l in lists {
+        if let Some(stream) = streams.get_mut(&l) {
+            combined.append(stream);
+        }
+    }
+    finish_drain(combined)
+}
+
+/// Snapshots the frame counts for a combined stream and stores them. The
+/// one place both drains share, so the snapshot cannot drift between them.
+fn finish_drain(combined: Vec<Record>) -> Vec<Record> {
     let snapshot = FrameCounts::from_stream(&combined);
     *FRAME_COUNTS.lock().unwrap_or_else(|e| e.into_inner()) = snapshot;
     combined
@@ -502,6 +651,104 @@ mod tests {
         let p2 = fc.pipelines.iter().find(|(h, _, _)| h.contains("fff00000")).unwrap();
         assert_eq!(p2.1, 1); // 1 draw
         assert_eq!(p2.2, 1); // 1 dispatch
+    }
+
+    /// `take_streams_in_order` drains the given lists in the given order —
+    /// the execute-time order `ExecuteCommandLists` submits them in. Two
+    /// lists disagreeing about order must come out in **argument** order,
+    /// not `HashMap` order: that is Claude's 1040 correctness prerequisite
+    /// for the two-lists-per-frame case.
+    #[test]
+    fn take_streams_in_order_respects_argument_order() {
+        let _lock = lock();
+        let _ = take_stream();
+        record(1, Record::Barrier);
+        record(2, Record::Draw { vertices: 3, instances: 1, start_vertex: 0, start_instance: 0 });
+        record(1, Record::Dispatch { x: 1, y: 1, z: 1 });
+        record(2, Record::Dispatch { x: 2, y: 2, z: 2 });
+        let forward = take_streams_in_order(&[1, 2]);
+        assert_eq!(forward.len(), 4);
+        assert_eq!(forward[0].kind(), "Barrier");
+        assert_eq!(forward[1].kind(), "Dispatch");
+        assert_eq!(forward[2].kind(), "Draw");
+        assert_eq!(forward[3].kind(), "Dispatch");
+        // Drained: a second take of the same lists is empty.
+        assert!(take_streams_in_order(&[1, 2]).is_empty());
+        // Reversed argument order gives reversed concatenation.
+        record(1, Record::Barrier);
+        record(2, Record::Draw { vertices: 3, instances: 1, start_vertex: 0, start_instance: 0 });
+        let backward = take_streams_in_order(&[2, 1]);
+        assert_eq!(backward[0].kind(), "Draw");
+        assert_eq!(backward[1].kind(), "Barrier");
+        // A list with no stream contributes nothing, and an unknown
+        // pointer neither crashes nor blocks.
+        record(1, Record::Barrier);
+        let with_unknown = take_streams_in_order(&[999_999, 1]);
+        assert_eq!(with_unknown.len(), 1);
+    }
+
+    /// The typed root-table / heap / constants / view records carry their
+    /// payloads through the recorder, and — unlike the old untyped
+    /// `Other` records — each has its own histogram kind.
+    #[test]
+    fn typed_root_records_carry_payloads_and_kinds() {
+        let _lock = lock();
+        let _ = take_stream();
+        reset_histogram();
+        record(1, Record::SetDescriptorHeaps { heaps: vec![0xAAAA, 0xBBBB] });
+        record(1, Record::SetRootTable { computer: false, slot: 3, handle: 0x5000 });
+        record(1, Record::SetRootTable { computer: true, slot: 0, handle: 0x6000 });
+        record(1, Record::SetRootConstants { computer: false, slot: 1, values: vec![10, 20], offset: 4 });
+        record(1, Record::SetRootCBV { computer: false, slot: 0, address: 0x3000 });
+        record(1, Record::SetRootSRV { computer: true, slot: 2, address: 0x4000, size: 0 });
+        record(1, Record::SetRootUAV { computer: false, slot: 5, address: 0x6000, size: 0 });
+        let stream = take_stream();
+        assert_eq!(stream.len(), 7);
+        match &stream[0] {
+            Record::SetDescriptorHeaps { heaps } => {
+                assert_eq!(heaps.as_slice(), &[0xAAAA, 0xBBBB]);
+            }
+            r => panic!("expected SetDescriptorHeaps, got {}", r.kind()),
+        }
+        match &stream[1] {
+            Record::SetRootTable { computer, slot, handle } => {
+                assert!(!computer);
+                assert_eq!(*slot, 3);
+                assert_eq!(*handle, 0x5000);
+            }
+            r => panic!("expected SetRootTable, got {}", r.kind()),
+        }
+        match &stream[3] {
+            Record::SetRootConstants { computer, slot, values, offset } => {
+                assert!(!computer);
+                assert_eq!(*slot, 1);
+                assert_eq!(values.as_slice(), &[10, 20]);
+                assert_eq!(*offset, 4);
+            }
+            r => panic!("expected SetRootConstants, got {}", r.kind()),
+        }
+        match &stream[6] {
+            Record::SetRootUAV { slot, address, .. } => {
+                assert_eq!(*slot, 5);
+                assert_eq!(*address, 0x6000);
+            }
+            r => panic!("expected SetRootUAV, got {}", r.kind()),
+        }
+        // Each typed kind has its own histogram slot (they stopped hiding
+        // in `Other`).
+        for (kind, want) in [
+            ("SetDescriptorHeaps", 1u64),
+            ("SetRootTable", 2),
+            ("SetRootConstants", 1),
+            ("SetRootCBV", 1),
+            ("SetRootSRV", 1),
+            ("SetRootUAV", 1),
+        ] {
+            assert!(kind_index(kind).is_some(), "kind {kind} needs its own slot");
+            let h = histogram();
+            assert_eq!(h.iter().find(|(k, _)| *k == kind).unwrap().1, want, "{kind}");
+        }
+        assert_eq!(KINDS[KINDS.len() - 1], "Other");
     }
 
     #[test]

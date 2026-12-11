@@ -1059,12 +1059,21 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     #[cfg(feature = "vulkan")]
     {
         crate::vulkan::coverage::did("ExecuteCommandLists");
-        // Claude's 0430 directive: drain the per-list command stream at ECL,
-        // not Present, because guest memory can change between ECL and Present.
-        // For now the stream is still drained at Present (present_boot::show)
-        // for the clears-only replay. When copies/draws land, the drain moves
-        // here so the replay sees the correct memory state.
-        // TODO: move take_stream() here for full replay.
+        // Claude 1150 Q1 (option (b)): replay runs at Present for bring-up,
+        // *into the acquired swapchain image*, so nothing is recorded here.
+        // But the order matters even when the replay does not: two lists
+        // per frame interleave their state (a state call in list B is not
+        // a reset of list A's — it is a later call that overrides it), and
+        // replaying them in `HashMap` order would silently swap the
+        // override. So the submitted list pointers go onto a per-frame
+        // vector, in submission order, and the Present drain takes the
+        // streams in that order (`take_streams_in_order`). When a draw
+        // starts reading guest memory (buffer uploads through the heap),
+        // this moves to option (a) — replay at execute, where guest
+        // memory is still what the title wrote it as.
+        crate::vulkan::guest_cmds::submitted_lists(&crate::list::pointers_of(
+            unsafe { std::slice::from_raw_parts(lists, count as usize) },
+        ));
     }
     static ONCE: AtomicBool = AtomicBool::new(false);
     if !ONCE.swap(true, Ordering::Relaxed) {
