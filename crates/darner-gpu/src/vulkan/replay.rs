@@ -1210,10 +1210,15 @@ pub fn execute(
             }
             Record::SetRootConstants {
                 computer,
+                slot,
                 values,
                 offset,
                 ..
             } => {
+                state.root_constants.retain(|(c, s, _, _)| c != computer || s != slot);
+                state
+                    .root_constants
+                    .push((*computer, *slot, values.clone(), *offset));
                 // Accumulate into the push scratch as draw state; the
                 // push itself happens in `record_draw` with the drawing
                 // pipeline's layout, after the bind. Validation tracks
@@ -1368,7 +1373,7 @@ fn record_draw(
     indexed: bool,
     solid_on: bool,
     cap_first_only: bool,
-    push_scratch: &[u32; 64],
+    _push_scratch: &[u32; 64],
     recorded_first: &mut bool,
     rep: &mut ExecReport,
 ) {
@@ -1452,7 +1457,18 @@ fn record_draw(
         current_present_format(runtime),
     ) {
         Ok(made) => {
-            let (pipe, layout, range, sets, bind_mask, synth, roots, tables) = (
+            let (
+                pipe,
+                layout,
+                range,
+                sets,
+                bind_mask,
+                synth,
+                roots,
+                tables,
+                user_data,
+                structures,
+            ) = (
                 made.pipeline,
                 made.layout,
                 made.push_range,
@@ -1461,6 +1477,8 @@ fn record_draw(
                 made.synth,
                 made.roots,
                 made.tables,
+                made.user_data,
+                made.structures,
             );
             super::record::bind_pipeline(runtime, cmd, pipe);
             // Factory-allocated sets: immutable samplers (set 0, only
@@ -1550,73 +1568,80 @@ fn record_draw(
                 written_total += written;
                 declared_total += roots.count();
             }
-            // Root-table shadow writes (B3 stage 2): guest heap records
-            // at the bound table handle -> View -> buffer range -> set 1.
-            // Sampler/texture ranges count unwritten (stage 3). Writes
-            // whose computed binding the layout never declared are
-            // skipped by name-count (binding formula pending DS2
-            // adjudication: measured writes at 1026/1027 vs shader-read
-            // 1276/1277 at 8313601 — dstBinding errors, no silent hits).
-            let declared_bindings: std::collections::HashSet<u32> = roots
-                .cbvs
-                .iter()
-                .map(|s| *s as u32)
-                .chain(roots.srvs.iter().map(|s| super::descriptor::ROOT_SRV_BASE + *s as u32))
-                .chain(roots.uavs.iter().map(|s| super::descriptor::ROOT_UAV_BASE + *s as u32))
-                .chain(
-                    roots
-                        .uav_images
+            // Root-table list buffer (B3 stage 2, corrected model per
+            // DS2 MSG-2300): table reads lower to ONE list buffer at
+            // set-1 binding 1276 (t252 SLOT_TABLES) — per-range
+            // descriptor writes to 1026+ do not exist in the SPIR-V.
+            // Contents: guest table descriptor k (byte b) -> host view
+            // slot index in list dword b/32. CBV ranges in structures
+            // mode need in-heap offset encoding (stage 3): skipped +
+            // counted unwritten. Sampler/texture ranges likewise.
+            let mut list_bases: std::collections::HashMap<u8, u32> =
+                std::collections::HashMap::new();
+            if roots.srvs.contains(&252) && !tables.is_empty() {
+                let mut list: Vec<u32> = Vec::new();
+                let mut bases: Vec<(u8, u32)> = Vec::new();
+                for (slot, ranges) in &tables {
+                    let mut span_dwords = 1u32;
+                    for (idx, tb) in ranges.iter().enumerate() {
+                        let end = tb.table_offset_dwords
+                            + range_count(ranges, idx) * u32::from(tb.dwords);
+                        span_dwords = span_dwords.max(end);
+                    }
+                    let base_dwords = ((list.len() + 63) / 64 * 64) as u32;
+                    list.resize(base_dwords as usize + span_dwords as usize, 0);
+                    bases.push((*slot, base_dwords * 4));
+                    let bound = state
+                        .root_tables
                         .iter()
-                        .map(|s| super::descriptor::ROOT_UAV_IMAGE_BASE + *s as u32),
-                )
-                .collect();
-            for (slot, ranges) in &tables {
-                let bound = state
-                    .root_tables
-                    .iter()
-                    .find(|(c, s, _)| !*c && *s == *slot as u32)
-                    .map(|(_, _, h)| *h);
-                for (idx, tb) in ranges.iter().enumerate() {
-                    let count = range_count(ranges, idx);
-                    declared_total += count;
-                    let Some(handle) = bound else { continue };
-                    for i in 0..count {
-                        let byte_off = tb.table_offset_dwords as u64 * 4
-                            + i as u64 * tb.dwords as u64 * 4;
-                        let Some(words) = guest_desc_words(handle + byte_off) else {
-                            continue;
-                        };
-                        let Some(view) = crate::descriptor::view_from(words) else {
-                            continue;
-                        };
-                        let Some((addr, len)) =
-                            crate::descriptor::host::buffer_range(&view)
-                        else {
-                            continue;
-                        };
-                        if len == 0 || len > u32::MAX as u64 {
+                        .find(|(c, s, _)| !*c && *s == *slot as u32)
+                        .map(|(_, _, h)| *h);
+                    for (idx, tb) in ranges.iter().enumerate() {
+                        let count = range_count(ranges, idx);
+                        declared_total += count;
+                        if structures
+                            && tb.kind == darner_shader::native::ResourceType::Cbv
+                        {
                             continue;
                         }
-                        let Some(buf) = guest_buffer(runtime, addr, len as u32) else {
-                            continue;
-                        };
-                        let Some(binding) = table_binding(tb.kind, tb.first, i) else {
-                            continue;
-                        };
-                        if !declared_bindings.contains(&binding) {
-                            continue;
+                        let Some(handle) = bound else { continue };
+                        for i in 0..count {
+                            let byte_off = tb.table_offset_dwords as u64 * 4
+                                + i as u64 * tb.dwords as u64 * 4;
+                            let Some(words) = guest_desc_words(handle + byte_off)
+                            else {
+                                continue;
+                            };
+                            let Some(view) = crate::descriptor::view_from(words)
+                            else {
+                                continue;
+                            };
+                            let _ = view;
+                            let li = (base_dwords + (byte_off / 32) as u32) as usize;
+                            if li < list.len() {
+                                list[li] = words[1];
+                                written_total += 1;
+                            }
                         }
+                    }
+                }
+                if !bases.is_empty() {
+                    let mut bytes = Vec::with_capacity(list.len() * 4);
+                    for d in &list {
+                        bytes.extend_from_slice(&d.to_le_bytes());
+                    }
+                    if let Some(buf) = rect_scratch_buffer(runtime, &bytes) {
                         super::descriptor::write_buffer(
                             runtime,
                             sets[1],
-                            binding,
+                            1276,
                             0,
                             vk::DescriptorType::STORAGE_BUFFER,
                             buf,
                             0,
-                            len,
+                            bytes.len() as u64,
                         );
-                        written_total += 1;
+                        list_bases = bases.into_iter().collect();
                     }
                 }
             }
@@ -1630,12 +1655,34 @@ fn record_draw(
             // Push after bind (per-layout tracking), full declared
             // range from the accumulated scratch, zero where unwritten.
             if range > 0 {
+                // Synthesize the push block from user-data metadata:
+                // Constants params from recorded root constants, Table
+                // params as list_base*8 (SLOT_TABLES semantics), rest 0.
+                let mut synth = [0u32; 64];
+                for e in &user_data {
+                    if (e.index as usize) >= 64 {
+                        continue;
+                    }
+                    synth[e.index as usize] = match e.root {
+                        darner_shader::native::RootType::Constants => state
+                            .root_constants
+                            .iter()
+                            .find(|(c, s, _, _)| !*c && *s == e.slot as u32)
+                            .and_then(|(_, _, vals, off)| {
+                                vals.get(e.dword.saturating_sub(*off) as usize).copied()
+                            })
+                            .unwrap_or(0),
+                        darner_shader::native::RootType::Table => {
+                            list_bases.get(&e.slot).copied().map(|b| b * 8).unwrap_or(0)
+                        }
+                        _ => 0,
+                    };
+                }
                 let mut scratch = vec![0u8; range as usize];
-                let n = (push_scratch.len() * 4).min(scratch.len());
-                // SAFETY: `push_scratch` is owned by the caller for the
-                // whole execute; u8 reads of u32 words need no alignment.
+                let n = (synth.len() * 4).min(scratch.len());
+                // SAFETY: `synth` is a local [u32; 64] alive for the call.
                 let src = unsafe {
-                    std::slice::from_raw_parts(push_scratch.as_ptr() as *const u8, n)
+                    std::slice::from_raw_parts(synth.as_ptr() as *const u8, n)
                 };
                 scratch[..n].copy_from_slice(src);
                 super::record::push_constants(runtime, cmd, layout, 0, &scratch);

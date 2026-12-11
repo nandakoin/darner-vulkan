@@ -176,6 +176,11 @@ pub(crate) struct Made {
     /// Declared root-table ranges by root parameter (B3 stage 2
     /// shadow writes), guest range order per parameter.
     pub tables: Vec<(u8, Vec<darner_shader::emit::TableBinding>)>,
+    /// Unioned user-data entries (push-block synthesis at draw time).
+    pub user_data: Vec<darner_shader::emit::UserData>,
+    /// Host plan structures mode (either stage): CBV table ranges use
+    /// in-heap offset encoding instead of slot indices (stage 3).
+    pub structures: bool,
 }
 
 struct CachedPipe {
@@ -196,6 +201,8 @@ struct CachedPipe {
     roots: RootBindings,
     /// Declared root-table ranges by root parameter.
     tables: Vec<(u8, Vec<darner_shader::emit::TableBinding>)>,
+    user_data: Vec<darner_shader::emit::UserData>,
+    structures: bool,
 }
 
 static PIPES: LazyLock<Mutex<HashMap<PsoKey, CachedPipe>>> =
@@ -352,6 +359,8 @@ fn make(
                 synth: cached.synth,
                 roots: cached.roots.clone(),
                 tables: cached.tables.clone(),
+                user_data: cached.user_data.clone(),
+                structures: cached.structures,
             });
         }
     }
@@ -578,6 +587,15 @@ fn make(
     for (_, group) in &mut tables {
         group.sort_by_key(|r| r.table_offset_dwords);
     }
+    // User-data union by dword index (VS first on conflict — the
+    // emitter lays both stages into one shared push block).
+    let mut user_data: Vec<darner_shader::emit::UserData> = Vec::new();
+    for u in vs_t.host.user_data.iter().chain(&ps_t.host.user_data) {
+        if !user_data.iter().any(|x| x.index == u.index) {
+            user_data.push(*u);
+        }
+    }
+    let structures = vs_t.plan().structures || ps_t.plan().structures;
     let samplers = (vs_t.host.samplers.len()).max(ps_t.host.samplers.len()) as u32;
     // Fixed 256 B block whenever either stage declares user data
     // (emitter guarantee, draft §2); refused named on <256 B devices.
@@ -707,6 +725,8 @@ fn make(
         synth,
         roots: roots.clone(),
         tables: tables.clone(),
+        user_data: user_data.clone(),
+        structures,
     };
     let mut held = PIPES.lock().unwrap_or_else(|e| e.into_inner());
     held.entry(key).or_insert(CachedPipe {
@@ -718,6 +738,8 @@ fn make(
         bind_mask,
         roots,
         tables,
+        user_data,
+        structures,
     });
     Ok(out)
 }
