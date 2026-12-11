@@ -1579,14 +1579,15 @@ fn make_mirrored_image(
     };
     let plane = layout.planes.first()?;
     let tiled_len = plane.layout.size as usize;
-    // Placed textures carry guest GPU VAs (0x4000… space): translate
-    // through the piece map to the host-readable system copy (the
-    // identity for host pointers, so registry textures are
-    // unaffected). Without this every placed texture in guest-VA
-    // space reads as uncommitted forever.
-    let ptr = crate::pieces::readable(ptr as u64, tiled_len as u64, crate::pieces::Reader::Map)
-        as *const u8;
-    if tiled_len == 0 || !crate::texture::committed(ptr, tiled_len) {
+    // Title memory through the host's own reader (the D3D12 path's
+    // accessor): placed textures carry guest GPU VAs (0x4000…
+    // space) that only read_title resolves; a false return means
+    // some page is not there yet — retry next execute.
+    if tiled_len == 0 {
+        return None;
+    }
+    let mut tiled = vec![0u8; tiled_len];
+    if !crate::host::read_title(ptr, &mut tiled) {
         if trace_images_on() {
             tracing::info!(
                 "vulkan: image skip uncommitted ptr={ptr:p} len={tiled_len} dxgi={view_format}"
@@ -1594,8 +1595,6 @@ fn make_mirrored_image(
         }
         return None;
     }
-    // SAFETY: `committed` said this range is readable title memory.
-    let tiled: Vec<u8> = unsafe { std::slice::from_raw_parts(ptr, tiled_len) }.to_vec();
     let mut linear = vec![0u8; linear_len];
     let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
     footprint.Offset = 0;
