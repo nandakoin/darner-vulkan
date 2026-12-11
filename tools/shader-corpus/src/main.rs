@@ -338,7 +338,17 @@ fn main() {
     );
 
     let started = std::time::Instant::now();
-    let work = limit.unwrap_or(containers.len()).min(containers.len());
+    // `--range START END` restricts processing to containers with index in
+    // `[START, END)` (the flag's own documented meaning). Without it the whole
+    // corpus (or `--limit`) runs. `lo`/`hi` are the inclusive lower and
+    // exclusive upper bounds; the worker loop skips below `lo` and stops at
+    // `hi`.
+    let lo = range.map(|(a, _)| a).unwrap_or(0);
+    let hi = range
+        .map(|(_, b)| b)
+        .unwrap_or_else(|| limit.unwrap_or(containers.len()))
+        .min(containers.len());
+    let work = hi;
     // Bounded parallelism, deliberately: the tick session compiles on this machine at
     // the same time (Claude's `0230` asked explicitly not to starve his builds), so the
     // default leaves half the cores free. Each worker owns a validator -- `spirv-val`'s
@@ -359,6 +369,11 @@ fn main() {
                     let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     if i >= work {
                         break;
+                    }
+                    // `--range`: skip indices below the lower bound (they are
+                    // not part of this run, and are not counted as seen).
+                    if i < lo {
+                        continue;
                     }
                     let c = &containers[i];
                     let (outcome, stage) = run_one(c.bytes, &mut validator);
@@ -389,7 +404,9 @@ fn main() {
         }
     });
     let by_stage = merged.into_inner().unwrap();
-    let done = work;
+    // The number actually processed (a `--range` run skips `lo` indices, so
+    // this is `hi - lo`, not `work`).
+    let done = progress.load(std::sync::atomic::Ordering::Relaxed);
     let elapsed = started.elapsed();
 
     println!("\n=== {} containers in {:.1?} ===", done, elapsed);

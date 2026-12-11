@@ -374,7 +374,12 @@ mod dec {
     pub const BINDING: u32 = 33;
     pub const OFFSET: u32 = 35;
     pub const LOCATION: u32 = 30;
-    pub const COMPONENT: u32 = 29;
+    // `Component` is 31. 29 is `Stream` -- a geometry-stream decoration that
+    // needs the `GeometryStreams` capability -- so writing 29 here turned every
+    // multi-component I/O variable into an invalid module (`OpDecorate %v
+    // Stream <col>`). Verified against SPIRV-Headers `spirv.hpp`
+    // (`DecorationComponent = 31`, `DecorationStream = 29`).
+    pub const COMPONENT: u32 = 31;
 }
 
 // Storage classes.
