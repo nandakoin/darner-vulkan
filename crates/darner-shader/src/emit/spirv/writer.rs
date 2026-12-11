@@ -1861,12 +1861,19 @@ pub(crate) fn write(
         el: &crate::emit::container::SigElement,
     ) -> Result<Id, Unwritable> {
         use crate::emit::bitcode::TypeDef;
-        // The scalar id for the element's component kind. `comp` 1 (bool) has
-        // no `Res` field of its own until a compare materialises one, so look
-        // the module's `Int(1)` type up directly.
+        // The scalar id for the element's component kind, looked up in the
+        // module's types (like `res.bool_ty`/`res.f32_ty`): `res.i32` is
+        // only populated by gated paths (ballot/f64/atomic), and a plain
+        // integer input left it 0 -- "Id is 0" in the pointee of an
+        // `OpTypePointer`.
         Ok(match el.comp {
             9 => res.f32_ty.ok_or(Unwritable::Intrinsic)?,
-            4 | 5 => res.i32,
+            4 | 5 => module
+                .types
+                .iter()
+                .position(|t| matches!(t, TypeDef::Int(32)))
+                .map(|i| type_ids[i])
+                .ok_or(Unwritable::Intrinsic)?,
             1 => module
                 .types
                 .iter()
@@ -1899,8 +1906,11 @@ pub(crate) fn write(
                 decos.inst(op::DECORATE, &[var_id, dec::LOCATION, row]);
             }
         }
-        if iv.col != 0 {
-            decos.inst(op::DECORATE, &[var_id, dec::COMPONENT, iv.col]);
+        // `iv.col` is element-relative (`find_input` subtracts `el.col`);
+        // the hardware register channel is `el.col + iv.col`.
+        let hw_col = u32::from(el.col) + iv.col;
+        if hw_col != 0 {
+            decos.inst(op::DECORATE, &[var_id, dec::COMPONENT, hw_col]);
         }
         if let Some(d) = interp_decoration(el, stage)? {
             decos.inst(op::DECORATE, &[var_id, d]);
@@ -1927,8 +1937,9 @@ pub(crate) fn write(
                 decos.inst(op::DECORATE, &[var_id, dec::LOCATION, row]);
             }
         }
-        if iv.col != 0 {
-            decos.inst(op::DECORATE, &[var_id, dec::COMPONENT, iv.col]);
+        let hw_col = u32::from(el.col) + iv.col;
+        if hw_col != 0 {
+            decos.inst(op::DECORATE, &[var_id, dec::COMPONENT, hw_col]);
         }
         output_var_map.push((iv.elem, iv.rowidx, iv.col, var_id, ty_id));
     }
@@ -2424,40 +2435,31 @@ fn emit_intrinsic(
         }
 
         // `loadInput.f32`/`.i32`/`.i1`: reads one component of a vertex/pixel
-        // input. args = [opcode, row, 0, col, undef]; ops = [row, 0, col, undef].
-        // The variable was declared in the type section with Location row and
-        // Component col; here we emit `OpLoad` from it.
+        // input. args = [opcode, element, rowindex, col, undef];
+        // ops = [element, rowindex, col, undef]. The variable is the scalar
+        // (element, row, col) component declared in the type section
+        // (`Location = row + rowindex`, `Component = col`); a direct load.
         "loadInput.f32" | "loadInput.i32" | "loadInput.i1" => {
-            // ops = [element, rowindex, col, undef]. The variable is the
-            // whole (element, row) row: a `col != 0` read extracts from the
-            // loaded vector.
             let elem = super::intrinsics::const_int(module, ops[0])
                 .ok_or(Unwritable::Intrinsic)? as u32;
             let rowidx = super::intrinsics::const_int(module, ops[1])
                 .ok_or(Unwritable::Intrinsic)? as u32;
             let col = super::intrinsics::const_int(module, ops[2])
                 .ok_or(Unwritable::Intrinsic)? as u32;
-            let (var_id, row_ty) = res
+            let var_id = res
                 .input_vars
                 .iter()
-                .find(|(e, r, _, _, _)| *e == elem && *r == rowidx)
-                .map(|&(_, _, _, id, ty)| (id, ty))
+                .find(|(e, r, c, _, _)| *e == elem && *r == rowidx && *c == col)
+                .map(|&(_, _, _, id, _)| id)
                 .ok_or(Unwritable::Intrinsic)?;
-            if col == 0 && row_ty == _ty {
-                w.result(op::LOAD, _ty, _id, &[var_id]);
-            } else {
-                let whole = ids.take();
-                w.result(op::LOAD, row_ty, whole, &[var_id]);
-                w.result(op::COMPOSITE_EXTRACT, _ty, _id, &[whole, col]);
-            }
+            w.result(op::LOAD, _ty, _id, &[var_id]);
             Ok(())
         }
 
         // `storeOutput.f32`/`.i32`/`.i1`: writes one component of a vertex/pixel
         // output. args = [opcode, element, rowindex, col, value];
-        // ops = [element, rowindex, col, value]. The variable was declared for
-        // the whole (element, row) row; a `col != 0` write loads, inserts,
-        // and stores back so the other components are preserved.
+        // ops = [element, rowindex, col, value]. The variable is the scalar
+        // (element, row, col) component; a direct store.
         "storeOutput.f32" | "storeOutput.i32" | "storeOutput.i1" => {
             let elem = super::intrinsics::const_int(module, ops[0])
                 .ok_or(Unwritable::Intrinsic)? as u32;
@@ -2466,22 +2468,13 @@ fn emit_intrinsic(
             let col = super::intrinsics::const_int(module, ops[2])
                 .ok_or(Unwritable::Intrinsic)? as u32;
             let value = ops.get(3).copied().ok_or(Unwritable::Intrinsic)?;
-            let (var_id, row_ty) = res
+            let var_id = res
                 .output_vars
                 .iter()
-                .find(|(e, r, _, _, _)| *e == elem && *r == rowidx)
-                .map(|&(_, _, _, id, ty)| (id, ty))
+                .find(|(e, r, c, _, _)| *e == elem && *r == rowidx && *c == col)
+                .map(|&(_, _, _, id, _)| id)
                 .ok_or(Unwritable::Intrinsic)?;
-            if col == 0 && row_ty == _ty {
-                w.inst(op::STORE, &[var_id, operand(value)]);
-            } else {
-                // Whole-row variable: insert at `col`, keep the rest.
-                let whole = ids.take();
-                w.result(op::LOAD, row_ty, whole, &[var_id]);
-                let merged = ids.take();
-                w.result(op::COMPOSITE_INSERT, row_ty, merged, &[operand(value), whole, col]);
-                w.inst(op::STORE, &[var_id, merged]);
-            }
+            w.inst(op::STORE, &[var_id, operand(value)]);
             Ok(())
         }
 
@@ -3947,20 +3940,22 @@ fn builtin_for(
     input: bool,
 ) -> Option<u32> {
     Some(match (el.kind, stage, input) {
-        // SV_VertexID / SV_InstanceID: a builtin in both stages.
-        (1, _, true) => 42,
-        (2, _, true) => 43,
-        // SV_Position: the VS output and the PS input are builtins; a VS
-        // *input* is not an element the lowering should synthesize (the VS
-        // reads its vertex position as an attribute), so it keeps its
-        // location if one exists.
-        (3, Stage::Vertex, false) => 0,
-        (3, Stage::Fragment, true) => 15,
-        // SV_PrimitiveID (PS in) and SV_IsFrontFace (PS in).
-        (10, Stage::Fragment, true) => 7,
-        (13, Stage::Fragment, true) => 17,
-        // SV_Depth (PS out).
-        (17, Stage::Fragment, false) => 22,
+        // Vertex/Instance id: builtin only when the element has no row (the
+        // lowering synthesises these with rows -- see `input()` -- so those
+        // keep the row the pipeline binds; a rowless one is a real builtin).
+        (1, _, true) if el.row.is_none() => 42,
+        (2, _, true) if el.row.is_none() => 43,
+        // SV_Position: builtin only when the element has no register row
+        // (rowless inputs are the pipeline's position; `kind 3` with a row
+        // is a user attribute that happens to share the semantic number).
+        // A VS *input* position is never a builtin.
+        (3, Stage::Vertex, false) if el.row.is_none() => 0,
+        (3, Stage::Fragment, true) if el.row.is_none() => 15,
+        // SV_PrimitiveID (PS in) and SV_IsFrontFace (PS in), rowless.
+        (10, Stage::Fragment, true) if el.row.is_none() => 7,
+        (13, Stage::Fragment, true) if el.row.is_none() => 17,
+        // SV_Depth (PS out), rowless.
+        (17, Stage::Fragment, false) if el.row.is_none() => 22,
         _ => return None,
     })
 }
@@ -5429,8 +5424,11 @@ mod tests {
             sig(0, 9, Some(0), 2, 2),
         ];
         let bytes = io_module(false, &ins, &[], &|s, b| {
+            // Element-relative cols, as `find_input` emits them (channel
+            // minus the element's start column): element 1's channel 0 is
+            // the hardware register's component 2.
             load_in(s, b, 0, 0, 0);
-            load_in(s, b, 1, 0, 2);
+            load_in(s, b, 1, 0, 0);
             Ok(())
         })
         .expect("the packed module writes");
