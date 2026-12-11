@@ -366,6 +366,11 @@ const CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT: u32 = 56;
 /// `Sampled1D`: required by a `Dim=1D` sampled image (`OpTypeImage`
 /// operand 3). Assembler-derived.
 const CAP_SAMPLED_1D: u32 = 43;
+/// `Image1D`: required by a `Dim=1D` storage image (`OpImageWrite` on a
+/// 1D storage image: "Capability Image1D is required to access storage
+/// image"). Grammar header `SpvCapabilityImage1D = 44` (spirv-headers
+/// unified1 `spirv.h`, spirv-tools-sys 0.13.3).
+const CAP_IMAGE_1D: u32 = 44;
 /// `SampleRateShading`: required by a `Sample`-decorated fragment input
 /// (assembler-derived).
 const CAP_SAMPLE_RATE_SHADING: u32 = 35;
@@ -1672,6 +1677,12 @@ pub(crate) fn write(
     // module ("Operand 3 of TypeImage requires ... Sampled1D").
     if image_dims.iter().any(|&(dim, _)| dim == 0) {
         w.inst(op::CAPABILITY, &[CAP_SAMPLED_1D]);
+    }
+    // A 1D storage image (heap `textureStore`) needs `Image1D`; without it
+    // spirv-val rejects the write ("Capability Image1D is required to
+    // access storage image"; corpus Cs bytes 16544760+).
+    if store_dims.iter().any(|&(dim, _)| dim == 0) {
+        w.inst(op::CAPABILITY, &[CAP_IMAGE_1D]);
     }
     // A sample-rate fragment input needs `SampleRateShading`.
     if stage == Stage::Fragment
@@ -5141,22 +5152,28 @@ fn emit_intrinsic(
                     (image, coord_arity(dim, arrayed))
                 }
             };
-            let (coord_ty, coord_ops): (Id, Vec<Id>) = match arity {
-                1 => (
-                    res.i32_vec2.ok_or(Unwritable::Intrinsic)?,
-                    vec![v(1)?],
-                ),
-                2 => (
-                    res.i32_vec2.ok_or(Unwritable::Intrinsic)?,
-                    vec![v(1)?, v(2)?],
-                ),
-                _ => (
-                    res.i32_vec3.ok_or(Unwritable::Intrinsic)?,
-                    vec![v(1)?, v(2)?, v(3)?],
-                ),
+            // A 1D coordinate is a bare scalar: a one-constituent
+            // `OpCompositeConstruct` into a vec2 type is INVALID
+            // ("Expected number of constituents to be at least 2";
+            // corpus Cs bytes 24160324/16544760/16546776). Same rule as
+            // the sample path above.
+            let coord = if arity == 1 {
+                v(1)?
+            } else {
+                let (coord_ty, coord_ops): (Id, Vec<Id>) = match arity {
+                    2 => (
+                        res.i32_vec2.ok_or(Unwritable::Intrinsic)?,
+                        vec![v(1)?, v(2)?],
+                    ),
+                    _ => (
+                        res.i32_vec3.ok_or(Unwritable::Intrinsic)?,
+                        vec![v(1)?, v(2)?, v(3)?],
+                    ),
+                };
+                let c = ids.take();
+                w.result(op::COMPOSITE_CONSTRUCT, coord_ty, c, &coord_ops);
+                c
             };
-            let coord = ids.take();
-            w.result(op::COMPOSITE_CONSTRUCT, coord_ty, coord, &coord_ops);
             // The lowering always pushes all three padded coordinate slots
             // (`lower.rs` image_store: `cs = vec![iu; 3]`), whatever the
             // arity it actually consumed, so the texel channels follow the

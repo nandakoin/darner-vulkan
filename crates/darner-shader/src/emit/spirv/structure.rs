@@ -263,33 +263,75 @@ pub(crate) fn structure(program: &Program) -> Flow {
         if headers.len() < 2 {
             continue;
         }
-        // A merge owned by, or naming, a loop cannot be split with a selection
-        // join without rewriting the loop region.
-        let merge_is_loop_part = nodes[*merge].continue_at.is_some()
-            || nodes.iter().any(|node| {
-                node.continue_at.is_some() && node.merge == Some(*merge)
-            })
-            || nodes.iter().any(|node| node.continue_at == Some(*merge));
-        if merge_is_loop_part {
+        // The dominant shared-merge loop shape (corpus diag sweep: 2,973 of
+        // 3,318 SharedMerge lines): one loop header names the merge as its
+        // loop merge, and one or more selection headers claim the same
+        // block (in the corpus the selection sits inside the loop body and
+        // its merge is the loop exit). The loop keeps the real merge
+        // (`OpLoopMerge`); every selection claimant gets a synthetic join
+        // chaining to it, exiting the loop through the loop merge — a
+        // structured loop exit. Guard below: an *outside* selection whose
+        // cone reaches into the body would nest the loop inside the
+        // selection and loop exits would bypass its join — refuse those.
+        let loop_claimants: Vec<usize> = headers
+            .iter()
+            .copied()
+            .filter(|&h| nodes[h].continue_at.is_some())
+            .collect();
+        let merge_is_loop_continue_target =
+            nodes.iter().any(|node| node.continue_at == Some(*merge));
+        // `loop_keeper`: the single loop header that keeps the real merge.
+        // `loop_body`: its body blocks (loop-exit preds stay direct edges).
+        let mut loop_keeper: Option<usize> = None;
+        let mut loop_body: Vec<usize> = Vec::new();
+        if loop_claimants.len() == 1
+            && nodes[*merge].continue_at.is_none()
+            && !merge_is_loop_continue_target
+        {
+            loop_keeper = Some(loop_claimants[0]);
+            if let Some(lp) = loops.iter().find(|lp| lp.header == loop_claimants[0]) {
+                loop_body = lp.body.clone();
+            } else {
+                // A loop claimant with no NaturalLoop: never guess its
+                // body. (Unreachable in practice — `continue_at` is only
+                // set from `loops` above.)
+                return Flow {
+                    refused: Some(Refusal::SharedMerge { merge: *merge }),
+                    ..empty
+                };
+            }
+        } else if nodes[*merge].continue_at.is_some()
+            || loop_claimants.len() > 1
+            || headers
+                .iter()
+                .any(|&h| nodes[h].continue_at.is_some() && merge_is_loop_continue_target)
+            || loop_claimants.iter().any(|_| merge_is_loop_continue_target)
+        {
+            // The merge is itself a loop part beyond the keeper shape.
             return Flow {
                 refused: Some(Refusal::SharedMerge { merge: *merge }),
                 ..empty
             };
         }
-        if headers.iter().any(|&h| nodes[h].continue_at.is_some()) {
+        if loop_keeper.is_none()
+            && headers.iter().any(|&h| nodes[h].continue_at.is_some())
+        {
             return Flow {
                 refused: Some(Refusal::SharedMerge { merge: *merge }),
                 ..empty
             };
         }
-        // Outermost first (least dominance depth): `ordered[0]` is the
-        // outermost claimant and keeps the real merge. Every later claimant
-        // gets its own join, and joins chain outward: an inner claimant's
-        // join branches to the next-outer claimant's join. Each header names
-        // its own join (or the real merge for the keeper), so every selection
-        // dominates the block it names.
-        let mut ordered = headers.clone();
+        // Claimants that get selection joins: everyone except the loop
+        // keeper. Without a loop keeper, `ordered[0]` (outermost) keeps the
+        // real merge as before; with one, every selection claimant names a
+        // join and the outermost chains straight to the real merge.
+        let mut ordered: Vec<usize> = headers
+            .iter()
+            .copied()
+            .filter(|&h| Some(h) != loop_keeper)
+            .collect();
         ordered.sort_by_key(|&h| dom_depth(h));
+        let has_loop_keeper = loop_keeper.is_some();
         // Forward cone per claimant: blocks reachable from the claimant
         // without passing through the merge. Reachability decides routing:
         // an arm block that branches to the merge must exit through every
@@ -309,7 +351,29 @@ pub(crate) fn structure(program: &Program) -> Flow {
             seen
         };
         let cones: Vec<Vec<bool>> = ordered.iter().map(|&h| cone(h)).collect();
-        // Predecessors of the merge, in `preds` order.
+        // Keeper-swap guard: a selection claimant *outside* the loop body
+        // whose cone reaches into the body would nest the loop inside the
+        // selection; loop exits would bypass the selection join. Refuse.
+        // Claimants inside the body are the expected shape: their cones
+        // stay in the body (forward reachability stops at the merge), and
+        // their join exits the loop through the loop merge — a structured
+        // loop exit.
+        if has_loop_keeper {
+            let in_body: std::collections::HashSet<usize> =
+                loop_body.iter().copied().collect();
+            let outside_touches_body = ordered.iter().zip(cones.iter()).any(|(&h, c)| {
+                !in_body.contains(&h) && loop_body.iter().any(|&b| c[b])
+            });
+            if outside_touches_body {
+                return Flow {
+                    refused: Some(Refusal::SharedMerge { merge: *merge }),
+                    ..empty
+                };
+            }
+        }
+        // Predecessors of the merge, in `preds` order. Ownership is decided
+        // per predecessor below; unowned preds keep direct edges (with a
+        // loop keeper these are the loop exits).
         let preds: Vec<usize> = {
             let mut v: Vec<usize> = blocks[*merge].preds.clone();
             if v.is_empty() {
@@ -348,46 +412,80 @@ pub(crate) fn structure(program: &Program) -> Flow {
                 b = next;
             }
         };
+        // Ownership: the innermost claimant whose cone contains the pred
+        // *and* dominates it — that claimant's selection region contains
+        // the pred, so its edge must exit through that claimant's join.
+        // A pred in a claimant's cone but not dominated by it, emitted
+        // after the claimant in RPO, sits in that claimant's layout region
+        // but cannot route through its join (the classic ladder): refuse.
+        // A pred emitted *before* the claimant (reachable only via a back
+        // edge, e.g. the loop header itself) cannot be in the claimant's
+        // layout region: direct edge, no refusal. Without a loop keeper,
+        // `ordered[0]` names the real merge, so its own preds are
+        // structured exits regardless of dominance (unchanged rule); a
+        // pred in no cone at all refuses as before.
+        let pos_in_rpo = |x: usize| {
+            analysis
+                .rpo
+                .iter()
+                .position(|&b| b == x)
+                .unwrap_or(usize::MAX)
+        };
         let mut owner_of: Vec<Option<usize>> = vec![None; preds.len()];
         for (pi, &pred) in preds.iter().enumerate() {
             let mut owner: Option<usize> = None;
             for (i, c) in cones.iter().enumerate() {
-                if c[pred] {
+                if !c[pred] {
+                    continue;
+                }
+                if dominates(ordered[i], pred) {
                     owner = Some(i);
+                } else if pos_in_rpo(pred) > pos_in_rpo(ordered[i])
+                    && (has_loop_keeper || i != 0)
+                {
+                    return Flow {
+                        refused: Some(Refusal::SharedMerge { merge: *merge }),
+                        ..empty
+                    };
                 }
             }
-            let Some(i) = owner else {
-                return Flow {
-                    refused: Some(Refusal::SharedMerge { merge: *merge }),
-                    ..empty
-                };
-            };
-            if i != 0 && !dominates(ordered[i], pred) {
-                return Flow {
-                    refused: Some(Refusal::SharedMerge { merge: *merge }),
-                    ..empty
-                };
+            if owner.is_none() && !has_loop_keeper {
+                // Keeperless: every merge pred must belong to some
+                // claimant region (the keeper's own preds included, via
+                // dominance or the i==0 path above). A pred in no cone —
+                // or only in non-dominating cones before its claimant with
+                // no dominating owner and i==0 exemption inapplicable —
+                // has no structured exit. Preserve the old refusal.
+                let in_any_cone = cones.iter().any(|c| c[pred]);
+                if !in_any_cone {
+                    return Flow {
+                        refused: Some(Refusal::SharedMerge { merge: *merge }),
+                        ..empty
+                    };
+                }
             }
             owner_of[pi] = owner;
         }
-        // One join per non-keeper claimant. Join indices are assigned
-        // innermost-first, so the chain reads: innermost join -> next-outer
-        // join -> ... -> real merge. Each join's `sources` are its claimant's
-        // owned preds; a claimant owning no pred still needs its join named
-        // by its header (its region ends through the inner joins).
+        // One join per non-keeper claimant (with a loop keeper, every
+        // selection claimant). Join indices are assigned innermost-first,
+        // so the chain reads: innermost join -> next-outer join -> ... ->
+        // real merge. Each join's `sources` are its claimant's owned
+        // preds; a claimant owning no pred still needs its join named by
+        // its header (its region ends through the inner joins).
+        let join_start = if has_loop_keeper { 0 } else { 1 };
         let mut join_of: Vec<Option<usize>> = vec![None; ordered.len()];
-        for i in (1..ordered.len()).rev() {
+        for i in (join_start..ordered.len()).rev() {
             let join = n + synthetic_count;
             synthetic_count += 1;
             join_of[i] = Some(join);
         }
         // Chain: claimant i's join targets claimant i-1's join (or the real
-        // merge for i = 1).
-        for i in (1..ordered.len()).rev() {
+        // merge for the outermost join-routed claimant).
+        for i in (join_start..ordered.len()).rev() {
             let header = ordered[i];
             let join = join_of[i].unwrap();
             nodes[header].merge = Some(join);
-            let target = if i == 1 {
+            let target = if i == join_start {
                 *merge
             } else {
                 join_of[i - 1].unwrap_or(*merge)
@@ -1057,6 +1155,47 @@ mod tests {
             "the ladder refuses cleanly, never INVALID"
         );
         assert!(flow.redirect.is_empty(), "no join is emitted for a refusal");
+    }
+
+    /// A loop whose body holds a selection merging at the loop exit: the
+    /// loop header and the inner selection both claim the exit block. The
+    /// loop keeps the real merge (`OpLoopMerge`); the selection gets a
+    /// synthetic join chaining to it, exiting the loop through the loop
+    /// merge. Corpus shape (diag sweep: the dominant SharedMerge family).
+    ///
+    /// ```text
+    ///   0 -> 1 --cond--> 2 --cond--> 5 (loop exit arm of selection)
+    ///   1 --!cond-> 5        2 --!cond-> 3 -> 4 (latch) -> 1
+    ///   5: end
+    /// ```
+    #[test]
+    fn a_loop_and_inner_selection_sharing_the_exit_structure() {
+        let p = program(vec![
+            block(Exit::Jump(1)),
+            block(Exit::Branch { taken: 2, not_taken: 5 }),
+            block(Exit::Branch { taken: 5, not_taken: 3 }),
+            block(Exit::Jump(4)),
+            block(Exit::Jump(1)),
+            block(Exit::End),
+        ]);
+        let flow = structure(&p);
+        assert_eq!(flow.refused, None, "the keeper shape structures");
+        assert_eq!(
+            flow.nodes[1].merge,
+            Some(5),
+            "the loop header keeps the real merge"
+        );
+        assert_eq!(flow.nodes[1].continue_at, Some(4));
+        // The inner selection (block 2) is redirected through a join that
+        // chains to the loop exit, with its merge-bound arm (block 2
+        // itself, taken edge to 5) as the join's source.
+        assert_eq!(flow.redirect.len(), 1);
+        let r = &flow.redirect[0];
+        assert_eq!(r.header, 2);
+        assert_eq!(r.merge, 5);
+        assert_eq!(r.target, 5, "the join exits through the loop merge");
+        assert_eq!(r.sources, vec![2]);
+        assert_eq!(flow.nodes[2].merge, Some(r.join));
     }
 
     /// A counted loop: header, body, latch, exit.
