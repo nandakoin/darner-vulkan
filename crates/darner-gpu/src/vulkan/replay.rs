@@ -1919,7 +1919,11 @@ fn mirrored_image_registry(
     };
     let Some((ptr, rdesc)) = crate::resource::texture_memory(res as crate::object::This) else {
         if trace_images_on() {
-            tracing::info!("vulkan: image skip no-texture-memory res={res:#x} view={shown:?}");
+            if crate::resource::is_handle_backed(res as crate::object::This) {
+                tracing::info!("vulkan: image skip handle-backed res={res:#x} view={shown:?}");
+            } else {
+                tracing::info!("vulkan: image skip no-texture-memory res={res:#x} view={shown:?}");
+            }
         }
         return None;
     };

@@ -2416,6 +2416,15 @@ fn host_texture(
     }
 }
 
+/// Whether `this` is a resource object at a loaded mip handle: its
+/// texels live in the streaming system (mips transient buffers /
+/// host copies), not at a title-memory address this layer can read
+/// directly — the exclusion `texture_memory` makes, named so mirror
+/// paths can count it instead of lumping it with buffer views.
+pub(crate) fn is_handle_backed(this: This) -> bool {
+    !this.is_null() && matches!(resource(this).backing, Backing::Handle(_))
+}
+
 /// A texture's console memory and description; `None` for buffers and for
 /// an object at a loaded handle, which has no memory.
 pub(crate) fn texture_memory(this: This) -> Option<(*const u8, ResourceDesc)> {
