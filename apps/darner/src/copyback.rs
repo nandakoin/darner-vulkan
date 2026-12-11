@@ -414,6 +414,15 @@ pub(crate) fn card_written(resource: usize) -> bool {
 /// getter just made for it.
 pub(crate) unsafe fn item_block(item: usize, resource: usize, layout: usize) -> u64 {
     if layout == 0 {
+        if darner_gpu::backend::bringup() {
+            // Bring-up: the title made no layout for this description, so there is
+            // no block to give it. The item's copy destination (+0x50) stays at the
+            // zero `readback_dest` already put there, so the copy into it is skipped;
+            // the skip is counted so the coverage line says it happened, rather than
+            // stopping the boot over a picture the title has not drawn yet.
+            darner_gpu::vulkan::count_skipped("readback item: the title made no layout");
+            return 0;
+        }
         stop("no block for a readback item of a texture the card writes", "the title made no layout for its description");
     }
     // SAFETY: by the caller: the item's fields and the layout's methods.
@@ -439,7 +448,34 @@ pub(crate) unsafe fn item_block(item: usize, resource: usize, layout: usize) -> 
         let want = layout_size.max(rows) as u32;
         let block = match buffers::item_block(resource, level, slice, pitch, want) {
             Ok(block) => block as u64,
-            Err(why) => stop("no block for a readback item of a texture the card writes", why),
+            Err(why) => {
+                if darner_gpu::backend::bringup() {
+                    // Bring-up: the layer cannot make a block of the item's, but the
+                    // title will read this address. Give it a zeroed block of the
+                    // layer's (`Case::Item`), cached by resource so a re-ask returns
+                    // the same address. The picture is zeros -- wrong, but a running
+                    // boot -- and the skip is counted so the coverage line shows it.
+                    // A read past the 16 MiB the block holds lands in zeros and then
+                    // past them, so say once if the item wants more than the block.
+                    if u64::from(want) > 16 * 1024 * 1024 {
+                        static OVER: AtomicBool = AtomicBool::new(false);
+                        if !OVER.swap(true, Ordering::Relaxed) {
+                            tracing::warn!(
+                                "copies back: a readback item wants {want} bytes, past the 16 MiB a \
+                                 bring-up block holds; the title reads zeros and then past them"
+                            );
+                        }
+                    }
+                    tracing::debug!(
+                        "copies back: the layer made no block for a readback item ({why}); \
+                         bring-up gives it a zeroed block"
+                    );
+                    darner_gpu::vulkan::count_skipped("readback item: the layer made no block, zeroed");
+                    darner_gpu::vulkan::bringup_buffer(resource, Case::Item as u32)
+                } else {
+                    stop("no block for a readback item of a texture the card writes", why)
+                }
+            }
         };
         put::<u64>(item + 0x50, block);
         put::<u64>(item + 0x18, block);
