@@ -403,6 +403,20 @@ fn dump_cfg() -> Option<&'static DumpCfg> {
     DUMP_CFG.get()
 }
 
+/// Drains the recorded stream and dumps it when the dump policy is
+/// on — the D3D12-backend twin of `present_boot`'s walk+dump
+/// (Claude MSG-2300: record the D3D12 stream for a record-for-record
+/// compare with the Vulkan frame). No-op (and no drain) when dumps
+/// are off, so the D3D12 path is unchanged by default.
+pub(crate) fn dump_recorded_frame(frame: u64) {
+    if dump_cfg().is_none() {
+        return;
+    }
+    let stream = super::guest_cmds::take_frame_stream();
+    let rep = walk(frame, &stream);
+    maybe_dump(frame, &stream, &rep);
+}
+
 /// Dumps this frame if the policy says so. Called from the present path
 /// right after the stream is taken; a no-op when
 /// `DARNER_VULKAN_DUMP_FRAMES` is unset.

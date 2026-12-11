@@ -14224,6 +14224,12 @@ impl Host {
         // Run 13 candidate: above normal when `DARNER_PRESENT_PRIORITY=1`,
         // raised once per presenting thread.
         raise_present_priority();
+        // D3D12-backend stream dump (Claude MSG-2300): when frame dumps
+        // are enabled, drain+walk+dump the recorded stream here — the
+        // twin of present_boot's drain on the Vulkan path. No-op when
+        // dumps are off.
+        #[cfg(feature = "vulkan")]
+        crate::vulkan::replay::dump_recorded_frame(frame);
         // Run 9: the present op's phase split ([`PRESENT_PHASES`]).
         let ph_times = crate::cardzones::times();
         let ph_t = ph_times.then(std::time::Instant::now);
