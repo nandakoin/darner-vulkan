@@ -345,6 +345,9 @@ const CAP_GROUP_NON_UNIFORM_QUAD: u32 = 68;
 /// `StorageImageWriteWithoutFormat`: writing a storage image whose format is
 /// `Unknown` (a typed texture UAV a `textureStore` writes).
 const CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT: u32 = 56;
+/// `Sampled1D`: required by a `Dim=1D` sampled image (`OpTypeImage`
+/// operand 3). Assembler-derived.
+const CAP_SAMPLED_1D: u32 = 43;
 /// The `GroupOperation` operand value `Reduce` (0): a wave-wide reduction.
 const GROUP_OPERATION_REDUCE: u32 = 0;
 /// The `GroupOperation` operand value `ExclusiveScan` (2): a wave-wide prefix
@@ -978,6 +981,11 @@ pub(crate) fn write(
     // capability requires the extension to be named (SPV_EXT_descriptor_indexing).
     if !image_dims.is_empty() || has_buffer_heap {
         w.inst(op::CAPABILITY, &[CAP_RUNTIME_DESCRIPTOR_ARRAY]);
+    }
+    // A 1D sampled image needs `Sampled1D`; without it spirv-val rejects the
+    // module ("Operand 3 of TypeImage requires ... Sampled1D").
+    if image_dims.iter().any(|&(dim, _)| dim == 0) {
+        w.inst(op::CAPABILITY, &[CAP_SAMPLED_1D]);
     }
     // A descriptor-heap access chain is decorated `NonUniform` (see the
     // decoration block below), and that decoration requires this capability.
@@ -2070,8 +2078,52 @@ fn emit_op(
             w.result(opcode, ty, id, &[operand(*a), operand(*c)]);
         }
         Op::Cast(c, v) => {
-            let opcode = cast_opcode(module, *c, inst.ty)?;
-            w.result(opcode, ty, id, &[operand(*v)]);
+            // Bool (`Int(1)`) widened/truncated to an integer: SPIR-V converts
+            // require an int input, so a bool operand would be INVALID
+            // ("Expected input to be int scalar or vector: UConvert"). The
+            // widening of a bool is a select between 1 and 0 (ZExt/SExt agree
+            // on a bool: it is 0 or 1); a trunc of a bool to a narrower bool
+            // keeps the value, and to an int test is not widening -- fall
+            // through to the convert only for genuine int->int.
+            let src_is_bool = match v {
+                V::Inst(i) => module
+                    .insts
+                    .get(*i as usize)
+                    .map(|inst| module.types.get(inst.ty.0 as usize) == Some(&TypeDef::Int(1)))
+                    .unwrap_or(false),
+                V::Const(i) => module
+                    .consts
+                    .get(*i as usize)
+                    .map(|(ty, _)| module.types.get(ty.0 as usize) == Some(&TypeDef::Int(1)))
+                    .unwrap_or(false),
+                _ => false,
+            };
+            let dst_is_bool = matches!(
+                module.types.get(inst.ty.0 as usize),
+                Some(TypeDef::Int(1))
+            );
+            if src_is_bool && matches!(c, Cast::ZExt | Cast::SExt) && !dst_is_bool {
+                // `select(v, 1, 0)` at the destination int type (`ty`).
+                let sel = ids.take();
+                w.result(op::SELECT, ty, id, &[
+                    operand(*v),
+                    res.one.ok_or(Unwritable::Intrinsic)?,
+                    res.zero.ok_or(Unwritable::Intrinsic)?,
+                ]);
+                let _ = sel;
+            } else if src_is_bool && matches!(c, Cast::Trunc) && !dst_is_bool {
+                // Truncating a bool to an int: false -> 0, true -> 1 -- same
+                // select as the widening (LLVM trunc to a narrower int keeps
+                // the low bits, and a bool's low bits are its value).
+                w.result(op::SELECT, ty, id, &[
+                    operand(*v),
+                    res.one.ok_or(Unwritable::Intrinsic)?,
+                    res.zero.ok_or(Unwritable::Intrinsic)?,
+                ]);
+            } else {
+                let opcode = cast_opcode(module, *c, inst.ty)?;
+                w.result(opcode, ty, id, &[operand(*v)]);
+            }
         }
         Op::Cmp(p, a, c) => {
             let opcode = cmp_opcode(*p).ok_or(Unwritable::Unsupported("compare predicate"))?;
@@ -2499,8 +2551,16 @@ fn emit_intrinsic(
                 let c = ops.get(2 + k).copied().ok_or(Unwritable::Intrinsic)?;
                 comps.push(operand(c));
             }
-            let coord = ids.take();
-            w.result(op::COMPOSITE_CONSTRUCT, coord_ty, coord, &comps);
+            // A scalar coordinate (1D) IS the single component; wrapping it in
+            // `OpCompositeConstruct` with a scalar Result Type is INVALID
+            // ("Expected Result Type to be a composite type").
+            let coord = if ncoord == 1 {
+                comps[0]
+            } else {
+                let c = ids.take();
+                w.result(op::COMPOSITE_CONSTRUCT, coord_ty, c, &comps);
+                c
+            };
             let extra = 2 + ncoord;
             // The image from the image heap and the sampler from the sampler
             // heap, combined with `OpSampledImage`: the two indices are
@@ -2682,8 +2742,15 @@ fn emit_intrinsic(
                 let c = ops.get(2 + k).copied().ok_or(Unwritable::Intrinsic)?;
                 comps.push(operand(c));
             }
-            let coord = ids.take();
-            w.result(op::COMPOSITE_CONSTRUCT, coord_ty, coord, &comps);
+            // A scalar coordinate (1D) IS the single component; see the
+            // sample arm above.
+            let coord = if ncoord == 1 {
+                comps[0]
+            } else {
+                let c = ids.take();
+                w.result(op::COMPOSITE_CONSTRUCT, coord_ty, c, &comps);
+                c
+            };
             // `OpImageFetch` has no sampler (a fetch is unfiltered), so the
             // combined descriptor is loaded and the image taken out of it; the
             // shader's sampler operand is not needed and is not read.
@@ -3003,16 +3070,26 @@ fn emit_intrinsic(
         name if name.starts_with("getDimensions") => {
             let h = ops.first().copied().ok_or(Unwritable::Intrinsic)?;
             let mip = ops.get(1).copied().ok_or(Unwritable::Intrinsic)?;
-            let (dim, _arrayed) = res.image_dim.ok_or(Unwritable::Intrinsic)?;
+            let (dim, arrayed) = res.image_dim.ok_or(Unwritable::Intrinsic)?;
             let sampled_ty = res.sampled_ty.ok_or(Unwritable::Intrinsic)?;
             let image_ty = res.image_ty.ok_or(Unwritable::Intrinsic)?;
             let i32_ty = res.i32;
             let one = res.one.ok_or(Unwritable::Intrinsic)?;
-            // The size is a uvec2 for 1D/2D/Cube, a uvec3 for 3D/arrayed-3D.
-            let size_ty = match dim {
-                2 => res.i32_vec3.ok_or(Unwritable::Intrinsic)?,
-                0 => res.i32_vec2.ok_or(Unwritable::Intrinsic)?, // 1D -> (w, 1)
-                _ => res.i32_vec2.ok_or(Unwritable::Intrinsic)?,
+            // `OpImageQuerySizeLod` result width by (Dim, Arrayed): 1D scalar,
+            // 1D-arrayed/2D/Cube vec2, 2D-arrayed/Cube-arrayed/3D vec3. Giving
+            // a wider type than the dimension has is INVALID ("Result Type
+            // has 2 components, but 1 expected" for 1D). Dim 4 (vec4) has no
+            // `i32_vec4` in `Res` -- refuse rather than emit a wrong width.
+            let size_ty = match (dim, arrayed) {
+                (0, false) => i32_ty,
+                (0, true) | (1, false) | (3, false) => res.i32_vec2.ok_or(Unwritable::Intrinsic)?,
+                (1, true) | (2, _) | (3, true) => res.i32_vec3.ok_or(Unwritable::Intrinsic)?,
+                _ => return Err(Unwritable::Intrinsic),
+            };
+            let comps = match (dim, arrayed) {
+                (0, true) | (1, false) | (3, false) => 2,
+                (1, true) | (2, _) | (3, true) => 3,
+                _ => 1,
             };
             // The image alone: `getDimensions(h, mip)` carries no sampler, so
             // the heap element (a sampled image) is loaded and the image taken
@@ -3026,12 +3103,25 @@ fn emit_intrinsic(
             w.result(op::IMAGE_QUERY_SIZE_LOD, size_ty, size, &[image, operand(mip)]);
             let levels = ids.take();
             w.result(op::IMAGE_QUERY_LEVELS, i32_ty, levels, &[image]);
-            // width = size.x, height = size.y, depth = (3D ? size.z : 1).
-            let width = ids.take();
-            w.result(op::COMPOSITE_EXTRACT, i32_ty, width, &[size, 0]);
-            let height = ids.take();
-            w.result(op::COMPOSITE_EXTRACT, i32_ty, height, &[size, 1]);
+            // width = size.x, height = size.y (1 if scalar), depth = size.z
+            // for 3D only, else 1. A scalar result has no component 1 to
+            // extract, so height falls back to the constant 1.
+            let width = if comps == 1 {
+                size
+            } else {
+                let x = ids.take();
+                w.result(op::COMPOSITE_EXTRACT, i32_ty, x, &[size, 0]);
+                x
+            };
+            let height = if comps >= 2 {
+                let y = ids.take();
+                w.result(op::COMPOSITE_EXTRACT, i32_ty, y, &[size, 1]);
+                y
+            } else {
+                one
+            };
             let depth = if dim == 2 {
+                // 3D always has 3 components in the table above.
                 let d = ids.take();
                 w.result(op::COMPOSITE_EXTRACT, i32_ty, d, &[size, 2]);
                 d
@@ -3765,6 +3855,13 @@ fn cast_opcode(
 ) -> Result<u32, Unwritable> {
     let _ = to;
     let _ = module;
+    // A `ZExt`/`SExt`/`Trunc` of a **bool** (`Int(1)`) to an integer is not a
+    // SPIR-V convert: `OpUConvert`/`OpSConvert` require an int input and
+    // spirv-val rejects a bool operand ("Expected input to be int scalar or
+    // vector"). The bool->int widening is a select between 1 and 0, emitted
+    // in `emit_op`'s cast arm; here the opcode is only reached for genuine
+    // int->int converts. `Trunc` of a bool is likewise a select (0), handled
+    // there too.
     Ok(match c {
         Cast::Trunc => op::S_CONVERT,
         Cast::ZExt => op::U_CONVERT,

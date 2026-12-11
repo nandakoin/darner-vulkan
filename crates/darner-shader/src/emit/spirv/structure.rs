@@ -91,6 +91,14 @@ pub(crate) enum Refusal {
     /// A block reachable from the entry that the order could not place. A bug
     /// in this pass rather than a property of the program.
     Unplaced { block: usize },
+    /// Two headers name the same merge block. SPIR-V allows only one header
+    /// per merge block ("Block N is already a merge block for another
+    /// header"), and expressing a selection ladder -- 0 -> {1,2}, 1 -> {1,2},
+    /// i.e. a chain of conditionals converging on one join -- needs
+    /// trampoline blocks this pass does not synthesise. Refused rather than
+    /// emitted INVALID: an invalid module is a crash risk on some drivers,
+    /// a refusal is a clean fallback.
+    SharedMerge { merge: usize },
 }
 
 /// Derives the structure of `program`. A program that cannot be structured
@@ -177,6 +185,26 @@ pub(crate) fn structure(program: &Program) -> Flow {
         } else {
             // No merge: both arms end the function. That is legal — the branch
             // needs no `OpSelectionMerge` when neither arm reaches a join.
+        }
+    }
+
+    // ---- one header per merge block -----------------------------------------
+    //
+    // A selection ladder (0 -> {1,2}, 1 -> {1,2} converging on one join) makes
+    // two headers name the same merge, which SPIR-V forbids. Refuse cleanly:
+    // an INVALID module risks a driver crash; a refusal falls back.
+    {
+        let mut claimed: Vec<usize> = Vec::new();
+        for node in &nodes {
+            if let Some(merge) = node.merge {
+                if claimed.contains(&merge) {
+                    return Flow {
+                        refused: Some(Refusal::SharedMerge { merge }),
+                        ..empty
+                    };
+                }
+                claimed.push(merge);
+            }
         }
     }
 
@@ -741,6 +769,33 @@ mod tests {
         assert_eq!(flow.nodes[1].merge, None, "an arm needs no merge of its own");
         assert_eq!(flow.nodes[2].merge, None);
         assert!(flow.order.contains(&3), "the join is emitted");
+    }
+
+    /// A selection ladder: two conditionals converging on one join. Both
+    /// headers' nearest common post-dominator is the join, so both would name
+    /// it as merge -- which SPIR-V forbids (one header per merge block). The
+    /// structurer must refuse, not emit an INVALID module.
+    ///
+    /// ```text
+    ///   0 --cond--> 1 --cond--> 2
+    ///   0 --!cond-> 2             1 --!cond-> 3
+    ///   2 --------> 3
+    ///   3: end
+    /// ```
+    #[test]
+    fn a_selection_ladder_sharing_a_merge_is_refused() {
+        let p = program(vec![
+            block(Exit::Branch { taken: 1, not_taken: 2 }),
+            block(Exit::Branch { taken: 2, not_taken: 3 }),
+            block(Exit::Jump(3)),
+            block(Exit::End),
+        ]);
+        let flow = structure(&p);
+        assert_eq!(
+            flow.refused,
+            Some(Refusal::SharedMerge { merge: 3 }),
+            "two headers on one merge must refuse, not emit INVALID SPIR-V"
+        );
     }
 
     /// A counted loop: header, body, latch, exit.
