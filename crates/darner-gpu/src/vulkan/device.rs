@@ -431,10 +431,25 @@ impl Runtime {
         push(features.mesh_shader, c"VK_EXT_mesh_shader");
         // The present path: `super::swapchain`. Not core, so asked for here.
         push(features.swapchain, c"VK_KHR_swapchain");
+        // Robustness2 can hide unwritten-descriptor reads behind
+        // zeros (uniform black): DARNER_VULKAN_NO_ROBUSTNESS2=1
+        // keeps one run in the screen tests with it off so bad
+        // reads surface as validation/device errors instead
+        // (Claude, forwarded MSG-0650 follow-up).
+        let no_robustness2 = matches!(
+            std::env::var("DARNER_VULKAN_NO_ROBUSTNESS2").as_deref(),
+            Ok(v) if !v.is_empty() && v != "0"
+        );
+        if no_robustness2 {
+            tracing::info!(
+                "vulkan: VK_EXT_robustness2 disabled by DARNER_VULKAN_NO_ROBUSTNESS2 (screen-test control)"
+            );
+        }
+        let robust_on = |reported: bool| reported && !no_robustness2;
         push(
-            features.robust_buffer_access2
-                || features.robust_image_access2
-                || features.null_descriptor,
+            robust_on(features.robust_buffer_access2)
+                || robust_on(features.robust_image_access2)
+                || robust_on(features.null_descriptor),
             c"VK_EXT_robustness2",
         );
         // NOTE: `VK_EXT_debug_utils` is NOT pushed here. It is an
@@ -491,9 +506,9 @@ impl Runtime {
         // zeros instead of hanging the GPU (Claude MSG-0650). Each bit
         // was reported individually upstream; unset bits stay off.
         let mut robustness2 = vk::PhysicalDeviceRobustness2FeaturesEXT::default()
-            .robust_buffer_access2(features.robust_buffer_access2)
-            .robust_image_access2(features.robust_image_access2)
-            .null_descriptor(features.null_descriptor);
+            .robust_buffer_access2(robust_on(features.robust_buffer_access2))
+            .robust_image_access2(robust_on(features.robust_image_access2))
+            .null_descriptor(robust_on(features.null_descriptor));
         // Core 1.0 features live in `VkPhysicalDeviceFeatures2::features`, not
         // in a pNext struct. `shaderStorageImageWriteWithoutFormat` is what a
         // `textureStore` to a format-`Unknown` storage image needs -- the

@@ -226,10 +226,14 @@ impl Present {
             .image_extent(extent)
             .image_array_layers(1)
             // A colour target that is also copied from (the title's own
-            // readbacks) and sampled (the F1/F3 overlays composite over it).
+            // readbacks, and the debug present readback) and sampled
+            // (the F1/F3 overlays composite over it). TRANSFER_SRC is
+            // required for vkCmdCopyImageToBuffer out of the presented
+            // image; without it the readback copy is invalid.
             .image_usage(
                 vk::ImageUsageFlags::COLOR_ATTACHMENT
                     | vk::ImageUsageFlags::TRANSFER_DST
+                    | vk::ImageUsageFlags::TRANSFER_SRC
                     | vk::ImageUsageFlags::SAMPLED,
             )
             .image_sharing_mode(sharing)
