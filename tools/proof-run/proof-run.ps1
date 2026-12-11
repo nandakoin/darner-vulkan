@@ -52,6 +52,11 @@
     D3D12) at which to capture. Default 5 and 35 (early loading-ish
     and steady).
 
+.PARAMETER DumpFrames
+    Sets DARNER_VULKAN_DUMP_FRAMES to dump-frames\ inside the evidence
+    folder (DARNER_VULKAN_DUMP_MAX default 12) for per-frame record
+    dumps (RTV handle variety etc).
+
 .PARAMETER CompareRef
     Optional reference PNG (e.g. a D3D12 frame). Each capture is
     pixel-compared against it via imgdiff.py; outputs land in the
@@ -75,6 +80,7 @@ param(
     [switch]$KillswitchDraw,
     [switch]$KillswitchClear,
     [switch]$SuppressDraws,
+    [switch]$DumpFrames,
     [string]$CompareRef = '',
     [int]$Tol = 8,
     [switch]$RequireClean
@@ -132,6 +138,12 @@ if ($Validation) {
 if ($KillswitchDraw) { $env:DARNER_VULKAN_KILLSWITCH_DRAW = '1' }
 if ($KillswitchClear) { $env:DARNER_VULKAN_KILLSWITCH_CLEAR = '1' }
 if ($SuppressDraws) { $env:DARNER_VULKAN_SUPPRESS_DRAWS = '1' }
+if ($DumpFrames) {
+    $dumpDir = Join-Path $folder 'dump-frames'
+    New-Item -ItemType Directory -Force -Path $dumpDir | Out-Null
+    $env:DARNER_VULKAN_DUMP_FRAMES = $dumpDir
+    if (-not $env:DARNER_VULKAN_DUMP_MAX) { $env:DARNER_VULKAN_DUMP_MAX = '12' }
+}
 
 Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName System.Windows.Forms
@@ -292,7 +304,7 @@ $summary = @(
     "proof run summary",
     "backend=$Backend commit=$headFull branch=$branch dirty_entries=$($dirty.Count) dirty_first=$($dirty | Select-Object -First 1)",
     "binary=$exe built=$((Get-Item $exe).LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss'))",
-    "env validation=$Validation killswitch_draw=$KillswitchDraw killswitch_clear=$KillswitchClear suppress_draws=$SuppressDraws",
+    "env validation=$Validation killswitch_draw=$KillswitchDraw killswitch_clear=$KillswitchClear suppress_draws=$SuppressDraws dump_frames=$DumpFrames",
     "gpu: $gpu",
     "t0=$($t0.ToString('yyyy-MM-dd HH:mm:ss')) trigger_offset_s=$([int]($tTrig - $t0).TotalSeconds) playnow_clicks=$clicks",
     "validation tee ERROR=$errs WARNING=$warns applog ERROR=$appErrs WARNING=$appWarns",
