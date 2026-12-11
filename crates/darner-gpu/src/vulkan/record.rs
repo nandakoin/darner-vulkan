@@ -98,14 +98,16 @@ pub(crate) fn bind_roots(
 
 /// Pushes the root constants (`b0 space0`), the D3D12 root constants block.
 ///
-/// `bytes` is the user data, little-endian as the title wrote it. The layout
-/// declared a push-constant range of exactly this size (or larger), so this
-/// must not exceed it â€” the caller checks the layout's [`super::descriptor::
-/// Constants`] and only calls this on the `Push` variant.
+/// `bytes` is the user data, little-endian as the title wrote it, written
+/// at byte `offset` in the push block. The layout declared a push-constant
+/// range covering [offset, offset + bytes.len()), so this must not exceed
+/// it â€” the caller checks the layout's [`super::descriptor::Constants`]
+/// and only calls this on the `Push` variant.
 pub(crate) fn push_constants(
     runtime: &Runtime,
     cmd: vk::CommandBuffer,
     pipeline_layout: vk::PipelineLayout,
+    offset: u32,
     bytes: &[u8],
 ) {
     if bytes.is_empty() {
@@ -118,7 +120,7 @@ pub(crate) fn push_constants(
             cmd,
             pipeline_layout,
             stage_flags(),
-            0,
+            offset,
             bytes,
         );
     }
@@ -1144,7 +1146,7 @@ mod tests {
         bind_roots(runtime, cmd, vk::PipelineBindPoint::GRAPHICS, layout.pipeline_layout(), allocated[1]);
         // The layout chose push constants (64 bytes â‰¤ the card's limit).
         assert!(matches!(layout.constants, Constants::Push(64)));
-        push_constants(runtime, cmd, layout.pipeline_layout(), &[0u8; 64]);
+        push_constants(runtime, cmd, layout.pipeline_layout(), 0, &[0u8; 64]);
         bind_vertex_buffer(runtime, cmd, 0, vertex, 0);
         bind_index_buffer(runtime, cmd, index, 0, vk::IndexType::UINT16);
 

@@ -165,6 +165,11 @@ pub(crate) struct Features {
     /// pixel shaders fail pipeline creation — one of the purple rerun's
     /// validation classes. Requested when the card reports it.
     pub(crate) fragment_stores_and_atomics: bool,
+    /// `VkPhysicalDeviceFeatures::vertexPipelineStoresAndAtomics` (core
+    /// 1.0): vertex shaders may store to storage buffers/images. Same
+    /// class of refusal as the fragment bit, one stage over (the purple
+    /// rerun's VS-descriptor errors). Requested when reported.
+    pub(crate) vertex_pipeline_stores_and_atomics: bool,
     /// `VK_KHR_acceleration_structure` + `VK_KHR_ray_query`: the title's ray
     /// tracing (`crate::rt`).
     pub(crate) ray_query: bool,
@@ -469,6 +474,7 @@ impl Runtime {
             .shader_int64(features.shader_int64)
             .shader_int16(features.shader_int16)
             .fragment_stores_and_atomics(features.fragment_stores_and_atomics)
+            .vertex_pipeline_stores_and_atomics(features.vertex_pipeline_stores_and_atomics)
             .shader_float64(features.shader_float64);
         // Each `p_next` chain is built here and lives until the create call
         // returns; every struct is `Default`-initialised with the feature its
@@ -824,6 +830,9 @@ unsafe fn read_features(
                 .shader_storage_image_write_without_format
                 == vk::TRUE,
             fragment_stores_and_atomics: core_features.fragment_stores_and_atomics == vk::TRUE,
+            vertex_pipeline_stores_and_atomics: core_features
+                .vertex_pipeline_stores_and_atomics
+                == vk::TRUE,
             // The arithmetic capabilities (Claude 1040): each bit read from
             // where the loader put it — core 1.0 in `features`, the promoted
             // 1.2/1.1 structs in their pNext structs.
@@ -1019,6 +1028,7 @@ fn log_features(f: &Features) {
         shader_int64_atomics = on(f.shader_int64_atomics),
         storage_buffer16 = on(f.storage_buffer16),
         fragment_stores_and_atomics = on(f.fragment_stores_and_atomics),
+        vertex_pipeline_stores_and_atomics = on(f.vertex_pipeline_stores_and_atomics),
         "vulkan: features"
     );
     if !f.shader_int64 || !f.shader_float16 {

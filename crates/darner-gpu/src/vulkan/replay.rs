@@ -73,6 +73,15 @@ pub const DRAW_REFUSED_SHADER: &str = "replay::draw::refused-shader";
 /// is on (the negative control; the clear is what presents).
 pub const DRAW_SUPPRESSED: &str = "replay::draw::suppressed";
 
+/// Root constants replayed as push constants (counted on replay).
+pub const PUSH_REPLAYED: &str = "replay::push::replayed";
+/// Root constants whose recorded range does not fit the layout's
+/// declared push range (named skip; the draw still records).
+pub const PUSH_OUT_OF_RANGE: &str = "replay::push::out-of-range";
+/// Root constants seen while the current pipeline has no layout to
+/// push into (pipeline refused or not yet made; named skip).
+pub const PUSH_NO_LAYOUT: &str = "replay::push::no-layout";
+
 /// The state a draw needs, accumulated from the state-setting records.
 ///
 /// `#[allow(dead_code)]`: the scaffold carries fields the walker only
@@ -823,6 +832,8 @@ pub struct ExecReport {
     /// Guest clears replayed into the pass in stream order
     /// (`vkCmdClearAttachments`, between draws â€” never collapsed).
     pub clears_replayed: u32,
+    /// Root constants replayed as push constants in stream order.
+    pub pushes_replayed: u32,
     /// Dispatches of the refused compute, counted [`DISPATCH_SKIPPED_REFUSED`].
     /// Non-zero makes the picture approximate.
     pub skipped_refused_dispatches: u32,
@@ -906,7 +917,6 @@ pub fn execute(
             Record::SetScissors { rects } => state.scissors = rects.clone(),
             Record::SetDescriptorHeaps { heaps } => state.heaps = heaps.clone(),
             Record::SetRootTable { .. }
-            | Record::SetRootConstants { .. }
             | Record::SetRootCBV { .. }
             | Record::SetRootSRV { .. }
             | Record::SetRootUAV { .. } => {
@@ -914,6 +924,49 @@ pub fn execute(
                 // dump); the executor records none of them yet â€” the solid
                 // pair reads nothing, and a translated shader's root
                 // parameters are the next rung.
+            }
+            Record::SetRootConstants {
+                computer,
+                values,
+                offset,
+                ..
+            } => {
+                // Replay root constants as push constants, in stream
+                // order, where the current pipeline's layout declares a
+                // push range covering the recorded bytes. Interim
+                // mapping: one range at offset 0 (per-parameter signature
+                // offsets are not recorded yet). Anything that does not
+                // fit is a named skip, never a clamped silent push.
+                if !computer && !suppressed && !values.is_empty()
+                    && let Some(key) = &state.pipeline
+                {
+                    match guest_layout(runtime, key) {
+                        Some((layout, range)) => {
+                            let off = offset * 4;
+                            let bytes = values.len() as u32 * 4;
+                            if range > 0 && off + bytes <= range {
+                                // SAFETY: `values` outlives this call (the
+                                // drained stream is owned by the caller for
+                                // the whole execute); u8 reads of u32 words
+                                // need no alignment. Host is LE x86/ARM64
+                                // matching the SPIR-V word order the recorder
+                                // captured dwords in.
+                                let raw = unsafe {
+                                    std::slice::from_raw_parts(
+                                        values.as_ptr() as *const u8,
+                                        bytes as usize,
+                                    )
+                                };
+                                super::record::push_constants(runtime, cmd, layout, off, raw);
+                                rep.pushes_replayed += 1;
+                                coverage::did(PUSH_REPLAYED);
+                            } else {
+                                coverage::skipped(PUSH_OUT_OF_RANGE);
+                            }
+                        }
+                        None => coverage::skipped(PUSH_NO_LAYOUT),
+                    }
+                }
             }
             Record::ClearRtv { colour, .. } => {
                 // In-stream order: the guest's clear lands where the guest
@@ -1228,6 +1281,45 @@ fn guest_pipeline(runtime: &Runtime, key: &str) -> Option<vk::Pipeline> {
     Some(pipe.pipeline.pipeline())
 }
 
+/// The layout (and declared push range, 0 when there is none) of the
+/// guest pipeline for `key`, making the pipeline first if needed —
+/// push constants are recorded before the draw that binds the pipeline,
+/// and both need the same layout object. `None` when the pipeline
+/// refuses (the refusal is logged by [`guest_pipeline`]).
+fn guest_layout(runtime: &Runtime, key: &str) -> Option<(vk::PipelineLayout, u32)> {
+    guest_pipeline(runtime, key)?;
+    let format = current_present_format(runtime);
+    let cache_key = format!("{key}|{}", format.as_raw());
+    let held = GUEST_PIPES.lock().unwrap_or_else(|e| e.into_inner());
+    let pipe = held.get(&cache_key)?;
+    let range = match pipe.layout.constants {
+        super::descriptor::Constants::Push(n) => n,
+        super::descriptor::Constants::Buffer(_) => 0,
+    };
+    Some((pipe.layout.pipeline_layout(), range))
+}
+
+/// Whether a module declares a `PushConstant` variable (`OpVariable`
+/// opcode 59, storage class 9). The scan is structural only — the
+/// driver remains the judge — and exists to size the layout's push
+/// range from what the shader actually uses.
+fn uses_push_constants(words: &[u32]) -> bool {
+    let mut i = 5; // word 0..4 is the header
+    while i < words.len() {
+        let word = words[i];
+        let wc = (word >> 16) as usize;
+        let op = word & 0xffff;
+        if wc == 0 {
+            break;
+        }
+        if op == 59 && wc >= 4 && words.get(i + 3) == Some(&9) {
+            return true;
+        }
+        i += wc;
+    }
+    false
+}
+
 /// What the two stages declare that a pipeline layout must cover,
 /// derived from their translations (interim derivation until DS2's
 /// `vulkan/pso.rs` owns layout construction).
@@ -1291,6 +1383,14 @@ fn shader_host_words(
         inputs.root_uavs.extend(&t.host.root_uavs);
         inputs.samplers = inputs.samplers.max(t.host.samplers.len() as u32);
         inputs.constants = inputs.constants.max(t.host.user_data_dwords() * 4);
+    }
+    if uses_push_constants(&vs) || uses_push_constants(&ps) {
+        // The PushConstant block can be far larger than the tracked
+        // user-data dwords (observed: block [0, 256] vs derived 48 —
+        // the emitter's user_data list undercounts its own push usage).
+        // Declare the device-maximum range; exact sizing from the root
+        // signature is the pso/emitter rung.
+        inputs.constants = runtime.features.max_push_constants;
     }
     for list in [&mut inputs.root_cbvs, &mut inputs.root_srvs, &mut inputs.root_uavs] {
         list.sort_unstable();
