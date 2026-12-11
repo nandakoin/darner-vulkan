@@ -297,6 +297,191 @@ impl Driver {
     /// guest's clear first, then the caller's draws into the same pass.
     ///
     /// This is [`Self::present_clear`]'s sibling for the replay consumer
+    /// In-process readback switch (`DARNER_VULKAN_READBACK=1`): copy
+    /// the presented image to staging before present and log
+    /// min/max/mean + centre pixel — ground truth for "on screen"
+    /// independent of screenshot capture (Claude MSG-0650 item 1).
+    fn readback_on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            matches!(
+                std::env::var("DARNER_VULKAN_READBACK").as_deref(),
+                Ok(v) if !v.is_empty() && v != "0"
+            )
+        })
+    }
+
+    /// Grow-only staging buffer for the readback copy (replaced
+    /// allocations leak, like the replay scratch buffers: a prior
+    /// frame's copy may still be in flight when growth happens).
+    fn readback_staging(
+        runtime: &Runtime,
+        bytes: u64,
+    ) -> Option<(vk::Buffer, vk::DeviceMemory)> {
+        static STAGING: std::sync::LazyLock<
+            std::sync::Mutex<Option<(vk::Buffer, vk::DeviceMemory, u64)>>,
+        > = std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
+        let device = runtime.device();
+        let mut held = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((b, m, cap)) = *held
+            && cap >= bytes
+        {
+            return Some((b, m));
+        }
+        let info = vk::BufferCreateInfo::default()
+            .size(bytes)
+            .usage(vk::BufferUsageFlags::TRANSFER_DST)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        // SAFETY: plain creation.
+        let buffer = unsafe { device.create_buffer(&info, None) }.ok()?;
+        let req = unsafe { device.get_buffer_memory_requirements(buffer) };
+        let memory = super::memory::allocate(
+            runtime,
+            &req,
+            super::memory::Kind::Upload,
+            false,
+            false,
+            "readback staging",
+        )?;
+        // SAFETY: fresh buffer, fits its requirements.
+        unsafe { device.bind_buffer_memory(buffer, memory.0, 0) }.ok()?;
+        *held = Some((buffer, memory.0, bytes));
+        Some((buffer, memory.0))
+    }
+
+    /// Records present-src -> transfer-src, the full-image copy to
+    /// staging, and back — all in the frame's own command buffer,
+    /// after the drawn pass has ended (image back in PRESENT_SRC).
+    fn record_readback(
+        runtime: &Runtime,
+        cmd: vk::CommandBuffer,
+        image: vk::Image,
+        extent: vk::Extent2D,
+        format: vk::Format,
+    ) -> Option<(vk::Buffer, vk::DeviceMemory)> {
+        let bpp: u64 = match format {
+            vk::Format::R8G8B8A8_UNORM
+            | vk::Format::R8G8B8A8_SRGB
+            | vk::Format::B8G8R8A8_UNORM
+            | vk::Format::B8G8R8A8_SRGB => 4,
+            _ => return None,
+        };
+        let bytes = u64::from(extent.width) * u64::from(extent.height) * bpp;
+        let (buffer, memory) = Self::readback_staging(runtime, bytes)?;
+        let device = runtime.device();
+        let range = vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+        let to_transfer = vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::BOTTOM_OF_PIPE)
+            .src_access_mask(vk::AccessFlags2::empty())
+            .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+            .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)
+            .old_layout(vk::ImageLayout::PRESENT_SRC_KHR)
+            .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(image)
+            .subresource_range(range);
+        let back = vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+            .src_access_mask(vk::AccessFlags2::TRANSFER_READ)
+            .dst_stage_mask(vk::PipelineStageFlags2::BOTTOM_OF_PIPE)
+            .dst_access_mask(vk::AccessFlags2::empty())
+            .old_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+            .new_layout(vk::ImageLayout::PRESENT_SRC_KHR)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(image)
+            .subresource_range(range);
+        // SAFETY: `cmd` is recording; the copy sits between the two
+        // barriers and the image is live and exclusively ours.
+        unsafe {
+            let dep = vk::DependencyInfo::default()
+                .image_memory_barriers(std::slice::from_ref(&to_transfer));
+            device.cmd_pipeline_barrier2(cmd, &dep);
+            let region = vk::BufferImageCopy::default()
+                .buffer_offset(0)
+                .buffer_row_length(0)
+                .buffer_image_height(0)
+                .image_subresource(vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+                .image_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
+                .image_extent(vk::Extent3D {
+                    width: extent.width,
+                    height: extent.height,
+                    depth: 1,
+                });
+            device.cmd_copy_image_to_buffer(
+                cmd,
+                image,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                buffer,
+                &[region],
+            );
+            let dep = vk::DependencyInfo::default()
+                .image_memory_barriers(std::slice::from_ref(&back));
+            device.cmd_pipeline_barrier2(cmd, &dep);
+        }
+        Some((buffer, memory))
+    }
+
+    /// Logs staging statistics after the slot fence has passed
+    /// (caller waits). Byte-channel stats; format named by raw id.
+    fn log_readback(
+        runtime: &Runtime,
+        memory: vk::DeviceMemory,
+        extent: vk::Extent2D,
+        format: vk::Format,
+    ) {
+        let device = runtime.device();
+        let bytes = u64::from(extent.width) * u64::from(extent.height) * 4;
+        // SAFETY: staging is host-visible (Kind::Upload); the caller
+        // waited the frame fence before this call.
+        let Ok(mapped) = (unsafe {
+            device.map_memory(memory, 0, bytes, vk::MemoryMapFlags::empty())
+        }) else {
+            return;
+        };
+        let (mut mn, mut mx, mut sum) = ([255u8; 4], [0u8; 4], [0u64; 4]);
+        let mut n = 0u64;
+        let px = unsafe { std::slice::from_raw_parts(mapped as *const u8, bytes as usize) };
+        for c in px.chunks_exact(4) {
+            for i in 0..4 {
+                mn[i] = mn[i].min(c[i]);
+                mx[i] = mx[i].max(c[i]);
+                sum[i] += u64::from(c[i]);
+            }
+            n += 1;
+        }
+        let mean = [
+            sum[0] / n.max(1),
+            sum[1] / n.max(1),
+            sum[2] / n.max(1),
+            sum[3] / n.max(1),
+        ];
+        let ci = (((extent.height / 2) as usize) * (extent.width as usize)
+            + (extent.width / 2) as usize)
+            * 4;
+        let center = [px[ci], px[ci + 1], px[ci + 2], px[ci + 3]];
+        // SAFETY: mapping above is live.
+        unsafe { device.unmap_memory(memory) };
+        tracing::info!(
+            "vulkan: readback {}x{} fmt={:#x} min={mn:?} max={mx:?} mean={mean:?} center={center:?}",
+            extent.width,
+            extent.height,
+            format.as_raw()
+        );
+    }
+
     /// (Claude 1150 option (b)): replay at Present, straight into the
     /// acquired swapchain image. `record` runs inside the open pass, after
     /// the clear and before the pass ends, and returns what it recorded;
@@ -345,6 +530,11 @@ impl Driver {
         record::drawn_frame(runtime, cmd, image, view, extent, clear, |rt, c| {
             let _ = record(rt, c, extent);
         });
+        let staging = if Self::readback_on() {
+            Self::record_readback(runtime, cmd, image, extent, present.format)
+        } else {
+            None
+        };
         if !pool.end(runtime, cmd) {
             tracing::error!("vulkan: a frame's command buffer did not close");
             return None;
@@ -364,6 +554,17 @@ impl Driver {
         pool.give_back_fenced(cmd, frame.slot_fence());
         if !queued {
             return None;
+        }
+        if let Some((_, memory)) = staging {
+            // Debug readback: wait this frame's fence, then read the
+            // staging copy (still before present, same submit).
+            // SAFETY: the fence was just signalled by the submit above.
+            let _ = unsafe {
+                runtime
+                    .device()
+                    .wait_for_fences(&[frame.slot_fence()], true, u64::MAX)
+            };
+            Self::log_readback(runtime, memory, extent, present.format);
         }
         match frame.present(runtime, present, self.family) {
             Ok(()) => Some(true),
