@@ -223,17 +223,18 @@ fn make(
     strides: &[(u32, u32)],
     present_format: vk::Format,
 ) -> Result<(vk::Pipeline, vk::PipelineLayout, u32), PsoRefusal> {
-    // ---- topology (guest value -> Vk) ----
-    // 4 = Xbox TRIANGLELIST, 17 = PC D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST:
-    // the recorder copies the guest enum verbatim (guest_cmds doc) and
-    // draw.rs passes the same value to D3D12 unchanged, where 17 renders
-    // correctly today (DS2 MSG-1830, in-tree evidence). Two guest code
+    // 4 = TRIANGLE_LIST (purple census). 17 refuses named: guest 17 is
+    // Xbox RECTANGLES (draw.rs RECTANGLES=17; the D3D12 host completes
+    // rects CPU-side via primitive.rs expand_rects before host topology
+    // 4). Vulkan has no rect list; a bare TRIANGLE_LIST would draw half
+    // the rect. Rect completion in pso (expand vs rect_list_gs port) is
+    // a later DS1 decision (DS2 MSG-2340 correction of MSG-1830).
     // paths, two conventions, one Vulkan topology.
     let vk_topology = match topology {
         1 => vk::PrimitiveTopology::POINT_LIST,
         2 => vk::PrimitiveTopology::LINE_LIST,
         3 => vk::PrimitiveTopology::LINE_STRIP,
-        4 | 17 => vk::PrimitiveTopology::TRIANGLE_LIST,
+        4 => vk::PrimitiveTopology::TRIANGLE_LIST,
         5 => vk::PrimitiveTopology::TRIANGLE_STRIP,
         other => return Err(PsoRefusal::TopologyUnsupported(other)),
     };
