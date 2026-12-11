@@ -1,22 +1,17 @@
 # Darner
 
-> ## 🔧 Work in progress: Vulkan port
+> ## 🔧 Work in progress: Vulkan back end
 >
-> This branch is an **in-progress port of Darner's graphics back end from Direct3D 12 to
-> Vulkan.** The Vulkan host back end is being built up: the device, memory heaps, command
-> streams, and SPIR-V shader emission are in place, and translated shaders now build into
-> Vulkan modules and reach a window. **The game does not run yet on Vulkan** — the back end
-> still lacks pieces needed to present and drive a full frame, so there is no playable build
-> on this branch at the moment.
+> This branch is an **attempt at porting Darner's graphics back end to Vulkan.** The Vulkan
+> host back end is being built up: the device, memory heaps, command streams, and SPIR-V
+> shader emission are in place, and translated shaders now build into Vulkan modules and
+> reach a window. This is early in development — pieces are still being assembled.
 >
 > What already works on this branch:
 > - Vulkan instance/device bring-up with measured VRAM heaps
 > - Guest `Present` reaching a Vulkan window
 > - SPIR-V shader translation pipeline (modules, or named refusals)
 > - Copyback, barriers, and readback paths for the bring-up sequence
->
-> The `main` branch holds the working Direct3D 12 build that runs the game. If you want to
-> **play**, use `main` and a release build from there — not this branch.
 >
 > Telemetry/build text on this branch reads **vulkan** (for example in the F3 panel's BUILD
 > line) to make clear which back end is active.
