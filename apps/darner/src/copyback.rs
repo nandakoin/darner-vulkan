@@ -126,10 +126,33 @@ impl At {
 /// The readback buffer of the texture whose resource object is
 /// `resource`, where the title asked `tex_cpu_address_of_q` for the
 /// texture's memory.
+///
+/// # Bring-up
+///
+/// Under the Vulkan backend there is no D3D12 host, so no host copy and no
+/// readback buffer can be made: [`buffers::texture_buffer`] refuses every case
+/// with "no host copy of the texture". On D3D12 that refusal is a real fault and
+/// stopping is right — there is no memory of the title's behind these addresses
+/// to fall back on. But M0 is the rung where the guest boots and its `Present`
+/// shows a cleared frame; the water target asking for a readback it cannot get
+/// must not end the run before the boot has shown anything. So in bring-up it
+/// gets a **zeroed block of system RAM** of its own, counted, and the boot goes
+/// on. The water reads zeros — the wrong picture, but a running one — which is
+/// exactly what "counted and skipped" means at this rung. The block is cached by
+/// resource so the same target gets the same memory every time it is asked, as
+/// a real readback buffer would.
 fn buffer_of(resource: usize, case: Case) -> u64 {
     match buffers::texture_buffer(resource, case) {
         Ok(address) => address as u64,
-        Err(why) => stop(&format!("no readback buffer for a texture the CPU reads by address ({case:?})"), why),
+        Err(why) => {
+            if darner_gpu::backend::bringup() {
+                return darner_gpu::vulkan::bringup_buffer(resource, case as u32);
+            }
+            stop(
+                &format!("no readback buffer for a texture the CPU reads by address ({case:?})"),
+                why,
+            )
+        }
     }
 }
 

@@ -51,6 +51,15 @@ pub(crate) mod suballoc;
 pub(crate) mod swapchain;
 pub(crate) mod sync;
 
+/// M0: a zeroed block of system RAM standing in for a texture's readback buffer
+/// when the guest reads it by address and there is no D3D12 host to copy from.
+/// Public because the app's copyback path (`apps/darner`) is what calls it when
+/// `buffers::texture_buffer` refuses under the Vulkan backend. See
+/// [`present_boot::bringup_buffer`].
+pub fn bringup_buffer(resource: usize, case: u32) -> u64 {
+    present_boot::bringup_buffer(resource, case)
+}
+
 #[cfg(test)]
 mod tests;
 

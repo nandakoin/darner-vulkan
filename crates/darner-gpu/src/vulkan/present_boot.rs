@@ -151,6 +151,67 @@ pub(crate) fn shutdown() {
     }
 }
 
+/// A zeroed block of system RAM standing in for a texture's readback buffer,
+/// for the guest's CPU to read by address when there is no D3D12 host.
+///
+/// # Why this exists
+///
+/// Under the Vulkan backend, `buffers::texture_buffer` refuses every texture
+/// ("no host copy of the texture") because there is no D3D12 host to copy from.
+/// On D3D12 that refusal is a real fault and the app stops. But M0 is the rung
+/// where the guest boots and presents a cleared frame, and the water target
+/// asking for a readback it cannot get must not end the run before the boot has
+/// shown anything.
+///
+/// So the guest gets **zeros**: the water reads a block of zeros — the wrong
+/// picture, but a running one. That is exactly "counted and skipped" at this
+/// rung. The block is cached by `resource`, so the same target gets the same
+/// memory every time it asks, as a real readback buffer would; a fresh block per
+/// ask would hand the guest a pointer that changes under it.
+///
+/// `case` is only for the log: which of the title's readbacks asked.
+///
+/// # Size
+///
+/// A fixed, generous block. The water's region maps and targets are a few MiB
+/// at most; 16 MiB is chosen so a read past the real size lands in our own zeroed
+/// memory rather than past it, while staying far under the bring-up VRAM budget
+/// (this is system RAM, not GPU memory, so it does not count against that budget
+/// at all). A block that the title reads beyond will read zeros, which is the
+/// same answer it gets everywhere else in this mode.
+///
+/// # Leak
+///
+/// The blocks are never freed. M0 is a boot that ends; the OS reclaims system
+/// RAM at process teardown, and a cache that outlives its textures is what keeps
+/// a re-ask returning the same address. A real readback buffer would be released
+/// with its texture; this is the stand-in, and it is deliberately simple.
+pub(crate) fn bringup_buffer(resource: usize, case: u32) -> u64 {
+    const BLOCK: usize = 16 * 1024 * 1024;
+    static BUFFERS: Mutex<Option<std::collections::HashMap<usize, usize>>> = Mutex::new(None);
+    static FIRST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+    let mut held = BUFFERS.lock().unwrap_or_else(|e| e.into_inner());
+    let map = held.get_or_insert_with(std::collections::HashMap::new);
+    if let Some(&address) = map.get(&resource) {
+        return address as u64;
+    }
+    // A zeroed block: `vec![0u8; BLOCK]` is zero by construction. Leaked on
+    // purpose (see the doc): the address must stay valid for the process.
+    let block: Vec<u8> = vec![0u8; BLOCK];
+    let address = Box::into_raw(block.into_boxed_slice()) as *mut u8 as usize;
+    map.insert(resource, address);
+    if FIRST.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        tracing::info!(
+            resource,
+            case,
+            bytes = BLOCK,
+            "vulkan: M0 gives a texture's CPU readback a zeroed block of system RAM (no D3D12 host \
+             to copy from). The water reads zeros — the wrong picture, but a running one. Said once."
+        );
+    }
+    address as u64
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -191,5 +252,39 @@ mod tests {
             widest > 0.2,
             "the colour never separates enough to be seen as a colour: {widest}"
         );
+    }
+
+    /// The same texture gets the **same** address every time it is asked, as a
+    /// real readback buffer would. A fresh block per ask would hand the guest a
+    /// pointer that changes under it — a read that lands in different memory
+    /// than the one it was told to read.
+    #[test]
+    fn the_bringup_buffer_is_stable_per_resource() {
+        let first = bringup_buffer(0xAAAA_0001, 3);
+        let again = bringup_buffer(0xAAAA_0001, 3);
+        assert_eq!(first, again, "the same resource must get the same address");
+        // And a different resource gets a different block, so two textures do
+        // not share one buffer and read each other's bytes.
+        let other = bringup_buffer(0xAAAA_0002, 3);
+        assert_ne!(first, other, "two resources must not share a buffer");
+        // Both are non-null: a null address is what the guest would memcpy into
+        // and crash, which is the whole thing this stands in for.
+        assert_ne!(first, 0);
+        assert_ne!(other, 0);
+    }
+
+    /// The block is **zeroed**: the first byte and a byte deep inside it read
+    /// back as zero, because `vec![0u8; N]` is zero by construction and the
+    /// guest relies on that being the "nothing written yet" answer.
+    #[test]
+    fn the_bringup_buffer_is_zeroed() {
+        let address = bringup_buffer(0xBBBB_0001, 0);
+        // SAFETY: `bringup_buffer` hands back a live 16 MiB block of our own
+        // memory, and reading its first and a deep byte stays inside it.
+        unsafe {
+            let p = address as *const u8;
+            assert_eq!(*p, 0, "the first byte is zero");
+            assert_eq!(*p.add(1024 * 1024), 0, "a byte 1 MiB in is zero");
+        }
     }
 }
