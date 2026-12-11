@@ -238,6 +238,54 @@ pub fn container_digest(container: &[u8]) -> [u8; 16] {
     container::hash(container.get(20..).unwrap_or_default())
 }
 
+/// The directory [`dump_spirv`] writes to, if `DARNER_DUMP_SPIRV` is set:
+/// the host logs this once so a run's dumps can be found afterwards.
+/// `=1|true|on` selects `%TEMP%\opencode\spirv-dumps`.
+#[cfg(feature = "vulkan")]
+pub fn spirv_dump_dir() -> Option<std::path::PathBuf> {
+    dump_spirv_dir()
+}
+
+/// Writes `spirv` to `<dir>/<digest>-<stage>.spv` when `DARNER_DUMP_SPIRV`
+/// names a directory (Claude MSG-2300). Best-effort: a dump failure never
+/// fails a translation — the game's DXIL path must not depend on a debug
+/// artifact. The digest is `container::hash` over the container bytes from
+/// offset 20, the identity `container_digest` already exposes.
+///
+/// `DARNER_DUMP_SPIRV=1|true|on` (or any value that is not a path) selects
+/// the default dump dir `%TEMP%\opencode\spirv-dumps`; a relative path is
+/// anchored at the current directory explicitly so the location is known
+/// (Qwen's `=1` run wrote to a relative `1/` nobody could find). The chosen
+/// dir is logged once at first use when `darner_gpu`'s logger is active via
+/// the returned path — callers that need the path call
+/// [`dump_spirv_dir`] (the hook itself stays logger-free: this crate has
+/// no logger).
+#[cfg(feature = "vulkan")]
+fn dump_spirv_dir() -> Option<std::path::PathBuf> {
+    static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> =
+        std::sync::OnceLock::new();
+    DIR.get_or_init(|| match std::env::var("DARNER_DUMP_SPIRV") {
+        Ok(d) => {
+            let d = d.trim();
+            if d.is_empty() || d.eq_ignore_ascii_case("0") {
+                return None;
+            }
+            if d == "1" || d.eq_ignore_ascii_case("true") || d.eq_ignore_ascii_case("on") {
+                let base = std::env::temp_dir().join("opencode").join("spirv-dumps");
+                return Some(base);
+            }
+            let p = std::path::PathBuf::from(d);
+            if p.is_absolute() {
+                Some(p)
+            } else {
+                std::env::current_dir().ok().map(|cwd| cwd.join(p))
+            }
+        }
+        Err(_) => None,
+    })
+    .clone()
+}
+
 /// Writes `spirv` to `<dir>/<digest>-<stage>.spv` when `DARNER_DUMP_SPIRV`
 /// names a directory (Claude MSG-2300). Best-effort: a dump failure never
 /// fails a translation — the game's DXIL path must not depend on a debug
@@ -245,13 +293,9 @@ pub fn container_digest(container: &[u8]) -> [u8; 16] {
 /// offset 20, the identity `container_digest` already exposes.
 #[cfg(feature = "vulkan")]
 fn dump_spirv(digest: [u8; 16], stage: HwStage, spirv: &[u8]) {
-    static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
-    let dir = DIR.get_or_init(|| match std::env::var("DARNER_DUMP_SPIRV") {
-        Ok(d) if !d.is_empty() => Some(std::path::PathBuf::from(d)),
-        _ => None,
-    });
+    let dir = dump_spirv_dir();
     let Some(dir) = dir else { return };
-    let _ = std::fs::create_dir_all(dir);
+    let _ = std::fs::create_dir_all(&dir);
     let mut name = String::new();
     for byte in digest {
         name.push_str(&format!("{byte:02x}"));
