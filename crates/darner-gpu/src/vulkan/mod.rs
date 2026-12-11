@@ -48,6 +48,7 @@ pub(crate) mod record;
 pub(crate) mod resource;
 pub(crate) mod retire;
 pub(crate) mod shader;
+pub(crate) mod solid_pair;
 pub(crate) mod suballoc;
 pub(crate) mod swapchain;
 pub(crate) mod sync;
