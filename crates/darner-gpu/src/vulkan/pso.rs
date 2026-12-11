@@ -32,7 +32,6 @@ pub(crate) enum PsoRefusal {
     ShaderRefused { stage: &'static str, reason: String },
     VertexInputUnrecorded,
     VertexBufferUnbound { slot: u32 },
-    VertexStrideMismatch { slot: u32 },
     VertexInputCountMismatch { recorded: u32, declared: u32 },
     VertexFormatUnsupported(u32),
     FormatUnsupported(u32),
@@ -55,7 +54,6 @@ impl PsoRefusal {
             PsoRefusal::ShaderRefused { .. } => "shader-refused",
             PsoRefusal::VertexInputUnrecorded => "vertex-input-unrecorded",
             PsoRefusal::VertexBufferUnbound { .. } => "vertex-buffer-unbound",
-            PsoRefusal::VertexStrideMismatch { .. } => "vertex-stride-mismatch",
             PsoRefusal::VertexInputCountMismatch { .. } => "vertex-input-count-mismatch",
             PsoRefusal::VertexFormatUnsupported(_) => "vertex-format-unsupported",
             PsoRefusal::FormatUnsupported(_) => "format-unsupported",
@@ -84,9 +82,6 @@ impl std::fmt::Display for PsoRefusal {
             }
             PsoRefusal::VertexBufferUnbound { slot } => {
                 write!(f, "input slot {slot} was never bound to a vertex buffer")
-            }
-            PsoRefusal::VertexStrideMismatch { slot } => {
-                write!(f, "vertex stride for slot {slot} changed since this pipeline was made")
             }
             PsoRefusal::VertexInputCountMismatch { recorded, declared } => write!(
                 f,
@@ -138,12 +133,16 @@ struct PsoKey {
     depth_format: i32,
     topology: u32,
     vertex_fingerprint: u64,
+    /// Creation strides per slot: a VB stride is pipeline state in
+    /// Vulkan but per-view state in D3D12, and the carousel census
+    /// shows one pipeline drawn with four different strides — so
+    /// stride sets are distinct pipelines, not a mismatch refusal.
+    strides: Vec<(u32, u32)>,
 }
 
 struct CachedPipe {
     pipeline: Graphics,
     layout: descriptor::Layout,
-    strides: Vec<(u32, u32)>,
 }
 
 static PIPES: LazyLock<Mutex<HashMap<PsoKey, CachedPipe>>> =
@@ -280,19 +279,11 @@ fn make(
         depth_format: depth_format.as_raw(),
         topology,
         vertex_fingerprint: vertex_fingerprint(desc),
+        strides: strides.to_vec(),
     };
     {
         let held = PIPES.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(cached) = held.get(&key) {
-            if cached.strides.as_slice() != strides {
-                let slot = strides
-                    .iter()
-                    .zip(cached.strides.iter())
-                    .find(|(a, b)| a != b)
-                    .map(|(a, _)| a.0)
-                    .unwrap_or(0);
-                return Err(PsoRefusal::VertexStrideMismatch { slot });
-            }
             let range = push_range_of(&cached.layout);
             return Ok((
                 cached.pipeline.pipeline(),
@@ -344,12 +335,11 @@ fn make(
             return Err(PsoRefusal::FillUnsupported);
         }
     }
-    if ps_meta.colour_outputs as usize > colour_formats.len() {
-        return Err(PsoRefusal::ColourOutputCountMismatch {
-            written: ps_meta.colour_outputs,
-            targets: colour_formats.len() as u32,
-        });
-    }
+    // Colour outputs beyond bound targets are NOT refused: D3D12
+    // discards them, Vulkan does too, and the purple PS declares more
+    // outputs than the single bound RTV on the working backend
+    // (measured: 17 of 20 carousel draws refused on this check).
+    // `ps_meta.colour_outputs` stays available for diagnostics.
 
     // ---- vertex input from the recorded layout (Option A) ----
     let (bindings, attributes) = match desc {
@@ -523,11 +513,7 @@ fn make(
     );
     let mut held = PIPES.lock().unwrap_or_else(|e| e.into_inner());
     held.entry(key)
-        .or_insert(CachedPipe {
-            pipeline,
-            layout,
-            strides: strides.to_vec(),
-        });
+        .or_insert(CachedPipe { pipeline, layout });
     Ok(out)
 }
 
