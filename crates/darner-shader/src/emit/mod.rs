@@ -238,6 +238,38 @@ pub fn container_digest(container: &[u8]) -> [u8; 16] {
     container::hash(container.get(20..).unwrap_or_default())
 }
 
+/// Writes `spirv` to `<dir>/<digest>-<stage>.spv` when `DARNER_DUMP_SPIRV`
+/// names a directory (Claude MSG-2300). Best-effort: a dump failure never
+/// fails a translation — the game's DXIL path must not depend on a debug
+/// artifact. The digest is `container::hash` over the container bytes from
+/// offset 20, the identity `container_digest` already exposes.
+#[cfg(feature = "vulkan")]
+fn dump_spirv(digest: [u8; 16], stage: HwStage, spirv: &[u8]) {
+    static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    let dir = DIR.get_or_init(|| match std::env::var("DARNER_DUMP_SPIRV") {
+        Ok(d) if !d.is_empty() => Some(std::path::PathBuf::from(d)),
+        _ => None,
+    });
+    let Some(dir) = dir else { return };
+    let _ = std::fs::create_dir_all(dir);
+    let mut name = String::new();
+    for byte in digest {
+        name.push_str(&format!("{byte:02x}"));
+    }
+    let stage_name = match stage {
+        HwStage::Cs => "cs",
+        HwStage::Vs => "vs",
+        HwStage::Ps => "ps",
+        HwStage::Ms => "ms",
+        HwStage::Hs => "hs",
+        HwStage::Ls => "ls",
+        HwStage::Es => "es",
+        HwStage::Gs => "gs",
+        _ => "stage",
+    };
+    let _ = std::fs::write(dir.join(format!("{name}-{stage_name}.spv")), spirv);
+}
+
 /// A translated shader and what the host binds for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostShader {
@@ -1051,6 +1083,19 @@ fn emit_program(
     };
     #[cfg(not(feature = "vulkan"))]
     let spirv = Vec::new();
+    // Claude MSG-2300 order (class-5, game-vs-corpus divergence): when
+    // `DARNER_DUMP_SPIRV=<dir>` is set, dump every module the game path
+    // translates, named by the container digest (the same identity the
+    // corpus's `--find` uses) plus the stage. The file is what spirv-val
+    // adjudicates offline, so an in-game INVALID can be reproduced without
+    // replaying the game. Sits here, beside the bytes' birth, so cache hits
+    // (which never reach `emit_program`) cannot hide a module the game
+    // actually creates: a cache-served module was dumped when it was first
+    // translated, which is the run that matters.
+    #[cfg(feature = "vulkan")]
+    if !spirv.is_empty() {
+        dump_spirv(container_digest(c.raw), native.stage, &spirv);
+    }
     let shader = HostShader {
         stage: native.stage,
         dxil: l.dxil,
