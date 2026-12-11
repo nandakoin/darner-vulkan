@@ -32,6 +32,9 @@ mod rayquery;
 mod halves;
 #[path = "lower/fp16.rs"]
 mod fp16;
+/// Exactness levers, each off unless its `DARNER_*` switch is `1` (`levers.rs`).
+#[path = "lower/levers.rs"]
+mod levers;
 
 type Why = &'static str;
 
@@ -10158,12 +10161,31 @@ impl<'a> Lower<'a> {
             }
             "v_cvt_i32_f32" | "v_cvt_u32_f32" | "v_cvt_flr_i32_f32" | "v_cvt_rpi_i32_f32" => {
                 let mut a = f(self, 0)?;
-                if name == "v_cvt_rpi_i32_f32" {
+                if name == "v_cvt_rpi_i32_f32" && levers::isa_exact() {
+                    // The exact `floor(x + 0.5)`, without the f32 add's rounding:
+                    // `floor(x) + 1` where `x - floor(x) >= 0.5`, else `floor(x)`.
+                    //
+                    // The add is wrong at both ends of its range. Below 0.5 it rounds
+                    // up to exactly 1.0 (`0.49999997 + 0.5 == 1.0` in f32), so the
+                    // console's 0 becomes 1; in `[2^23, 2^24)` an f32 cannot hold the
+                    // half at all, so every odd integer moves by one. Both are off by
+                    // one in any shader that turns a coordinate into a texel or tile
+                    // index with this instruction.
+                    let down = self.unary(27, a);
+                    let frac = self.s.m.bin(c, Bin::Sub, a, down);
                     let h = self.s.m.f32(0.5f32.to_bits());
-                    a = self.s.m.bin(c, Bin::Add, a, h);
-                }
-                if name != "v_cvt_i32_f32" && name != "v_cvt_u32_f32" {
-                    a = self.unary(27, a);
+                    let up = self.s.m.cmp(c, pred::OGE, frac, h);
+                    let one = self.s.m.f32(1.0f32.to_bits());
+                    let next = self.s.m.bin(c, Bin::Add, down, one);
+                    a = self.s.m.select(c, up, next, down);
+                } else {
+                    if name == "v_cvt_rpi_i32_f32" {
+                        let h = self.s.m.f32(0.5f32.to_bits());
+                        a = self.s.m.bin(c, Bin::Add, a, h);
+                    }
+                    if name != "v_cvt_i32_f32" && name != "v_cvt_u32_f32" {
+                        a = self.unary(27, a);
+                    }
                 }
                 // D3D's conversions saturate and give 0 for NaN, as the
                 // hardware does (checked on the RX 6700 XT and WARP).

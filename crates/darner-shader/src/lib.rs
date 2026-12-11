@@ -94,4 +94,8 @@ pub const SWITCHES: &[&str] = &[
     "DARNER_MESH_EDGE_FLAGS",
     "DARNER_SHADER_LOOP_LIMIT",
     "DARNER_SHADER_OPT",
+    // Translation levers (`emit/lower/levers.rs`). In the cache key because a lever
+    // changes the bits a shader translates to, so a cached blob made with it off must
+    // not be reused with it on.
+    "DARNER_ISA_EXACT",
 ];
