@@ -488,6 +488,17 @@ fn make(
                         synth = Some((slot, buf));
                     }
                 }
+                // Format authority is the VS's declared input types
+                // (meta), not the recorded DXGI format: D3D12
+                // reinterprets freely (guest layouts declare float
+                // where the VS reads uint — measured Loc3/4 mismatch),
+                // Vulkan requires exact numeric-type match. Same bytes,
+                // meta-typed attribute.
+                for attr in attributes.iter_mut() {
+                    if let Some((width, kind)) = by_loc.get(&attr.location) {
+                        attr.format = synth_format(*kind, *width);
+                    }
+                }
             }
             (bindings, attributes)
         }
