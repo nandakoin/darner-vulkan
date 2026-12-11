@@ -129,6 +129,10 @@ pub(crate) struct Features {
     pub(crate) robust_buffer_access2: bool,
     pub(crate) robust_image_access2: bool,
     pub(crate) null_descriptor: bool,
+    /// Core `samplerAnisotropy`: sampler creation may only set
+    /// `anisotropyEnable` when this was reported (validation ERROR
+    /// otherwise — surfaced by the d67d060 firsthand run).
+    pub(crate) sampler_anisotropy: bool,
     /// `VkPhysicalDeviceFeatures::shaderStorageImageWriteWithoutFormat`: a
     /// shader may write a storage image whose format it does not know.
     ///
@@ -527,6 +531,10 @@ impl Runtime {
         // (`replay::unbacked_capability`), not by a driver fault at
         // pipeline creation.
         features2.features = vk::PhysicalDeviceFeatures::default()
+            // robustness2's VUID: robustBufferAccess2 requires the
+            // core robustBufferAccess bit (firsthand run ERROR).
+            .robust_buffer_access(robust_on(features.robust_buffer_access2))
+            .sampler_anisotropy(features.sampler_anisotropy)
             .shader_storage_image_write_without_format(
                 features.storage_image_write_without_format,
             )
@@ -931,6 +939,7 @@ unsafe fn read_features(
             robust_buffer_access2: robustness2.robust_buffer_access2 == vk::TRUE,
             robust_image_access2: robustness2.robust_image_access2 == vk::TRUE,
             null_descriptor: robustness2.null_descriptor == vk::TRUE,
+            sampler_anisotropy: core_features.sampler_anisotropy == vk::TRUE,
             ray_query: has("VK_KHR_acceleration_structure") && has("VK_KHR_ray_query"),
             mesh_shader: has("VK_EXT_mesh_shader"),
             swapchain: has("VK_KHR_swapchain"),

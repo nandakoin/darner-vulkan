@@ -1363,7 +1363,7 @@ fn vk_sampler_for(
         .address_mode_v(addr(desc.AddressV))
         .address_mode_w(addr(desc.AddressW))
         .mip_lod_bias(desc.MipLODBias)
-        .anisotropy_enable(aniso)
+        .anisotropy_enable(aniso && runtime.features.sampler_anisotropy)
         .max_anisotropy(desc.MaxAnisotropy.clamp(1, 16) as f32)
         .compare_enable(compare_on)
         .compare_op(compare_op)
