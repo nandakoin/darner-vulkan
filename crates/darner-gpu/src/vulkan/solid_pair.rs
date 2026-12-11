@@ -87,46 +87,51 @@ pub(crate) const SOLID_VERT: &[u32] = &[
     // %7 = OpTypePointer Output (3) %4.
     0x0004_0020, 0x0000_0007, 0x0000_0003, 0x0000_0004,
     // Constants (43): %10 = 0u, %11 = 1u, %12 = 0.0, %13 = 1.0, %14 = -1.0,
-    // %15 = 2.0, %16 = 4.0, %17 = 8.0.
-    0x0004_002b, 0x0000_000a, 0x0000_0002, 0x0000_0000,
-    0x0004_002b, 0x0000_000b, 0x0000_0002, 0x0000_0001,
-    0x0004_002b, 0x0000_000c, 0x0000_0003, 0x0000_0000,
-    0x0004_002b, 0x0000_000d, 0x0000_0003, 0x3f80_0000,
-    0x0004_002b, 0x0000_000e, 0x0000_0003, 0xbf80_0000,
-    0x0004_002b, 0x0000_000f, 0x0000_0003, 0x4000_0000,
-    0x0004_002b, 0x0000_0010, 0x0000_0003, 0x4080_0000,
-    0x0004_002b, 0x0000_0011, 0x0000_0003, 0x4100_0000,
+    // %15 = 2.0, %16 = 4.0, %17 = 8.0. Operand order for every typed
+    // instruction below is (result type, result id, ...) — SPIR-V's order;
+    // writing (id, type) makes spirv-val see a duplicate definition.
+    0x0004_002b, 0x0000_0002, 0x0000_000a, 0x0000_0000,
+    0x0004_002b, 0x0000_0002, 0x0000_000b, 0x0000_0001,
+    0x0004_002b, 0x0000_0003, 0x0000_000c, 0x0000_0000,
+    0x0004_002b, 0x0000_0003, 0x0000_000d, 0x3f80_0000,
+    0x0004_002b, 0x0000_0003, 0x0000_000e, 0xbf80_0000,
+    0x0004_002b, 0x0000_0003, 0x0000_000f, 0x4000_0000,
+    0x0004_002b, 0x0000_0003, 0x0000_0010, 0x4080_0000,
+    0x0004_002b, 0x0000_0003, 0x0000_0011, 0x4100_0000,
     // %8 = OpVariable (59) %6, Input (1); %9 = OpVariable %7, Output (3).
-    0x0004_003b, 0x0000_0008, 0x0000_0006, 0x0000_0001,
-    0x0004_003b, 0x0000_0009, 0x0000_0007, 0x0000_0003,
+    0x0004_003b, 0x0000_0006, 0x0000_0008, 0x0000_0001,
+    0x0004_003b, 0x0000_0007, 0x0000_0009, 0x0000_0003,
     // %18 = OpFunction (54) %1, control None (0), %5.
-    0x0005_0036, 0x0000_0012, 0x0000_0001, 0x0000_0000, 0x0000_0005,
+    0x0005_0036, 0x0000_0001, 0x0000_0012, 0x0000_0000, 0x0000_0005,
     // %19 = OpLabel (248).
     0x0002_00f8, 0x0000_0013,
     // %20 = OpLoad (61) %2 from %8 (vertexIndex).
-    0x0004_003d, 0x0000_0014, 0x0000_0002, 0x0000_0008,
-    // %21 = OpUConvert (113) %3 from %20.
-    0x0004_0071, 0x0000_0015, 0x0000_0003, 0x0000_0014,
+    0x0004_003d, 0x0000_0002, 0x0000_0014, 0x0000_0008,
+    // %21 = OpConvertUToF (112) %3 from %20 — u32→f32 needs ConvertUToF,
+    // not OpUConvert (113, int→int only) and not OpConvertFToU (109, the
+    // inverse); the driver accepted the wrong opcodes and produced
+    // garbage positions (and faults on one of them).
+    0x0004_0070, 0x0000_0003, 0x0000_0015, 0x0000_0014,
     // %22 = OpFMul (133) %21 * %21            -- v^2.
-    0x0005_0085, 0x0000_0016, 0x0000_0003, 0x0000_0015, 0x0000_0015,
+    0x0005_0085, 0x0000_0003, 0x0000_0016, 0x0000_0015, 0x0000_0015,
     // %23 = OpFMul %17 * %21                   -- 8v.
-    0x0005_0085, 0x0000_0017, 0x0000_0003, 0x0000_0011, 0x0000_0015,
+    0x0005_0085, 0x0000_0003, 0x0000_0017, 0x0000_0011, 0x0000_0015,
     // %24 = OpFMul %16 * %22                   -- 4v^2.
-    0x0005_0085, 0x0000_0018, 0x0000_0003, 0x0000_0010, 0x0000_0016,
+    0x0005_0085, 0x0000_0003, 0x0000_0018, 0x0000_0010, 0x0000_0016,
     // %25 = OpFSub (131) %23 - %24             -- 8v - 4v^2.
-    0x0005_0083, 0x0000_0019, 0x0000_0003, 0x0000_0017, 0x0000_0018,
+    0x0005_0083, 0x0000_0003, 0x0000_0019, 0x0000_0017, 0x0000_0018,
     // %26 = OpFAdd (129) %25 + %14             -- x = -1 + 8v - 4v^2.
-    0x0005_0081, 0x0000_001a, 0x0000_0003, 0x0000_0019, 0x0000_000e,
+    0x0005_0081, 0x0000_0003, 0x0000_001a, 0x0000_0019, 0x0000_000e,
     // %27 = OpFMul %15 * %22                   -- 2v^2.
-    0x0005_0085, 0x0000_001b, 0x0000_0003, 0x0000_000f, 0x0000_0016,
+    0x0005_0085, 0x0000_0003, 0x0000_001b, 0x0000_000f, 0x0000_0016,
     // %28 = OpFMul %15 * %21                   -- 2v.
-    0x0005_0085, 0x0000_001c, 0x0000_0003, 0x0000_000f, 0x0000_0015,
+    0x0005_0085, 0x0000_0003, 0x0000_001c, 0x0000_000f, 0x0000_0015,
     // %29 = OpFSub %27 - %28                   -- 2v^2 - 2v.
-    0x0005_0083, 0x0000_001d, 0x0000_0003, 0x0000_001b, 0x0000_001c,
+    0x0005_0083, 0x0000_0003, 0x0000_001d, 0x0000_001b, 0x0000_001c,
     // %30 = OpFAdd %29 + %14                   -- y = -1 + 2v^2 - 2v.
-    0x0005_0081, 0x0000_001e, 0x0000_0003, 0x0000_001d, 0x0000_000e,
+    0x0005_0081, 0x0000_0003, 0x0000_001e, 0x0000_001d, 0x0000_000e,
     // %31 = OpCompositeConstruct (80) %4 from %26 %30 %12 %13 -- (x, y, 0, 1).
-    0x0007_0050, 0x0000_001f, 0x0000_0004, 0x0000_001a, 0x0000_001e,
+    0x0007_0050, 0x0000_0004, 0x0000_001f, 0x0000_001a, 0x0000_001e,
     0x0000_000c, 0x0000_000d,
     // OpStore (62) %9 <- %31; OpReturn (253); OpFunctionEnd (56).
     0x0003_003e, 0x0000_0009, 0x0000_001f,
@@ -152,6 +157,8 @@ pub(crate) const SOLID_FRAG: &[u32] = &[
     // OpEntryPoint Fragment (4) %11 "main", interface: %10. Word count 6.
     0x0006_000f, 0x0000_0004, 0x0000_000b, 0x6e69_616d, 0x0000_0000,
     0x0000_000a,
+    // OpExecutionMode (16): %11 OriginUpperLeft (7) — required in Vulkan.
+    0x0003_0010, 0x0000_000b, 0x0000_0007,
     // OpDecorate (71): %10 Location (30) 0.
     0x0004_0047, 0x0000_000a, 0x0000_001e, 0x0000_0000,
     // %1 = OpTypeVoid (19).
@@ -164,18 +171,18 @@ pub(crate) const SOLID_FRAG: &[u32] = &[
     0x0003_0021, 0x0000_0004, 0x0000_0001,
     // %5 = OpTypePointer (32) Output (3) %3.
     0x0004_0020, 0x0000_0005, 0x0000_0003, 0x0000_0003,
-    // Constants (43): %6 = 1.0, %7 = 0.2, %8 = 0.0.
-    0x0004_002b, 0x0000_0006, 0x0000_0002, 0x3f80_0000,
-    0x0004_002b, 0x0000_0007, 0x0000_0002, 0x3e4c_4ccd,
-    0x0004_002b, 0x0000_0008, 0x0000_0002, 0x0000_0000,
+    // Constants (43): %6 = 1.0, %7 = 0.2, %8 = 0.0 (type first, then id).
+    0x0004_002b, 0x0000_0002, 0x0000_0006, 0x3f80_0000,
+    0x0004_002b, 0x0000_0002, 0x0000_0007, 0x3e4c_4ccd,
+    0x0004_002b, 0x0000_0002, 0x0000_0008, 0x0000_0000,
     // %9 = OpConstantComposite (44) %3 from %6 %7 %8 %6 -- (1, 0.2, 0, 1).
     // 7 words: opcode + result type + result id + four components.
-    0x0007_002c, 0x0000_0009, 0x0000_0003, 0x0000_0006, 0x0000_0007,
+    0x0007_002c, 0x0000_0003, 0x0000_0009, 0x0000_0006, 0x0000_0007,
     0x0000_0008, 0x0000_0006,
     // %10 = OpVariable (59) %5, Output (3).
-    0x0004_003b, 0x0000_000a, 0x0000_0005, 0x0000_0003,
+    0x0004_003b, 0x0000_0005, 0x0000_000a, 0x0000_0003,
     // %11 = OpFunction (54) %1, control None (0), %4.
-    0x0005_0036, 0x0000_000b, 0x0000_0001, 0x0000_0000, 0x0000_0004,
+    0x0005_0036, 0x0000_0001, 0x0000_000b, 0x0000_0000, 0x0000_0004,
     // %12 = OpLabel (248).
     0x0002_00f8, 0x0000_000c,
     // OpStore (62) %10 <- %9; OpReturn (253); OpFunctionEnd (56).
@@ -196,17 +203,27 @@ mod tests {
 
     /// Walks the word stream instruction by instruction: every instruction's
     /// word-count field (the high half of its first word) must match the real
-    /// distance to the next instruction, and the walk must end exactly on the
-    /// last word. A hand-encoded module with one wrong word count desyncs the
-    /// walk here instead of faulting in the driver.
+    /// distance to the next instruction, the walk must end exactly on the
+    /// last word, and no id may be defined twice. A hand-encoded module with
+    /// one wrong word count desyncs the walk here instead of faulting in the
+    /// driver; operands written (id, type) instead of SPIR-V's (type, id)
+    /// redefine an existing id and are caught by the uniqueness check —
+    /// spirv-val reports those as "Id N is defined more than once", and the
+    /// NVIDIA driver faults on them (0xc0000005) instead of refusing.
     fn check_structure(words: &[u32], name: &str) {
         assert_eq!(words[0], 0x0723_0203, "{name}: the magic word");
         assert_eq!(words[1], 0x0001_0000, "{name}: SPIR-V 1.0");
         let bound = words[3];
         assert!(bound > 8, "{name}: the bound ({bound}) must cover the ids");
         let mut i = 5usize;
+        // Result ids this module has defined: every defining instruction's
+        // result id must be fresh and below the bound. The result-id
+        // position is opcode-dependent, hence the match below (only the
+        // opcodes this fixture uses).
+        let mut defined: Vec<u32> = Vec::new();
         while i < words.len() {
-            let word_count = (words[i] >> 16) as usize;
+            let word = words[i];
+            let word_count = (word >> 16) as usize;
             assert!(
                 word_count >= 1,
                 "{name}: the instruction at word {i} claims a word count of 0"
@@ -217,6 +234,32 @@ mod tests {
                  but only {} remain",
                 words.len() - i
             );
+            let opcode = word & 0xFFFF;
+            // (opcode, index of the result id within the instruction)
+            let result_at = match opcode {
+                // OpTypeVoid/Int/Float/Vector/Function/Pointer: id at [1].
+                19 | 21 | 22 | 23 | 33 | 32 => Some(1),
+                // OpConstant/OpConstantComposite/OpVariable/OpFunction/
+                // OpLoad/OpConvertUToF/arithmetic/OpCompositeConstruct:
+                // (type, id, ...) — id at [2].
+                43 | 44 | 59 | 54 | 61 | 112 | 80 | 129 | 131 | 133 => Some(2),
+                // OpLabel: id at [1].
+                248 => Some(1),
+                _ => None,
+            };
+            if let Some(at) = result_at {
+                let id = words[i + at];
+                assert!(
+                    id < bound,
+                    "{name}: id {id} (word {i}) is at or above the bound {bound}"
+                );
+                assert!(
+                    !defined.contains(&id),
+                    "{name}: id {id} is defined more than once (word {i}) — \
+                     check the operand order (type, id), not (id, type)"
+                );
+                defined.push(id);
+            }
             i += word_count;
         }
         assert_eq!(i, words.len(), "{name}: the walk did not end on a word boundary");

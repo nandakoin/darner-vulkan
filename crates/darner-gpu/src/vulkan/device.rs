@@ -185,6 +185,11 @@ pub(crate) struct Runtime {
     /// per-resource destroy site parks its handle here instead of calling
     /// `vkDestroy*` (guide Â§7, Â§16.10). See [`super::retire`].
     pub(crate) retire: super::retire::Retire,
+    /// The validation messenger, present only when
+    /// `DARNER_VK_VALIDATION` asked for the layer. Messages print to
+    /// stderr: without a callback the layer's findings are dropped, which
+    /// is how "0 errors" could mean "never looked".
+    messenger: Option<vk::DebugUtilsMessengerEXT>,
 }
 
 /// The one runtime, made on first use. A `OnceLock` and not a `lazy_static`
@@ -298,6 +303,34 @@ impl Runtime {
         let instance = unsafe { entry.create_instance(&create, None) }
             .map_err(|e| format!("vkCreateInstance failed ({e})"))?;
 
+        // Validation messenger: without it the layer reports into the
+        // void. Created before device creation so device-setup misuse is
+        // captured too. Best-effort: if the ext is missing the layer was
+        // already requested without the callback path; log and go on.
+        let messenger = if validation_asked_for() && validation_available(&entry) {
+            let info = vk::DebugUtilsMessengerCreateInfoEXT::default()
+                .message_severity(
+                    vk::DebugUtilsMessageSeverityFlagsEXT::ERROR
+                        | vk::DebugUtilsMessageSeverityFlagsEXT::WARNING,
+                )
+                .message_type(
+                    vk::DebugUtilsMessageTypeFlagsEXT::GENERAL
+                        | vk::DebugUtilsMessageTypeFlagsEXT::VALIDATION
+                        | vk::DebugUtilsMessageTypeFlagsEXT::PERFORMANCE,
+                )
+                .pfn_user_callback(Some(validation_callback));
+            let utils = ash::ext::debug_utils::Instance::new(&entry, &instance);
+            match unsafe { utils.create_debug_utils_messenger(&info, None) } {
+                Ok(m) => Some(m),
+                Err(e) => {
+                    tracing::warn!("vulkan: validation messenger could not be made ({e}); layer output will be silent");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         let (physical, features, properties, memory, extensions) =
             pick_physical_device(&instance)?;
 
@@ -318,9 +351,13 @@ impl Runtime {
         push(features.mesh_shader, c"VK_EXT_mesh_shader");
         // The present path: `super::swapchain`. Not core, so asked for here.
         push(features.swapchain, c"VK_KHR_swapchain");
-        if validation_asked_for() && validation_available(&entry) {
-            push(true, c"VK_EXT_debug_utils");
-        }
+        // NOTE: `VK_EXT_debug_utils` is NOT pushed here. It is an
+        // instance-level extension (already requested in
+        // `instance_extensions` when validation is on); listing it in
+        // `vkCreateDevice` fails with "Extension specified does not
+        // exist" on drivers that do not expose it per-device. That was
+        // the validation path's own crash-loop: asking for validation
+        // took the whole device down.
 
         let mut features2 = vk::PhysicalDeviceFeatures2::default();
         let mut sync2 = vk::PhysicalDeviceSynchronization2Features::default()
@@ -422,6 +459,7 @@ impl Runtime {
             memory,
             submitting: std::sync::Mutex::new(()),
             retire: super::retire::Retire::new(),
+            messenger,
         })
     }
 }
@@ -437,10 +475,45 @@ impl Drop for Runtime {
             // order right.
             self.retire.destroy_all(self);
             self.device.destroy_device(None);
+            if let Some(messenger) = self.messenger {
+                let utils = ash::ext::debug_utils::Instance::new(&self.entry, &self.instance);
+                // SAFETY: `messenger` was made on this instance and is
+                // destroyed before the instance itself.
+                unsafe { utils.destroy_debug_utils_messenger(messenger, None) };
+            }
             self.instance.destroy_instance(None);
         }
         let _ = &self.entry;
     }
+}
+
+/// The validation layer's callback: one stderr line per finding, so a
+/// proof run can attach the output verbatim (Claude's proof 5). Errors
+/// and warnings only (the messenger's severity filter). Returns
+/// `FALSE` (do not abort the call) — the layer's job is to report, the
+/// game's job is to continue; a crash the driver takes anyway shows up
+/// as a crash, with the findings already printed.
+unsafe extern "system" fn validation_callback(
+    severity: vk::DebugUtilsMessageSeverityFlagsEXT,
+    _types: vk::DebugUtilsMessageTypeFlagsEXT,
+    data: *const vk::DebugUtilsMessengerCallbackDataEXT,
+    _user_data: *mut std::ffi::c_void,
+) -> vk::Bool32 {
+    if data.is_null() {
+        return vk::FALSE;
+    }
+    // SAFETY: the layer hands us a valid callback-data struct whose
+    // message string is NUL-terminated and outlives the call.
+    let msg = unsafe { std::ffi::CStr::from_ptr((*data).p_message) }
+        .to_string_lossy()
+        .into_owned();
+    let level = if severity.contains(vk::DebugUtilsMessageSeverityFlagsEXT::ERROR) {
+        "ERROR"
+    } else {
+        "WARNING"
+    };
+    eprintln!("vulkan-validation {level}: {msg}");
+    vk::FALSE
 }
 
 /// `DARNER_VK_VALIDATION=1` asks for the Khronos validation layer.

@@ -988,8 +988,8 @@ mod tests {
             0x0002_0014, 0x0000_0006, // %6 = OpTypeBool
             0x0004_0020, 0x0000_0007, 0x0000_0003, 0x0000_0004, // %7 = OpTypePointer Output %4 (opcode 32)
             0x0004_0020, 0x0000_0008, 0x0000_0001, 0x0000_0005, // %8 = OpTypePointer Input %5 (opcode 32)
-            0x0003_003b, 0x0000_0009, 0x0000_0007, // %9 = OpVariable %7 Output
-            0x0003_003b, 0x0000_000a, 0x0000_0008, // %10 = OpVariable %8 Input
+            0x0004_003b, 0x0000_0007, 0x0000_0009, 0x0000_0003, // %9 = OpVariable %7 Output (type, id, class)
+            0x0004_003b, 0x0000_0008, 0x0000_000a, 0x0000_0001, // %10 = OpVariable %8 Input
             0x0004_002b, 0x0000_0003, 0x0000_000e, 0xbf80_0000, // %14 = OpConstant %3 -1.0
             0x0004_002b, 0x0000_0003, 0x0000_000f, 0x4040_0000, // %15 = OpConstant %3 3.0
             0x0004_002b, 0x0000_0003, 0x0000_0010, 0x0000_0000, // %16 = OpConstant %3 0.0
@@ -1004,8 +1004,8 @@ mod tests {
             0x0005_00aa, 0x0000_0006, 0x0000_0017, 0x0000_0015, 0x0000_0014, // %23 = OpIEqual %6 %21 %20 (opcode 170, 5 words)
             0x0006_00a9, 0x0000_0003, 0x0000_0018, 0x0000_0016, 0x0000_000f, 0x0000_000e, // %24 = OpSelect %3 %22 %15 %14 (opcode 169, 6 words)
             0x0006_00a9, 0x0000_0003, 0x0000_0019, 0x0000_0017, 0x0000_000f, 0x0000_000e, // %25 = OpSelect %3 %23 %15 %14 (opcode 169, 6 words)
-            0x0007_002c, 0x0000_0004, 0x0000_001a, 0x0000_0018, 0x0000_0019, 0x0000_0010, 0x0000_0011, // %26 = OpConstantComposite %4 %24 %25 %16 %17
-            0x0004_003e, 0x0000_0009, 0x0000_001a, // OpStore %9 %26 (opcode 62, 4 words: opcode+ptr+obj)
+            0x0007_0050, 0x0000_0004, 0x0000_001a, 0x0000_0018, 0x0000_0019, 0x0000_0010, 0x0000_0011, // %26 = OpCompositeConstruct %4 %24 %25 %16 %17 (opcode 80; constituents are computed, so not OpConstantComposite)
+            0x0003_003e, 0x0000_0009, 0x0000_001a, // OpStore %9 %26 (opcode 62, 3 words: opcode+ptr+obj)
             0x0001_00fd, // OpReturn
             0x0001_0038, // OpFunctionEnd (opcode 56)
         ]
@@ -1027,6 +1027,8 @@ mod tests {
             // vertex entry point above.
             0x0006_000f, 0x0000_0004, 0x0000_000b, 0x6e69_616d, 0x0000_0000,
             0x0000_0006,
+            // OpExecutionMode (16): %11 OriginUpperLeft (7) — required in Vulkan.
+            0x0003_0010, 0x0000_000b, 0x0000_0007,
             // OpDecorate %6 Location 0  (Decoration Location=30)
             0x0004_0047, 0x0000_0006, 0x0000_001e, 0x0000_0000,
             0x0002_0013, 0x0000_0002, // %2 = OpTypeVoid
@@ -1037,13 +1039,13 @@ mod tests {
             0x0003_0016, 0x0000_0003, 0x0000_0020, // %3 = OpTypeFloat 32 (opcode 22 = 0x16)
             0x0004_0017, 0x0000_0004, 0x0000_0003, 0x0000_0004, // %4 = OpTypeVector %3 4
             0x0004_0020, 0x0000_0005, 0x0000_0003, 0x0000_0004, // %5 = OpTypePointer Output %4 (opcode 32)
-            0x0003_003b, 0x0000_0006, 0x0000_0005, // %6 = OpVariable %5 Output
+            0x0004_003b, 0x0000_0005, 0x0000_0006, 0x0000_0003, // %6 = OpVariable %5 Output (type, id, class)
             0x0004_002b, 0x0000_0003, 0x0000_0007, 0x3f80_0000, // %7 = OpConstant %3 1.0
             0x0004_002b, 0x0000_0003, 0x0000_0008, 0x0000_0000, // %8 = OpConstant %3 0.0
             0x0007_002c, 0x0000_0004, 0x0000_0009, 0x0000_0007, 0x0000_0008, 0x0000_0008, 0x0000_0007, // %9 = vec4(1,0,0,1)
             0x0005_0036, 0x0000_0002, 0x0000_000b, 0x0000_0000, 0x0000_000a, // %11 = OpFunction %2 None %10 (opcode 54)
             0x0002_00f8, 0x0000_000c, // %12 = OpLabel (opcode 248)
-            0x0004_003e, 0x0000_0006, 0x0000_0009, // OpStore %6 %9 (opcode 62, 4 words)
+            0x0003_003e, 0x0000_0006, 0x0000_0009, // OpStore %6 %9 (opcode 62, 3 words)
             0x0001_00fd, // OpReturn
             0x0001_0038, // OpFunctionEnd (opcode 56)
         ]
