@@ -881,10 +881,11 @@ pub fn execute(
     // path ignores this flag entirely â€” every resolvable draw records or
     // refuses by name (Answer2: an unrecorded draw must never hide).
     let mut recorded_first = false;
-    // The latest graphics root constants (values, dword offset),
-    // carried like other draw state and pushed at draw time with the
-    // drawing pipeline's own layout (see `record_draw`).
-    let mut pending_push: Option<(Vec<u32>, u32)> = None;
+    // Accumulated graphics root constants (256 B push block, zero-
+    // initialised — D3D12 root constants start zeroed), carried like
+    // other draw state and pushed at draw time with the drawing
+    // pipeline's own layout (see `record_draw`).
+    let mut push_scratch = [0u32; 64];
 
     let solid_on = solid_draw_asked();
     let suppressed = draws_suppressed();
@@ -935,20 +936,30 @@ pub fn execute(
                 offset,
                 ..
             } => {
-                // Carry the constants as draw state; the push itself
-                // happens in `record_draw` with the drawing pipeline's
-                // layout. Validation tracks push state per layout
-                // object, and one frame draws under two pipelines
-                // (loading + purple) with two layouts — a push at this
-                // stream position only ever satisfies one of them
-                // (observed: pushes_replayed=1/frame yet CmdDraw still
-                // reported push-not-called for the other layout).
-                // D3D12 semantics are state-based: set once, applies to
-                // every later draw until changed. Interim mapping: one
-                // range at offset 0 (per-parameter signature offsets
-                // are not recorded yet).
+                // Accumulate into the push scratch as draw state; the
+                // push itself happens in `record_draw` with the drawing
+                // pipeline's layout, after the bind. Validation tracks
+                // push state per layout object, and one frame draws
+                // under two pipelines (loading + purple) with two
+                // layouts — a stream-position push only ever satisfies
+                // one (observed at e2228b6: pushes_replayed=1/frame yet
+                // CmdDraw still reported push-not-called), and draws
+                // before the set in stream order got none at all
+                // (18/19 pushes at bb2b9f9). D3D12 semantics are
+                // state-based: set once, applies to every later draw
+                // until changed; unwritten dwords read zero. Interim
+                // mapping: one 256 B block at offset 0 (per-parameter
+                // signature offsets are not recorded yet).
                 if !computer {
-                    pending_push = Some((values.clone(), *offset));
+                    let start = *offset as usize;
+                    if start + values.len() > push_scratch.len() {
+                        coverage::skipped(PUSH_OUT_OF_RANGE);
+                    }
+                    for (i, v) in values.iter().enumerate() {
+                        if let Some(slot) = push_scratch.get_mut(start + i) {
+                            *slot = *v;
+                        }
+                    }
                 }
             }
             Record::ClearRtv { colour, .. } => {
@@ -997,7 +1008,7 @@ pub fn execute(
                     false,
                     solid_on,
                     cap_first_only,
-                    &pending_push,
+                    &push_scratch,
                     &mut recorded_first,
                     &mut rep,
                 );
@@ -1030,7 +1041,7 @@ pub fn execute(
                     true,
                     solid_on,
                     cap_first_only,
-                    &pending_push,
+                    &push_scratch,
                     &mut recorded_first,
                     &mut rep,
                 );
@@ -1062,7 +1073,7 @@ fn record_draw(
     indexed: bool,
     solid_on: bool,
     cap_first_only: bool,
-    pending_push: &Option<(Vec<u32>, u32)>,
+    push_scratch: &[u32; 64],
     recorded_first: &mut bool,
     rep: &mut ExecReport,
 ) {
@@ -1124,38 +1135,31 @@ fn record_draw(
     // guest pair itself translates â€” see `guest_pipeline`.)
     match guest_pipeline(runtime, key) {
         Some(pipe) => {
-            // Push the carried root constants with THIS pipeline's
-            // layout before the draw (per-layout push tracking; see the
-            // SetRootConstants arm). Interim offset mapping: recorded
-            // dword offset within a single range at 0.
-            if let Some((vals, off_dwords)) = pending_push
-                && !vals.is_empty()
-            {
-                match guest_layout(runtime, key) {
-                    Some((layout, range)) => {
-                        let off = off_dwords * 4;
-                        let bytes = vals.len() as u32 * 4;
-                        if range > 0 && off + bytes <= range {
-                            // SAFETY: `vals` is owned by the caller's
-                            // pending state for the whole execute; u8
-                            // reads of u32 words need no alignment.
-                            let raw = unsafe {
-                                std::slice::from_raw_parts(
-                                    vals.as_ptr() as *const u8,
-                                    bytes as usize,
-                                )
-                            };
-                            super::record::push_constants(runtime, cmd, layout, off, raw);
-                            rep.pushes_replayed += 1;
-                            coverage::did(PUSH_REPLAYED);
-                        } else {
-                            coverage::skipped(PUSH_OUT_OF_RANGE);
-                        }
-                    }
-                    None => coverage::skipped(PUSH_NO_LAYOUT),
-                }
-            }
             super::record::bind_pipeline(runtime, cmd, pipe);
+            // Push the accumulated root constants with THIS pipeline's
+            // layout, after the bind, over the full declared range
+            // (zero where the guest never wrote): validation tracks
+            // push state per layout object and per statically-used
+            // byte, so a partial stream-position push satisfies
+            // neither (see the SetRootConstants arm).
+            match guest_layout(runtime, key) {
+                Some((layout, range)) if range > 0 => {
+                    let mut scratch = vec![0u8; range as usize];
+                    let n = (push_scratch.len() * 4).min(scratch.len());
+                    // SAFETY: `push_scratch` is owned by the caller for
+                    // the whole execute; u8 reads of u32 words need no
+                    // alignment.
+                    let src = unsafe {
+                        std::slice::from_raw_parts(push_scratch.as_ptr() as *const u8, n)
+                    };
+                    scratch[..n].copy_from_slice(src);
+                    super::record::push_constants(runtime, cmd, layout, 0, &scratch);
+                    rep.pushes_replayed += 1;
+                    coverage::did(PUSH_REPLAYED);
+                }
+                Some(_) => {}
+                None => coverage::skipped(PUSH_NO_LAYOUT),
+            }
             super::record::set_viewport(
                 runtime,
                 cmd,
