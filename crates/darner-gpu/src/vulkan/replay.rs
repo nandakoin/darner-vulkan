@@ -1169,6 +1169,8 @@ fn fill_heap_buffers(runtime: &Runtime, set: vk::DescriptorSet, heap: u64) {
     let mut run: Vec<(vk::Buffer, u64, u64)> = Vec::new();
     let mut run_start = 0u32;
     let mut consecutive_none = 0u32;
+    let mut written = 0u32;
+    let mut skipped = 0u32;
     for i in 0..8192u32 {
         let resolved = guest_desc_words(heap + i as u64 * 32)
             .and_then(crate::descriptor::view_from)
@@ -1178,6 +1180,7 @@ fn fill_heap_buffers(runtime: &Runtime, set: vk::DescriptorSet, heap: u64) {
         match resolved {
             Some((buf, len)) => {
                 consecutive_none = 0;
+                written += 1;
                 if run.is_empty() {
                     run_start = i;
                 } else if i != run_start + run.len() as u32 {
@@ -1188,6 +1191,7 @@ fn fill_heap_buffers(runtime: &Runtime, set: vk::DescriptorSet, heap: u64) {
                 run.push((buf, 0, len));
             }
             None => {
+                skipped += 1;
                 if !run.is_empty() {
                     flush(runtime, set, run_start, &run);
                     run.clear();
@@ -1200,6 +1204,11 @@ fn fill_heap_buffers(runtime: &Runtime, set: vk::DescriptorSet, heap: u64) {
         }
     }
     flush(runtime, set, run_start, &run);
+    if trace_images_on() {
+        tracing::info!(
+            "vulkan: heap buffer fill heap={heap:#x} written={written} skipped={skipped}"
+        );
+    }
 }
 
 /// VkSampler cache keyed by the guest sampler description words
@@ -1726,10 +1735,23 @@ fn fill_heap_images(runtime: &Runtime, set: vk::DescriptorSet, heap: u64) {
     let mut consecutive_none = 0u32;
     let mut written = 0u32;
     let mut skipped = 0u32;
+    // View-kind histogram over scanned slots (trace only): names
+    // what the first slots of a guest heap actually are.
+    let (mut k_const, mut k_shader, mut k_unord, mut k_placed, mut k_sampler, mut k_none) =
+        (0u32, 0u32, 0u32, 0u32, 0u32, 0u32);
     for i in 0..8192u32 {
-        let resolved = guest_desc_words(heap + i as u64 * 32)
-            .and_then(crate::descriptor::view_from)
-            .and_then(|v| mirrored_image(runtime, &v).map(|views| (v, views)));
+        let view = guest_desc_words(heap + i as u64 * 32).and_then(crate::descriptor::view_from);
+        match &view {
+            Some(crate::descriptor::View::Constant(..)) => k_const += 1,
+            Some(crate::descriptor::View::Shader(..)) => k_shader += 1,
+            Some(crate::descriptor::View::Unordered(..)) => k_unord += 1,
+            Some(crate::descriptor::View::Placed(..)) => k_placed += 1,
+            Some(crate::descriptor::View::Sampler(..) | crate::descriptor::View::ConsoleSampler(..)) => {
+                k_sampler += 1
+            }
+            None => k_none += 1,
+        }
+        let resolved = view.and_then(|v| mirrored_image(runtime, &v).map(|views| (v, views)));
         match resolved {
             Some((view, (sampled, storage))) => {
                 consecutive_none = 0;
@@ -1771,7 +1793,7 @@ fn fill_heap_images(runtime: &Runtime, set: vk::DescriptorSet, heap: u64) {
     }
     if trace_images_on() {
         tracing::info!(
-            "vulkan: heap image fill heap={heap:#x} written={written} skipped={skipped}"
+            "vulkan: heap image fill heap={heap:#x} written={written} skipped={skipped} kinds const={k_const} shader={k_shader} unord={k_unord} placed={k_placed} sampler={k_sampler} none={k_none}"
         );
     }
 }
@@ -2365,6 +2387,10 @@ fn record_draw(
                 std::collections::HashMap::new();
             // Only populated when the push/list dump instrument is on.
             let mut list_head: Vec<u32> = Vec::new();
+            // (bound-missing, words-missing, view-missing, written)
+            // for the dump line: names which resolution step starves
+            // the list fill.
+            let mut list_stats = (0u32, 0u32, 0u32, 0u32);
             if b3_list_on() && roots.srvs.contains(&252) && !tables.is_empty() {
                 // Fixed-size zeroed list buffer: shader reads past the
                 // filled span land on zeros (null slot), never past the
@@ -2399,16 +2425,21 @@ fn record_draw(
                         {
                             continue;
                         }
-                        let Some(handle) = bound else { continue };
+                        let Some(handle) = bound else {
+                            list_stats.0 += 1;
+                            continue;
+                        };
                         for i in 0..count {
                             let byte_off = tb.table_offset_dwords as u64 * 4
                                 + i as u64 * tb.dwords as u64 * 4;
                             let Some(words) = guest_desc_words(handle + byte_off)
                             else {
+                                list_stats.1 += 1;
                                 continue;
                             };
                             let Some(view) = crate::descriptor::view_from(words)
                             else {
+                                list_stats.2 += 1;
                                 continue;
                             };
                             let _ = view;
@@ -2427,6 +2458,7 @@ fn record_draw(
                                 } else {
                                     (byte_off / 32) as u32
                                 };
+                                list_stats.3 += 1;
                                 written_total += 1;
                             }
                         }
@@ -2494,8 +2526,13 @@ fn record_draw(
                     if let Some((lo, hi)) = dump_pushlist_range() {
                         let seq = DRAW_SEQ.fetch_add(1, Ordering::Relaxed);
                         if (lo..=hi).contains(&seq) {
+                            let ud_tables: Vec<(u32, u8)> = user_data
+                                .iter()
+                                .filter(|e| e.root == darner_shader::native::RootType::Table)
+                                .map(|e| (e.index, e.slot))
+                                .collect();
                             tracing::info!(
-                                "vulkan: pushlist seq={seq} key={key} pushall={:x?} listbase0={:x?} list_bases={list_bases:?}",
+                                "vulkan: pushlist seq={seq} key={key} pushall={:x?} listbase0={:x?} list_bases={list_bases:?} list_stats(bound,words,view,written)={list_stats:?} ud_tables(idx,slot)={ud_tables:?}",
                                 &synth[..],
                                 &list_head[..],
                             );
