@@ -1579,6 +1579,13 @@ fn make_mirrored_image(
     };
     let plane = layout.planes.first()?;
     let tiled_len = plane.layout.size as usize;
+    // Placed textures carry guest GPU VAs (0x4000… space): translate
+    // through the piece map to the host-readable system copy (the
+    // identity for host pointers, so registry textures are
+    // unaffected). Without this every placed texture in guest-VA
+    // space reads as uncommitted forever.
+    let ptr = crate::pieces::readable(ptr as u64, tiled_len as u64, crate::pieces::Reader::Map)
+        as *const u8;
     if tiled_len == 0 || !crate::texture::committed(ptr, tiled_len) {
         if trace_images_on() {
             tracing::info!(
