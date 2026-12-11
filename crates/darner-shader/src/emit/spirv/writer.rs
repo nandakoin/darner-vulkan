@@ -373,6 +373,8 @@ mod dec {
     pub const DESCRIPTOR_SET: u32 = 34;
     pub const BINDING: u32 = 33;
     pub const OFFSET: u32 = 35;
+    pub const LOCATION: u32 = 30;
+    pub const COMPONENT: u32 = 29;
 }
 
 // Storage classes.
@@ -382,6 +384,8 @@ const SC_STORAGE_BUFFER: u32 = 12;
 const SC_PUSH_CONSTANT: u32 = 9;
 /// The `Input` storage class, used only by the built-in lane-id variable.
 const SC_INPUT: u32 = 1;
+/// The `Output` storage class, used by pixel-shader output variables.
+const SC_OUTPUT: u32 = 3;
 
 /// The `BuiltIn` decoration and the `SubgroupLocalInvocationId` built-in it
 /// names: the lane's index within its subgroup (`waveGetLaneIndex`).
@@ -747,6 +751,75 @@ pub(crate) fn write(
             }
         }
     }
+
+    // Pre-scan `loadInput.*` and `storeOutput.*` calls to discover which
+    // `(row, col)` pairs the shader uses and what scalar types they need.
+    // Each unique pair becomes an `OpVariable` in `Input` (for loads) or
+    // `Output` (for stores) storage class, decorated with `Location row` and
+    // `Component col`. The variable type is the scalar type from the
+    // instruction's result type (for loadInput) or the value's type (for
+    // storeOutput). Multiple calls to the same (row, col) share one variable.
+    //
+    // `loadInput` args: [opcode, row(i32), 0, col(i8), undef]
+    // `storeOutput` args: [opcode, row(i32), 0, col(i8), value]
+    // `ops = &args[1..]` in emit_intrinsic, so ops[0]=row, ops[2]=col.
+    // Here we read from the raw `args` slice: args[1]=row, args[3]=col.
+    //
+    // The scalar type: for `loadInput`, the instruction's result type; for
+    // `storeOutput`, the value operand's type (args[4]). Both are module
+    // types — f32, i32, or i1. We use the instruction's type for loadInput
+    // (it's the result), and the 5th arg's type for storeOutput.
+    struct IoVar {
+        row: u32,
+        col: u32,
+        scalar_ty: Ty,
+    }
+    let mut input_vars: Vec<IoVar> = Vec::new();
+    let mut output_vars: Vec<IoVar> = Vec::new();
+    // Helper: extract an integer constant from a V::Const in a View.
+    let const_int = |v: V| -> Option<i64> {
+        match v {
+            V::Const(i) => module.consts.get(i as usize).and_then(|(_, c)| match c {
+                Const::Int(x) => Some(*x),
+                _ => None,
+            }),
+            _ => None,
+        }
+    };
+    for inst in module.insts {
+        if let crate::emit::bitcode::Op::Call(f, args) = &inst.op {
+            let name = super::intrinsics::short_name(super::intrinsics::call_name(module, *f));
+            if name.starts_with("loadInput") {
+                let row = const_int(args.get(1).copied().unwrap_or(V::Const(0))).unwrap_or(0) as u32;
+                let col = const_int(args.get(3).copied().unwrap_or(V::Const(0))).unwrap_or(0) as u32;
+                let iv = IoVar { row, col, scalar_ty: inst.ty };
+                if !input_vars.iter().any(|v| v.row == row && v.col == col) {
+                    input_vars.push(iv);
+                }
+            }
+            if name.starts_with("storeOutput") {
+                let row = const_int(args.get(1).copied().unwrap_or(V::Const(0))).unwrap_or(0) as u32;
+                let col = const_int(args.get(3).copied().unwrap_or(V::Const(0))).unwrap_or(0) as u32;
+                // The value is args[4]; its type determines the scalar type.
+                let val_ty = args.get(4)
+                    .and_then(|v| match v {
+                        V::Inst(i) => Some(module.insts[*i as usize].ty),
+                        V::Const(i) => Some(module.consts[*i as usize].0),
+                        _ => Some(inst.ty),
+                    })
+                    .unwrap_or(inst.ty);
+                let iv = IoVar { row, col, scalar_ty: val_ty };
+                if !output_vars.iter().any(|v| v.row == row && v.col == col) {
+                    output_vars.push(iv);
+                }
+            }
+        }
+    }
+    // Allocate variable ids for each input and output variable, before the
+    // entry point (SPIR-V 1.3 lists Input/Output variables in the interface).
+    let input_var_ids: Vec<Id> = input_vars.iter().map(|_| ids.take()).collect();
+    let output_var_ids: Vec<Id> = output_vars.iter().map(|_| ids.take()).collect();
+
     let lane_var_id = if wave_lane_id { ids.take() } else { 0 };
     let group_var_id = if want_group_id { ids.take() } else { 0 };
     let local_var_id = if want_local_id { ids.take() } else { 0 };
@@ -933,12 +1006,14 @@ pub(crate) fn write(
     // not the interface list.
     let name_words = string_words("main");
     // Word count includes the opcode word itself: opcode, model, function id,
-    // then the name words, then any interface variables (only the built-in
-    // inputs the shader reads: the lane id, and the compute group/local ids).
-    let interface = [wave_lane_id, want_group_id, want_local_id]
+    // then the name words, then any interface variables. SPIR-V 1.3 lists
+    // Input and Output variables in the interface; descriptor variables
+    // (Uniform, StorageBuffer) are listed only from 1.4.
+    let builtin_count = [wave_lane_id, want_group_id, want_local_id]
         .iter()
         .filter(|&&b| b)
         .count();
+    let interface = builtin_count + input_var_ids.len() + output_var_ids.len();
     let count = (3 + name_words.len() + interface) as u32;
     w.word((count << 16) | op::ENTRY_POINT);
     w.word(entry_model(stage));
@@ -952,6 +1027,12 @@ pub(crate) fn write(
     }
     if want_local_id {
         w.word(local_var_id);
+    }
+    for &id in &input_var_ids {
+        w.word(id);
+    }
+    for &id in &output_var_ids {
+        w.word(id);
     }
     if let Stage::Compute { threads } = stage {
         w.inst(
@@ -1636,6 +1717,43 @@ pub(crate) fn write(
         }
     }
 
+    // Input/output variables for `loadInput`/`storeOutput`. Each unique
+    // `(row, col)` pair gets its own `OpVariable` in `Input` or `Output`
+    // storage class, decorated with `Location row` and `Component col`.
+    // The scalar type comes from the instruction's result type (loadInput) or
+    // the value operand's type (storeOutput). A 1-bit integer (i1) is emitted
+    // as `OpTypeBool` per SPIR-V rules (see the type emission loop above).
+    //
+    // The variable ids were allocated before the entry point (so the
+    // interface could name them); the types, pointers, variables, and
+    // decorations are declared here, in the type/constant section.
+    let mut input_var_map: Vec<(u32, u32, Id)> = Vec::new();
+    for (iv, &var_id) in input_vars.iter().zip(input_var_ids.iter()) {
+        let scalar_ty_id = type_ids[iv.scalar_ty.0 as usize];
+        let ptr = ids.take();
+        w.inst(op::TYPE_POINTER, &[ptr, SC_INPUT, scalar_ty_id]);
+        w.inst(op::VARIABLE, &[ptr, var_id, SC_INPUT]);
+        decos.inst(op::DECORATE, &[var_id, dec::LOCATION, iv.row]);
+        if iv.col != 0 {
+            decos.inst(op::DECORATE, &[var_id, dec::COMPONENT, iv.col]);
+        }
+        input_var_map.push((iv.row, iv.col, var_id));
+    }
+    res.input_vars = input_var_map;
+    let mut output_var_map: Vec<(u32, u32, Id)> = Vec::new();
+    for (iv, &var_id) in output_vars.iter().zip(output_var_ids.iter()) {
+        let scalar_ty_id = type_ids[iv.scalar_ty.0 as usize];
+        let ptr = ids.take();
+        w.inst(op::TYPE_POINTER, &[ptr, SC_OUTPUT, scalar_ty_id]);
+        w.inst(op::VARIABLE, &[ptr, var_id, SC_OUTPUT]);
+        decos.inst(op::DECORATE, &[var_id, dec::LOCATION, iv.row]);
+        if iv.col != 0 {
+            decos.inst(op::DECORATE, &[var_id, dec::COMPONENT, iv.col]);
+        }
+        output_var_map.push((iv.row, iv.col, var_id));
+    }
+    res.output_vars = output_var_map;
+
     // Splice the decorations in just before the types: find where the type
     // section begins and insert. `types_at` was recorded before the loop.
     {
@@ -2065,6 +2183,41 @@ fn emit_intrinsic(
                 // it blind would be a guess dressed as caution. To-do 8.3a.
                 None => Ok(()),
             }
+        }
+
+        // `loadInput.f32`/`.i32`/`.i1`: reads one component of a vertex/pixel
+        // input. args = [opcode, row, 0, col, undef]; ops = [row, 0, col, undef].
+        // The variable was declared in the type section with Location row and
+        // Component col; here we emit `OpLoad` from it.
+        "loadInput.f32" | "loadInput.i32" | "loadInput.i1" => {
+            let row = super::intrinsics::const_int(module, ops[0])
+                .ok_or(Unwritable::Intrinsic)? as u32;
+            let col = super::intrinsics::const_int(module, ops[2])
+                .ok_or(Unwritable::Intrinsic)? as u32;
+            let var_id = res.input_vars.iter()
+                .find(|(r, c, _)| *r == row && *c == col)
+                .map(|&(_, _, id)| id)
+                .ok_or(Unwritable::Intrinsic)?;
+            w.result(op::LOAD, _ty, _id, &[var_id]);
+            Ok(())
+        }
+
+        // `storeOutput.f32`/`.i32`/`.i1`: writes one component of a vertex/pixel
+        // output. args = [opcode, row, 0, col, value]; ops = [row, 0, col, value].
+        // The variable was declared with Location row and Component col; here we
+        // emit `OpStore` to it.
+        "storeOutput.f32" | "storeOutput.i32" | "storeOutput.i1" => {
+            let row = super::intrinsics::const_int(module, ops[0])
+                .ok_or(Unwritable::Intrinsic)? as u32;
+            let col = super::intrinsics::const_int(module, ops[2])
+                .ok_or(Unwritable::Intrinsic)? as u32;
+            let value = ops.get(3).copied().ok_or(Unwritable::Intrinsic)?;
+            let var_id = res.output_vars.iter()
+                .find(|(r, c, _)| *r == row && *c == col)
+                .map(|&(_, _, id)| id)
+                .ok_or(Unwritable::Intrinsic)?;
+            w.inst(op::STORE, &[var_id, operand(value)]);
+            Ok(())
         }
 
         "createHandleFromBinding" | "annotateHandle" => Ok(()),
@@ -3326,6 +3479,13 @@ struct Res {
     /// bug."* The chain is decorated up front (its id is pre-assigned); these
     /// four are not, hence the deferred list.
     deferred_non_uniform: std::cell::RefCell<Vec<Id>>,
+    /// The `(row, col, var_id)` triples for each `loadInput` variable declared
+    /// in the module. The `emit_intrinsic` arm for `loadInput` looks up the
+    /// variable by `(row, col)` and emits `OpLoad`.
+    input_vars: Vec<(u32, u32, Id)>,
+    /// The `(row, col, var_id)` triples for each `storeOutput` variable.
+    /// The `emit_intrinsic` arm for `storeOutput` emits `OpStore`.
+    output_vars: Vec<(u32, u32, Id)>,
 }
 
 /// The i32 constants and the two f32 constants a `legacyF16ToF32` needs.
