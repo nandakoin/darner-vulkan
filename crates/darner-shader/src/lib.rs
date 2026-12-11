@@ -45,6 +45,14 @@ pub enum ShaderError {
 /// tables read by the code of `emit::by_hash` and `emit::sites`): each
 /// translation is kept by what of them applies to its program instead
 /// ([`emit::rules_for`]).
+///
+/// The SPIR-V sink (`emit/spirv/**`) is in this list: a cached translation
+/// carries the sink's words, so a sink change that did not change this
+/// fingerprint kept serving the old words (in-game class 5 at `bb2b9f9` /
+/// `9fc77ef`: `%_ptr_UniformConstant` nulls from a pre-fix sink, outcome
+/// (c) — the constants-pass guard never fired because no fresh translation
+/// ran). `emit/lower/levers.rs` is here for the same reason; its `DARNER_`
+/// switches were already keyed via [`SWITCHES`].
 pub fn sources() -> &'static [&'static str] {
     &[
         include_str!("bvh.rs"),
@@ -62,6 +70,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/intersect.rs"),
         include_str!("emit/lower.rs"),
         include_str!("emit/lower/fp16.rs"),
+        include_str!("emit/lower/levers.rs"),
         include_str!("emit/made.rs"),
         include_str!("emit/mod.rs"),
         include_str!("emit/own_bits.rs"),
@@ -70,6 +79,11 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/sampler.rs"),
         include_str!("emit/shader.rs"),
         include_str!("emit/sites.rs"),
+        include_str!("emit/spirv/bindings.rs"),
+        include_str!("emit/spirv/intrinsics.rs"),
+        include_str!("emit/spirv/mod.rs"),
+        include_str!("emit/spirv/structure.rs"),
+        include_str!("emit/spirv/writer.rs"),
         include_str!("emit/threading.rs"),
         include_str!("emit/validator.rs"),
         include_str!("emit/wave.rs"),

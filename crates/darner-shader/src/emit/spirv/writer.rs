@@ -1970,6 +1970,18 @@ pub(crate) fn write(
                 // dwords, so an array of `i32` is the whole layout. It has no
                 // set or binding; the pipeline layout declares the range.
                 super::intrinsics::Handle::UserData => {
+                    // Tripwire (pso draft §5.3): the block is exactly 256 B by
+                    // design and the host layout declares the same 256 B
+                    // (descriptor.rs `MAX_PUSH`). Growing `MAX_PUSH` without
+                    // growing the host range re-opens the purple class-2
+                    // mismatch (shader block outside the pipeline range) —
+                    // refuse named here instead of emitting a module no legal
+                    // layout can serve. Unreachable while MAX_PUSH == 256.
+                    if MAX_PUSH > 256 {
+                        return Err(Unwritable::Unsupported(
+                            "the user-data block exceeds 256 bytes (grow the host push range with it)",
+                        ));
+                    }
                     let len = const_u32(&mut w, &mut ids, i32_id, MAX_PUSH / 4);
                     let arr = ids.take();
                     w.inst(op::TYPE_ARRAY, &[arr, i32_id, len]);

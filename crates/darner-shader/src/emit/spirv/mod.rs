@@ -111,6 +111,104 @@ pub(crate) fn translate_module(
     }
 }
 
+/// What the host's pipeline factory needs to know about a module that the
+/// DXIL-side lists on [`super::HostShader`] do not carry: the typed texture
+/// UAV slots (for `root_uav_images`), how many vertex inputs the VS declares
+/// and how many colour outputs the PS declares (for the recorded-layout
+/// count checks). Derived from the emitted SPIR-V words themselves — the
+/// module the factory must match — so it is consistent by construction and
+/// survives the shader cache unchanged (words are what the cache stores).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ShaderMeta {
+    /// `u<i>` slots whose resource is a texture: set-1 `STORAGE_IMAGE`
+    /// variables at bindings `3072+i` (`ROOT_UAV_IMAGE_BASE`, `bindings.rs`).
+    pub texture_uav_slots: Vec<u32>,
+    /// `Input` variables carrying a `Location` decoration (built-in inputs
+    /// such as `VertexIndex` carry `BuiltIn` instead and are not counted).
+    pub vertex_input_count: u32,
+    /// `Output` variables carrying a `Location` decoration. `FragDepth`
+    /// carries `BuiltIn` and is not counted.
+    pub colour_outputs: u32,
+}
+
+/// The [`ShaderMeta`] of a translated shader, read off its SPIR-V words.
+/// Empty words (a refused or never-translated shader) give all-zero meta.
+pub fn shader_meta(spirv: &[u8]) -> ShaderMeta {
+    // SPIR-V numbers (spirv.hpp), mirrored from writer.rs `op`/`dec`.
+    const OP_VARIABLE: u32 = 59;
+    const OP_DECORATE: u32 = 71;
+    const DEC_LOCATION: u32 = 30;
+    const DEC_BINDING: u32 = 33;
+    const DEC_DESCRIPTOR_SET: u32 = 34;
+    const SC_UNIFORM_CONSTANT: u32 = 0;
+    const SC_INPUT: u32 = 1;
+    const SC_OUTPUT: u32 = 3;
+    const SET_ROOTS: u32 = 1;
+    const ROOT_UAV_IMAGE_BASE: u32 = 3072;
+    let mut meta = ShaderMeta::default();
+    if spirv.len() < 20 || spirv.len() % 4 != 0 {
+        return meta;
+    }
+    let words: Vec<u32> = spirv
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    // Variable id -> storage class; decorated id -> (location, binding, set).
+    let mut class_of: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+    let mut location_of: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut binding_of: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+    let mut set_of: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+    let mut i = 5usize; // skip the header
+    while i < words.len() {
+        let word0 = words[i];
+        let opcode = word0 & 0xffff;
+        let count = (word0 >> 16) as usize;
+        if count == 0 {
+            break;
+        }
+        let ops = &words[i + 1..(i + count).min(words.len())];
+        match opcode {
+            OP_VARIABLE if ops.len() >= 3 => {
+                // [result type, result id, storage class, ...]
+                class_of.insert(ops[1], ops[2]);
+            }
+            OP_DECORATE if ops.len() >= 3 => match ops[1] {
+                DEC_LOCATION => {
+                    location_of.insert(ops[0]);
+                }
+                DEC_BINDING => {
+                    binding_of.insert(ops[0], ops[2]);
+                }
+                DEC_DESCRIPTOR_SET => {
+                    set_of.insert(ops[0], ops[2]);
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        i += count;
+    }
+    for (id, class) in &class_of {
+        match *class {
+            SC_INPUT if location_of.contains(id) => meta.vertex_input_count += 1,
+            SC_OUTPUT if location_of.contains(id) => meta.colour_outputs += 1,
+            SC_UNIFORM_CONSTANT => {
+                if set_of.get(id) == Some(&SET_ROOTS) {
+                    if let Some(&b) = binding_of.get(id) {
+                        if (ROOT_UAV_IMAGE_BASE..ROOT_UAV_IMAGE_BASE + 1024).contains(&b) {
+                            meta.texture_uav_slots.push(b - ROOT_UAV_IMAGE_BASE);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    meta.texture_uav_slots.sort_unstable();
+    meta.texture_uav_slots.dedup();
+    meta
+}
+
 /// Builds a **multi-block** module and the matching `ir::Program`, then runs
 /// `translate_module` on them — the one shape the fixtures never exercised: a
 /// real branch, a join, and a phi, the structurer's actual work.
@@ -2455,4 +2553,66 @@ pub(crate) fn barrier_compute() -> Result<Vec<u8>, writer::Unwritable> {
     };
     let flow = structure::structure(&program);
     write(&m.view(), &flow, Stage::Compute { threads: [1, 1, 1] }, &[], &[])
+}
+
+#[cfg(test)]
+mod meta_tests {
+    use super::shader_meta;
+
+    fn words_to_bytes(words: &[u32]) -> Vec<u8> {
+        words.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    /// Hand-assembled module fragment: header + decorations + variables.
+    /// %10 Input loc 0, %11 Input loc 2, %12 Input BuiltIn (no Location),
+    /// %13 Output loc 0, %14 Output BuiltIn FragDepth (no Location),
+    /// %15 UniformConstant set 1 binding 3075 (texture UAV slot 3),
+    /// %16 UniformConstant set 1 binding 2048 (buffer UAV — not counted),
+    /// %17 UniformConstant set 2 binding 3075 (wrong set — not counted).
+    #[test]
+    fn shader_meta_counts_locations_and_texture_uav_slots() {
+        const OP_VARIABLE: u32 = 59;
+        const OP_DECORATE: u32 = 71;
+        const DEC_LOCATION: u32 = 30;
+        const DEC_BINDING: u32 = 33;
+        const DEC_DESCRIPTOR_SET: u32 = 34;
+        const DEC_BUILTIN: u32 = 11;
+        let inst = |op: u32, ops: &[u32]| -> Vec<u32> {
+            let mut v = vec![op | ((ops.len() as u32 + 1) << 16)];
+            v.extend_from_slice(ops);
+            v
+        };
+        let mut words = vec![0x0723_0203, 0x0001_0000, 0, 0, 0]; // header
+        for (id, class) in [
+            (10u32, 1u32),
+            (11, 1),
+            (12, 1),
+            (13, 3),
+            (14, 3),
+            (15, 0),
+            (16, 0),
+            (17, 0),
+        ] {
+            words.extend(inst(OP_VARIABLE, &[2, id, class]));
+        }
+        words.extend(inst(OP_DECORATE, &[10, DEC_LOCATION, 0]));
+        words.extend(inst(OP_DECORATE, &[11, DEC_LOCATION, 2]));
+        words.extend(inst(OP_DECORATE, &[12, DEC_BUILTIN, 42])); // VertexIndex
+        words.extend(inst(OP_DECORATE, &[13, DEC_LOCATION, 0]));
+        words.extend(inst(OP_DECORATE, &[14, DEC_BUILTIN, 22])); // FragDepth
+        for id in [15u32, 16, 17] {
+            words.extend(inst(OP_DECORATE, &[id, DEC_DESCRIPTOR_SET, 1]));
+        }
+        words.extend(inst(OP_DECORATE, &[17, DEC_DESCRIPTOR_SET, 2]));
+        words.extend(inst(OP_DECORATE, &[15, DEC_BINDING, 3075]));
+        words.extend(inst(OP_DECORATE, &[16, DEC_BINDING, 2048]));
+        words.extend(inst(OP_DECORATE, &[17, DEC_BINDING, 3075]));
+        let meta = shader_meta(&words_to_bytes(&words));
+        assert_eq!(meta.vertex_input_count, 2);
+        assert_eq!(meta.colour_outputs, 1);
+        assert_eq!(meta.texture_uav_slots, vec![3]);
+        // Empty / malformed input gives zero meta, never a panic.
+        assert_eq!(shader_meta(&[]), Default::default());
+        assert_eq!(shader_meta(&[1, 2, 3]), Default::default());
+    }
 }
