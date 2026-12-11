@@ -3400,14 +3400,22 @@ extern "system" fn unmap(this: This, _sub: u32, _written: *const c_void) {
         let data = resource(this).data();
         if !data.is_null() {
             // SAFETY: `data` is the pointer Map returned for this buffer
-            // (its system copy); reading 8 bytes there is what the guest
-            // itself does between Map and Unmap.
-            let head = unsafe { data.cast::<u64>().read_unaligned() };
+            // (its system copy); scanning 256 B there matches what the
+            // guest itself reads between Map and Unmap (probe v2: the
+            // progress value need not sit at offset 0 — first run found
+            // offset 0 zero on both backends).
+            let words: [u64; 32] =
+                unsafe { data.cast::<[u64; 32]>().cast_const().read_unaligned() };
+            let first_nonzero = words
+                .iter()
+                .position(|w| *w != 0)
+                .map(|i| (i * 8, words[i]));
             tracing::info!(
                 buffer = this as usize,
-                head = format!("{head:#018x}"),
+                size = resource(this).desc.width,
+                first_nonzero = ?first_nonzero.map(|(off, v)| (off, format!("{v:#x}"))),
                 backend = %crate::fence::advance_probe_backend(),
-                "advance-probe: mapped buffer head at Unmap"
+                "advance-probe: mapped buffer first-nonzero in 256B at Unmap"
             );
         }
     }

@@ -223,7 +223,11 @@ fn make(
     strides: &[(u32, u32)],
     present_format: vk::Format,
 ) -> Result<(vk::Pipeline, vk::PipelineLayout, u32), PsoRefusal> {
-    // ---- topology (guest value -> Vk; Xbox 17 unconfirmed, refused) ----
+    // ---- topology (guest value -> Vk) ----
+    // 4 = TRIANGLE_LIST (purple census). 17 (loading draw) refuses
+    // named: Claude MSG-2300 hypothesis is RECTLIST (AMD console
+    // primitive numbering 0x11), which Vulkan has no equivalent for,
+    // pending DS2 verification from vertex data/GDK headers.
     let vk_topology = match topology {
         1 => vk::PrimitiveTopology::POINT_LIST,
         2 => vk::PrimitiveTopology::LINE_LIST,
@@ -315,10 +319,15 @@ fn make(
     let ps_meta = darner_shader::emit::spirv::shader_meta(&ps_t.host.spirv);
 
     // ---- fixed-function v1 rules (refuse named, never guess) ----
+    // Blend is mapped (not refused): refusing it blocks every purple
+    // draw (census: blend-enabled), which is worse than a bounded
+    // enum mapping with named refusal on unmapped values. Logic-op
+    // still refuses (no Info field for it).
+    let blend = match desc {
+        Some(d) if d.blend_enable => Some(map_blend(d)?),
+        _ => None,
+    };
     if let Some(d) = desc {
-        if d.blend_enable {
-            return Err(PsoRefusal::BlendUnsupported);
-        }
         if d.logic_op != 0 {
             return Err(PsoRefusal::LogicOpUnsupported);
         }
@@ -491,7 +500,7 @@ fn make(
         topology: vk_topology,
         cull,
         front_face,
-        blend: None,
+        blend,
         depth,
         samples: vk::SampleCountFlags::TYPE_1,
     };
@@ -514,6 +523,70 @@ fn make(
             strides: strides.to_vec(),
         });
     Ok(out)
+}
+
+/// Attachment-0 blend state from the recorded descriptor, mapped
+/// enum-by-enum (windows constants are the authority). Unmapped
+/// values refuse named `BlendUnsupported` — never approximated.
+/// Write mask has no `Info` field (creation writes ALL; recorded
+/// masks narrower than ALL would need an Info extension, v2).
+fn map_blend(d: &RecordedPipeline) -> Result<pipeline::Blend, PsoRefusal> {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_BLEND_BLEND_FACTOR, D3D12_BLEND_DEST_ALPHA, D3D12_BLEND_DEST_COLOR,
+        D3D12_BLEND_INV_BLEND_FACTOR, D3D12_BLEND_INV_DEST_ALPHA, D3D12_BLEND_INV_DEST_COLOR,
+        D3D12_BLEND_INV_SRC1_ALPHA, D3D12_BLEND_INV_SRC1_COLOR, D3D12_BLEND_INV_SRC_ALPHA,
+        D3D12_BLEND_INV_SRC_COLOR, D3D12_BLEND_ONE, D3D12_BLEND_OP_ADD, D3D12_BLEND_OP_MAX,
+        D3D12_BLEND_OP_MIN, D3D12_BLEND_OP_SUBTRACT, D3D12_BLEND_SRC1_ALPHA,
+        D3D12_BLEND_SRC1_COLOR, D3D12_BLEND_SRC_ALPHA, D3D12_BLEND_SRC_ALPHA_SAT,
+        D3D12_BLEND_SRC_COLOR, D3D12_BLEND_ZERO,
+    };
+    fn factor(raw: u32) -> Result<vk::BlendFactor, PsoRefusal> {
+        let m = |c: windows::Win32::Graphics::Direct3D12::D3D12_BLEND| c.0 as u32;
+        match raw {
+            x if x == m(D3D12_BLEND_ZERO) => Ok(vk::BlendFactor::ZERO),
+            x if x == m(D3D12_BLEND_ONE) => Ok(vk::BlendFactor::ONE),
+            x if x == m(D3D12_BLEND_SRC_COLOR) => Ok(vk::BlendFactor::SRC_COLOR),
+            x if x == m(D3D12_BLEND_INV_SRC_COLOR) => Ok(vk::BlendFactor::ONE_MINUS_SRC_COLOR),
+            x if x == m(D3D12_BLEND_SRC_ALPHA) => Ok(vk::BlendFactor::SRC_ALPHA),
+            x if x == m(D3D12_BLEND_INV_SRC_ALPHA) => Ok(vk::BlendFactor::ONE_MINUS_SRC_ALPHA),
+            x if x == m(D3D12_BLEND_DEST_ALPHA) => Ok(vk::BlendFactor::DST_ALPHA),
+            x if x == m(D3D12_BLEND_INV_DEST_ALPHA) => Ok(vk::BlendFactor::ONE_MINUS_DST_ALPHA),
+            x if x == m(D3D12_BLEND_DEST_COLOR) => Ok(vk::BlendFactor::DST_COLOR),
+            x if x == m(D3D12_BLEND_INV_DEST_COLOR) => Ok(vk::BlendFactor::ONE_MINUS_DST_COLOR),
+            x if x == m(D3D12_BLEND_SRC_ALPHA_SAT) => Ok(vk::BlendFactor::SRC_ALPHA_SATURATE),
+            x if x == m(D3D12_BLEND_BLEND_FACTOR) => Ok(vk::BlendFactor::CONSTANT_COLOR),
+            x if x == m(D3D12_BLEND_INV_BLEND_FACTOR) => {
+                Ok(vk::BlendFactor::ONE_MINUS_CONSTANT_COLOR)
+            }
+            x if x == m(D3D12_BLEND_SRC1_COLOR) => Ok(vk::BlendFactor::SRC1_COLOR),
+            x if x == m(D3D12_BLEND_INV_SRC1_COLOR) => Ok(vk::BlendFactor::ONE_MINUS_SRC1_COLOR),
+            x if x == m(D3D12_BLEND_SRC1_ALPHA) => Ok(vk::BlendFactor::SRC1_ALPHA),
+            x if x == m(D3D12_BLEND_INV_SRC1_ALPHA) => Ok(vk::BlendFactor::ONE_MINUS_SRC1_ALPHA),
+            _ => Err(PsoRefusal::BlendUnsupported),
+        }
+    }
+    fn op(raw: u32) -> Result<vk::BlendOp, PsoRefusal> {
+        use windows::Win32::Graphics::Direct3D12::D3D12_BLEND_OP;
+        let m = |c: D3D12_BLEND_OP| c.0 as u32;
+        match raw {
+            x if x == m(D3D12_BLEND_OP_ADD) => Ok(vk::BlendOp::ADD),
+            x if x == m(D3D12_BLEND_OP_SUBTRACT) => Ok(vk::BlendOp::SUBTRACT),
+            // D3D12_BLEND_OP_MULTIPLY (3) has no core VkBlendOp here
+            // (MULTIPLY_EXT needs advanced blend ops): falls through to
+            // the named BlendUnsupported refusal below.
+            x if x == m(D3D12_BLEND_OP_MIN) => Ok(vk::BlendOp::MIN),
+            x if x == m(D3D12_BLEND_OP_MAX) => Ok(vk::BlendOp::MAX),
+            _ => Err(PsoRefusal::BlendUnsupported),
+        }
+    }
+    Ok(pipeline::Blend {
+        src: factor(d.blend[0])?,
+        dst: factor(d.blend[1])?,
+        op: op(d.blend[2])?,
+        src_alpha: factor(d.blend[3])?,
+        dst_alpha: factor(d.blend[4])?,
+        op_alpha: op(d.blend[5])?,
+    })
 }
 
 fn push_range_of(layout: &descriptor::Layout) -> u32 {
