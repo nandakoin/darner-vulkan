@@ -792,7 +792,7 @@ pub(crate) fn blit_frame(
 ///   the frame as shown.
 pub(crate) fn present_clear_frame(
     runtime: &Runtime,
-    frame: &super::swapchain::Frame,
+    frame: &mut super::swapchain::Frame,
     present: &mut super::swapchain::Present,
     family: super::device::Family,
     pool: &mut super::cmd::Pool,
@@ -800,6 +800,11 @@ pub(crate) fn present_clear_frame(
 ) -> Option<bool> {
     let extent = present.extent;
 
+    // Retire the previous frame on this slot before anything reuses it:
+    // its submission (and the acquire semaphore it waited on) is complete.
+    if !frame.wait_slot_fence(runtime) {
+        return None;
+    }
     // The image, and the semaphore that says it is ready.
     let index = match frame.acquire(runtime, present) {
         Ok(index) => index,
@@ -831,6 +836,10 @@ pub(crate) fn present_clear_frame(
         tracing::error!("vulkan: a frame's command buffer did not close");
         return None;
     }
+    if !frame.reset_slot_fence(runtime) {
+        pool.give_back(cmd);
+        return None;
+    }
 
     // Submit: wait for the image, signal that it is drawn.
     let queued = super::sync::submit_frame(
@@ -838,9 +847,10 @@ pub(crate) fn present_clear_frame(
         family,
         cmd,
         frame.wait_semaphore(),
-        frame.signal_semaphore(),
+        frame.signal_semaphore(index),
+        frame.slot_fence(),
     );
-    pool.give_back(cmd);
+    pool.give_back_fenced(cmd, frame.slot_fence());
     if !queued {
         return None;
     }
@@ -876,7 +886,7 @@ pub(crate) fn present_clear_frame(
 /// Returns what [`present_clear_frame`] returns, for the same reasons.
 pub(crate) fn blit_frame_present(
     runtime: &Runtime,
-    frame: &super::swapchain::Frame,
+    frame: &mut super::swapchain::Frame,
     present: &mut super::swapchain::Present,
     family: super::device::Family,
     pool: &mut super::cmd::Pool,
@@ -887,6 +897,10 @@ pub(crate) fn blit_frame_present(
 ) -> Option<bool> {
     let extent = present.extent;
 
+    // Retire the previous frame on this slot before anything reuses it.
+    if !frame.wait_slot_fence(runtime) {
+        return None;
+    }
     let index = match frame.acquire(runtime, present) {
         Ok(index) => index,
         Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => return Some(false),
@@ -923,15 +937,20 @@ pub(crate) fn blit_frame_present(
         tracing::error!("vulkan: a frame's command buffer did not close");
         return None;
     }
+    if !frame.reset_slot_fence(runtime) {
+        pool.give_back(cmd);
+        return None;
+    }
 
     let queued = super::sync::submit_frame(
         runtime,
         family,
         cmd,
         frame.wait_semaphore(),
-        frame.signal_semaphore(),
+        frame.signal_semaphore(index),
+        frame.slot_fence(),
     );
-    pool.give_back(cmd);
+    pool.give_back_fenced(cmd, frame.slot_fence());
     if !queued {
         return None;
     }
@@ -1867,7 +1886,7 @@ mod tests {
             0x0003_000e, 0x0000_0000, 0x0000_0001, // OpMemoryModel Logical GLSL450
             0x0005_000f, 0x0000_0000, 0x0000_0005, 0x6e69_616d, 0x0000_0000,
             0x0002_0013, 0x0000_0002, // %2 = OpTypeVoid
-            0x0003_0016, 0x0000_0001, 0x0000_0002, // %1 = OpTypeFunction %2
+            0x0003_0021, 0x0000_0001, 0x0000_0002, // %1 = OpTypeFunction %2 (opcode 33)
             0x0005_0036, 0x0000_0002, 0x0000_0005, 0x0000_0000, 0x0000_0001, // %5 = OpFunction (54)
             0x0002_00f8, 0x0000_0006, // %6 = OpLabel (248)
             0x0001_00fd, // OpReturn (253)
@@ -1882,8 +1901,9 @@ mod tests {
             0x0002_0011, 0x0000_0001, // OpCapability Shader
             0x0003_000e, 0x0000_0000, 0x0000_0001, // OpMemoryModel Logical GLSL450
             0x0005_000f, 0x0000_0004, 0x0000_0005, 0x6e69_616d, 0x0000_0000,
+            0x0003_0010, 0x0000_0005, 0x0000_0007, // OpExecutionMode %5 OriginUpperLeft (16, 7)
             0x0002_0013, 0x0000_0002, // %2 = OpTypeVoid
-            0x0003_0016, 0x0000_0001, 0x0000_0002, // %1 = OpTypeFunction %2
+            0x0003_0021, 0x0000_0001, 0x0000_0002, // %1 = OpTypeFunction %2 (opcode 33)
             0x0005_0036, 0x0000_0002, 0x0000_0005, 0x0000_0000, 0x0000_0001, // %5 = OpFunction (54)
             0x0002_00f8, 0x0000_0006, // %6 = OpLabel (248)
             0x0001_00fd, // OpReturn (253)

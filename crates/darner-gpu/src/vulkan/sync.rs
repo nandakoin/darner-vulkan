@@ -233,6 +233,7 @@ pub(crate) fn submit_frame(
     buffer: vk::CommandBuffer,
     wait: vk::Semaphore,
     signal: vk::Semaphore,
+    fence: vk::Fence,
 ) -> bool {
     let wait_info = vk::SemaphoreSubmitInfo::default()
         .semaphore(wait)
@@ -253,7 +254,7 @@ pub(crate) fn submit_frame(
     // the submit points at outlives the call. The guard makes the queue
     // exclusive, as Vulkan requires.
     let _queue = runtime.submission();
-    match unsafe { runtime.device().queue_submit2(runtime.queue(family), &[submit], vk::Fence::null()) } {
+    match unsafe { runtime.device().queue_submit2(runtime.queue(family), &[submit], fence) } {
         Ok(()) => true,
         Err(e) => {
             tracing::error!(family = family.name(), "vulkan: a frame submit failed ({e})");
@@ -428,7 +429,7 @@ mod tests {
         let second = pool.begin(runtime).expect("a buffer");
         assert!(pool.end(runtime, second));
         assert!(
-            submit_frame(runtime, Family::Graphics, second, ready, done),
+            submit_frame(runtime, Family::Graphics, second, ready, done, vk::Fence::null()),
             "the frame submit must queue"
         );
 

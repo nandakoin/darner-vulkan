@@ -78,9 +78,12 @@ pub(crate) struct Present {
 /// creation from an `HWND`.
 ///
 /// `hwnd` is the window handle the title created; `hinstance` is the module
-/// handle, which may be null (the loader accepts null and uses the process's
-/// own). On Windows the surface comes from `VK_KHR_win32_surface`, which
-/// [`super::device`] already enables at instance creation.
+/// handle. A null `hinstance` is resolved here to this process's own module
+/// handle (`GetModuleHandleW(NULL)`, i.e. darner's exe): the loader tolerates
+/// null, but the validation layer reports it (`pCreateInfo->hinstance is
+/// NULL`), so a real handle is always passed. On Windows the surface comes
+/// from `VK_KHR_win32_surface`, which [`super::device`] already enables at
+/// instance creation.
 ///
 /// # Safety
 ///
@@ -96,6 +99,11 @@ pub(crate) unsafe fn create_surface(
     hinstance: isize,
 ) -> Option<vk::SurfaceKHR> {
     let loader = ash::khr::win32_surface::Instance::new(runtime.entry(), runtime.instance());
+    let hinstance = if hinstance == 0 {
+        own_module_handle()
+    } else {
+        hinstance
+    };
     let info = vk::Win32SurfaceCreateInfoKHR::default()
         .hwnd(hwnd as vk::HWND)
         .hinstance(hinstance as vk::HINSTANCE);
@@ -108,6 +116,14 @@ pub(crate) unsafe fn create_surface(
             None
         }
     }
+}
+
+/// This process's own module handle (darner.exe), for `VK_KHR_win32_surface`.
+#[cfg(windows)]
+fn own_module_handle() -> isize {
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    // SAFETY: a null module name asks for this process's own handle.
+    unsafe { GetModuleHandleW(None) }.map(|h| h.0 as isize).unwrap_or(0)
 }
 
 /// Destroys a surface made by [`create_surface`].
@@ -390,73 +406,196 @@ impl Present {
 /// The per-frame semaphores and the acquire/render/present cycle: what a
 /// present path runs every frame.
 ///
-/// Two **binary** semaphores, the shape the swapchain requires (a timeline
-/// semaphore cannot be a `VkPresentInfoKHR` wait): `available` is signalled by
-/// `vkAcquireNextImageKHR` when the image is ready to render into, and
-/// `finished` is signalled by the frame's submission when the rendering is done
-/// and the image is ready to present. One pair is enough because the port
-/// presents one image per frame and waits for the previous present before
-/// acquiring the next (decision D6) -- there is no frame overlap that would
-/// need a semaphore per image.
+/// Binary semaphores (a timeline semaphore cannot be a `VkPresentInfoKHR`
+/// wait), organised the way the swapchain requires:
+///
+/// * `available`, one per **in-flight frame slot**: signalled by
+///   `vkAcquireNextImageKHR`, waited by the submission. A slot's fence is
+///   waited (and reset) before its semaphore is signalled again, so the
+///   previous submission has provably consumed it.
+/// * `finished`, one per **swapchain image**: signalled by the submission
+///   that drew into that image, waited by its present. A single shared
+///   `finished` is re-signalled while the previous present may still be
+///   waiting on it (`semaphore ... is being signaled ... may still be in
+///   use by VkSwapchainKHR`), hence per image.
+/// * one fence per in-flight slot, signalled by the slot's submission: the
+///   retirement proof for both the slot's command buffer and its acquire
+///   semaphore. Slots cycle round-robin, so at most [`FRAME_SLOTS`]
+///   submissions are ever in flight and a slot is only reused once its
+///   fence has been waited in [`Frame::acquire`].
 pub(crate) struct Frame {
-    /// Signalled by acquire, waited by the submission.
-    available: vk::Semaphore,
-    /// Signalled by the submission, waited by present.
-    finished: vk::Semaphore,
+    /// Acquire semaphores, one per in-flight slot.
+    available: Vec<vk::Semaphore>,
+    /// Render-finished semaphores, one per swapchain image.
+    finished: Vec<vk::Semaphore>,
+    /// Retirement fences, one per in-flight slot (created signalled).
+    fences: Vec<vk::Fence>,
+    /// The slot the next acquire uses; advances at [`Frame::present`].
+    slot: usize,
+    /// The image index the last acquire handed out, awaiting present.
+    acquired: Option<u32>,
 }
 
+/// How many frames may be in flight (submitted but not yet retired) at
+/// once. Two overlaps one present with the next frame's recording; the
+/// fence wait in [`Frame::acquire`] is what makes slot reuse legal.
+const FRAME_SLOTS: usize = 2;
+
 impl Frame {
-    /// Makes the two binary semaphores a present path needs.
-    pub(crate) fn new(runtime: &Runtime) -> Option<Frame> {
+    /// Makes the slot semaphores/fences and one finished semaphore per
+    /// swapchain image (`image_count` from the [`Present`] just made).
+    pub(crate) fn new(runtime: &Runtime, image_count: usize) -> Option<Frame> {
         let device = runtime.device();
         // A plain `VkSemaphoreCreateInfo` is a binary semaphore; no timeline
         // type in the pNext.
-        let info = vk::SemaphoreCreateInfo::default();
-        // SAFETY: plain creation.
-        let available = unsafe { device.create_semaphore(&info, None) }
-            .map_err(|e| tracing::error!("vulkan: frame available semaphore failed ({e})"))
-            .ok()?;
-        // SAFETY: as above.
-        let finished = match unsafe { device.create_semaphore(&info, None) } {
-            Ok(semaphore) => semaphore,
-            Err(e) => {
-                tracing::error!("vulkan: frame finished semaphore failed ({e})");
-                // SAFETY: `available` was just made and nothing uses it.
-                unsafe { device.destroy_semaphore(available, None) };
-                return None;
+        let sem_info = vk::SemaphoreCreateInfo::default();
+        // Fences start signalled so the first wait on each slot passes
+        // without a submission having to complete first.
+        let fence_info =
+            vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED);
+        let mut available = Vec::new();
+        let mut finished = Vec::new();
+        let mut fences = Vec::new();
+        let made = (|| -> Result<(), vk::Result> {
+            for _ in 0..FRAME_SLOTS {
+                available.push(unsafe { device.create_semaphore(&sem_info, None) }?);
+                fences.push(unsafe { device.create_fence(&fence_info, None) }?);
             }
-        };
-        Some(Frame { available, finished })
+            for _ in 0..image_count.max(1) {
+                finished.push(unsafe { device.create_semaphore(&sem_info, None) }?);
+            }
+            Ok(())
+        })();
+        if let Err(e) = made {
+            tracing::error!("vulkan: frame semaphores/fences could not be made ({e})");
+            unsafe { destroy_frame_parts(runtime, &available, &finished, &fences) };
+            return None;
+        }
+        Some(Frame { available, finished, fences, slot: 0, acquired: None })
     }
 
-    /// Acquires the next image. Returns its index, or `Err` when the swapchain
-    /// is out of date (the caller rebuilds it) or acquire failed.
-    pub(crate) fn acquire(&self, runtime: &Runtime, present: &mut Present) -> Result<u32, vk::Result> {
-        present.acquire(runtime, self.available)
+    /// Resizes the per-image finished semaphores after a swapchain rebuild
+    /// changed the image count. The caller has already proved nothing is
+    /// in flight (the rebuild contract), so the old set is destroyed only
+    /// after its replacement exists; on failure the old set stays and
+    /// [`Frame::signal_semaphore`] falls back to its first entry.
+    pub(crate) fn resize_images(&mut self, runtime: &Runtime, image_count: usize) {
+        let want = image_count.max(1);
+        if self.finished.len() == want {
+            return;
+        }
+        let device = runtime.device();
+        let info = vk::SemaphoreCreateInfo::default();
+        let mut made = Vec::new();
+        for _ in 0..want {
+            match unsafe { device.create_semaphore(&info, None) } {
+                Ok(semaphore) => made.push(semaphore),
+                Err(e) => {
+                    tracing::error!("vulkan: resized finished semaphore failed ({e})");
+                    for semaphore in made {
+                        unsafe { device.destroy_semaphore(semaphore, None) };
+                    }
+                    return;
+                }
+            }
+        }
+        for semaphore in self.finished.drain(..) {
+            unsafe { device.destroy_semaphore(semaphore, None) };
+        }
+        self.finished = made;
     }
 
-    /// The semaphore the frame's submission waits on (the image is ready).
+    /// Waits the current slot's fence: its previous submission -- and
+    /// therefore everything it signalled, including this slot's acquire
+    /// semaphore -- is complete, so the semaphore may be signalled again
+    /// by [`Frame::acquire`] and the slot's command buffer retired.
+    /// Must be called once per frame before acquiring (after
+    /// [`Frame::present`] advanced to this slot); slots start signalled.
+    pub(crate) fn wait_slot_fence(&self, runtime: &Runtime) -> bool {
+        let fence = self.fences[self.slot];
+        // SAFETY: the fence is ours and signalled by our last submit (or
+        // at creation); waiting it proves that submission complete.
+        match unsafe { runtime.device().wait_for_fences(&[fence], true, u64::MAX) } {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::error!("vulkan: waiting the frame fence failed ({e})");
+                false
+            }
+        }
+    }
+
+    /// Resets the current slot's fence so this frame's submission can
+    /// signal it. Call after [`Frame::wait_slot_fence`] (and after the
+    /// command buffer was begun), right before submitting.
+    pub(crate) fn reset_slot_fence(&self, runtime: &Runtime) -> bool {
+        let fence = self.fences[self.slot];
+        // SAFETY: the fence was waited signalled above and no submission
+        // is pending on it until the caller submits this frame.
+        match unsafe { runtime.device().reset_fences(&[fence]) } {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::error!("vulkan: resetting the frame fence failed ({e})");
+                false
+            }
+        }
+    }
+
+    /// Acquires the next image on the current slot, signalling its
+    /// acquire semaphore. Call after [`Frame::wait_slot_fence`].
+    /// Returns its index, or `Err` when the swapchain is out of date (the
+    /// caller rebuilds it) or acquire failed.
+    pub(crate) fn acquire(
+        &mut self,
+        runtime: &Runtime,
+        present: &mut Present,
+    ) -> Result<u32, vk::Result> {
+        let index = present.acquire(runtime, self.available[self.slot])?;
+        self.acquired = Some(index);
+        Ok(index)
+    }
+
+    /// The semaphore the frame's submission waits on (the image is ready):
+    /// the current slot's acquire semaphore.
     pub(crate) fn wait_semaphore(&self) -> vk::Semaphore {
-        self.available
+        self.available[self.slot]
     }
 
-    /// The semaphore the frame's submission signals (the image is drawn).
-    pub(crate) fn signal_semaphore(&self) -> vk::Semaphore {
+    /// The semaphore the frame's submission signals (the image is drawn):
+    /// the finished semaphore belonging to `image_index`.
+    pub(crate) fn signal_semaphore(&self, image_index: u32) -> vk::Semaphore {
         self.finished
+            .get(image_index as usize)
+            .copied()
+            .unwrap_or(self.finished[0])
     }
 
-    /// Presents the image last acquired. The caller's submission must have
-    /// signalled [`Frame::signal_semaphore`].
+    /// The current slot's fence, signalled by this frame's submission.
+    /// The pool retires the frame's command buffer against it.
+    pub(crate) fn slot_fence(&self) -> vk::Fence {
+        self.fences[self.slot]
+    }
+
+    /// Presents the image last acquired, waiting on that image's finished
+    /// semaphore, and advances to the next in-flight slot. The slot
+    /// advances whatever the result: the submission has been queued and
+    /// will signal the slot fence, which the next reuse waits on.
     pub(crate) fn present(
-        &self,
+        &mut self,
         runtime: &Runtime,
         present: &mut Present,
         family: Family,
     ) -> Result<(), vk::Result> {
-        present.present(runtime, family, self.finished)
+        let wait = match self.acquired {
+            Some(index) => self.signal_semaphore(index),
+            None => self.finished[0],
+        };
+        let result = present.present(runtime, family, wait);
+        self.acquired = None;
+        self.slot = (self.slot + 1) % self.available.len();
+        result
     }
 
-    /// Destroys the semaphores.
+    /// Destroys the semaphores and fences.
     ///
     /// # Safety
     ///
@@ -464,9 +603,29 @@ impl Frame {
     pub(crate) unsafe fn destroy(self, runtime: &Runtime) {
         // SAFETY: the caller proved nothing is in flight.
         unsafe {
-            runtime.device().destroy_semaphore(self.available, None);
-            runtime.device().destroy_semaphore(self.finished, None);
+            destroy_frame_parts(runtime, &self.available, &self.finished, &self.fences);
         }
+    }
+}
+
+/// Destroys frame sync objects made by [`Frame::new`] (failure cleanup and
+/// [`Frame::destroy`]).
+///
+/// # Safety
+///
+/// Nothing may be waiting on, signalling or signalling-with them.
+unsafe fn destroy_frame_parts(
+    runtime: &Runtime,
+    available: &[vk::Semaphore],
+    finished: &[vk::Semaphore],
+    fences: &[vk::Fence],
+) {
+    let device = runtime.device();
+    for semaphore in available.iter().chain(finished.iter()) {
+        unsafe { device.destroy_semaphore(*semaphore, None) };
+    }
+    for fence in fences {
+        unsafe { device.destroy_fence(*fence, None) };
     }
 }
 

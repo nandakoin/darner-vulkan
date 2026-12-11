@@ -926,6 +926,7 @@ mod tests {
             0x0003_000e, 0x0000_0000, 0x0000_0001, // OpMemoryModel Logical GLSL450
             // OpEntryPoint Fragment %5 "main" â€” execution model Fragment = 4.
             0x0005_000f, 0x0000_0004, 0x0000_0005, 0x6e69_616d, 0x0000_0000,
+            0x0003_0010, 0x0000_0005, 0x0000_0007, // OpExecutionMode %5 OriginUpperLeft (16, 7)
             0x0002_0013, 0x0000_0002, // %2 = OpTypeVoid
             // %1 = OpTypeFunction %2 -- opcode 33 (0x21), the same typo as
             // `minimal_vert` above.

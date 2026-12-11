@@ -33,9 +33,14 @@ use super::device::{Family, Runtime};
 pub(crate) struct Pool {
     pool: vk::CommandPool,
     family: Family,
-    /// Buffers handed out and not yet taken back, so [`Pool::reset`] can
-    /// return them to the pool's own list rather than freeing each.
-    free: Vec<vk::CommandBuffer>,
+    /// Buffers given back for reuse, each with the fence its submission
+    /// signals (null for a buffer returned without one, e.g. never
+    /// submitted). [`Pool::begin`] waits that fence before re-beginning
+    /// the buffer, so a buffer still pending on the GPU is never
+    /// re-begun (`VkCommandBuffer is still in use`). The fence is
+    /// **borrowed** from the caller (a frame slot's fence, reused every
+    /// cycle): the pool waits it but never destroys or resets it.
+    free: Vec<(vk::CommandBuffer, vk::Fence)>,
     /// Buffers currently recording or recorded and not yet submitted. Kept so
     /// the caller can see the count in the log and the F3 panel.
     in_use: u32,
@@ -49,8 +54,16 @@ impl Pool {
         let info = vk::CommandPoolCreateInfo::default()
             .queue_family_index(runtime.family_index(family))
             // Every buffer from this pool is re-recorded each frame, so let
-            // the driver recycle its internal storage.
-            .flags(vk::CommandPoolCreateFlags::TRANSIENT);
+            // the driver recycle its internal storage. RESET_COMMAND_BUFFER
+            // lets `begin` implicitly reset a buffer in executable state
+            // (recorded+submitted once) instead of erroring with "must
+            // call vkResetCommandBuffer before vkBeginCommandBuffer
+            // again" -- safe here because `begin` waits the buffer's
+            // retirement fence before re-beginning it.
+            .flags(
+                vk::CommandPoolCreateFlags::TRANSIENT
+                    | vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER,
+            );
         // SAFETY: `info` outlives the call and the family was checked when the
         // device was made.
         let pool = match unsafe { runtime.device().create_command_pool(&info, None) } {
@@ -83,7 +96,22 @@ impl Pool {
     /// is what enforces it.
     pub(crate) fn begin(&mut self, runtime: &Runtime) -> Option<vk::CommandBuffer> {
         let buffer = match self.free.pop() {
-            Some(buffer) => buffer,
+            Some((buffer, fence)) => {
+                if fence != vk::Fence::null() {
+                    let device = runtime.device();
+                    // SAFETY: the fence was signalled by this pool's last
+                    // submission of `buffer`; waiting it proves that
+                    // submission complete, so the buffer may be begun again.
+                    // The fence is borrowed (the caller's slot fence) and
+                    // is neither destroyed nor reset here.
+                    if let Err(e) = unsafe { device.wait_for_fences(&[fence], true, u64::MAX) } {
+                        tracing::error!("vulkan: waiting a retired buffer's fence failed ({e})");
+                        self.free.push((buffer, fence));
+                        return None;
+                    }
+                }
+                buffer
+            }
             None => {
                 let info = vk::CommandBufferAllocateInfo::default()
                     .command_pool(self.pool)
@@ -102,11 +130,11 @@ impl Pool {
         let info = vk::CommandBufferBeginInfo::default()
             // One-shot: the list is recorded once and submitted once.
             .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-        // SAFETY: `buffer` is ours, not recording, and not in flight (it came
-        // from `free`, which only holds submitted-and-completed buffers).
+        // SAFETY: `buffer` is ours, not recording, and not in flight (a
+        // retired buffer's fence was waited above; a fresh one never ran).
         if let Err(e) = unsafe { runtime.device().begin_command_buffer(buffer, &info) } {
             tracing::error!("vulkan: vkBeginCommandBuffer failed ({e})");
-            self.free.push(buffer);
+            self.free.push((buffer, vk::Fence::null()));
             return None;
         }
         self.in_use += 1;
@@ -126,12 +154,24 @@ impl Pool {
         }
     }
 
-    /// Returns a buffer whose submission has completed, ready to be begun
-    /// again. The caller proves completion through the timeline value the
-    /// submission carried (`super::sync`).
+    /// Returns a buffer whose submission has completed (or that was never
+    /// submitted), ready to be begun again with no fence wait.
     pub(crate) fn give_back(&mut self, buffer: vk::CommandBuffer) {
         self.in_use = self.in_use.saturating_sub(1);
-        self.free.push(buffer);
+        self.free.push((buffer, vk::Fence::null()));
+    }
+
+    /// Returns a buffer whose submission signals `fence` when it
+    /// completes. The fence is **borrowed** (the caller's frame-slot
+    /// fence, reused every cycle and owned by the caller):
+    /// [`Pool::begin`] waits it before reusing the buffer but never
+    /// destroys or resets it, and [`Pool::reset`]/[`Pool::destroy`] simply
+    /// drop the association. This is the present path's retirement: the
+    /// submit that signals the fence is queued before this call, and the
+    /// buffer must not be begun again until that fence fires.
+    pub(crate) fn give_back_fenced(&mut self, buffer: vk::CommandBuffer, fence: vk::Fence) {
+        self.in_use = self.in_use.saturating_sub(1);
+        self.free.push((buffer, fence));
     }
 
     /// Resets the pool, which returns every buffer in it to the initial state
@@ -147,6 +187,10 @@ impl Pool {
         } {
             Ok(()) => {
                 self.in_use = 0;
+                // Drop retired buffers' borrowed-fence associations; the
+                // fences themselves belong to callers (frame slots) and
+                // are neither destroyed nor reset here.
+                self.free.clear();
                 true
             }
             Err(e) => {
@@ -177,6 +221,7 @@ impl Pool {
         // buffers are ours.
         unsafe { runtime.device().destroy_command_pool(self.pool, None) };
         self.pool = vk::CommandPool::null();
+        // Borrowed fences are dropped with the associations, not destroyed.
         self.free.clear();
         self.in_use = 0;
     }

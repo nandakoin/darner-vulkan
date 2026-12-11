@@ -110,7 +110,7 @@ impl Driver {
             unsafe { swapchain::destroy_surface(runtime, surface) };
             return None;
         };
-        let Some(frame) = Frame::new(runtime) else {
+        let Some(frame) = Frame::new(runtime, present.image_count()) else {
             tracing::error!("vulkan: the frame's semaphores could not be made");
             // SAFETY: `present` is not in use.
             unsafe { present.destroy(runtime) };
@@ -166,7 +166,7 @@ impl Driver {
     /// failed), which the caller must not treat as a shown frame.
     pub(crate) fn present_clear(&mut self, runtime: &Runtime, clear: Clear) -> Option<bool> {
         let (Some(present), Some(frame), Some(pool)) =
-            (self.present.as_mut(), self.frame.as_ref(), self.pool.as_mut())
+            (self.present.as_mut(), self.frame.as_mut(), self.pool.as_mut())
         else {
             // Only reachable if a previous rebuild failed and left the chain
             // torn down; treat as "not shown" so the caller retries.
@@ -211,7 +211,7 @@ impl Driver {
         source_extent: vk::Extent2D,
     ) -> Option<bool> {
         let (Some(present), Some(frame), Some(pool)) =
-            (self.present.as_mut(), self.frame.as_ref(), self.pool.as_mut())
+            (self.present.as_mut(), self.frame.as_mut(), self.pool.as_mut())
         else {
             return Some(false);
         };
@@ -219,6 +219,10 @@ impl Driver {
         // the swapchain for a zero-sized image is an error.
         if present.extent.width == 0 || present.extent.height == 0 {
             return Some(false);
+        }
+        // Retire the previous frame on this slot before anything reuses it.
+        if !frame.wait_slot_fence(runtime) {
+            return None;
         }
         // Acquire the next image index.
         let index = match frame.acquire(runtime, present) {
@@ -249,15 +253,20 @@ impl Driver {
             tracing::error!("vulkan: a frame's command buffer did not close");
             return None;
         }
+        if !frame.reset_slot_fence(runtime) {
+            pool.give_back(cmd);
+            return None;
+        }
         // Submit: wait for the image, signal that it is drawn.
         let queued = super::sync::submit_frame(
             runtime,
             self.family,
             cmd,
             frame.wait_semaphore(),
-            frame.signal_semaphore(),
+            frame.signal_semaphore(index),
+            frame.slot_fence(),
         );
-        pool.give_back(cmd);
+        pool.give_back_fenced(cmd, frame.slot_fence());
         if !queued {
             return None;
         }
@@ -282,7 +291,12 @@ impl Driver {
     /// reports "not shown" and this runs again, and the failure is logged, not
     /// silent.
     pub(crate) fn rebuild(&mut self, runtime: &Runtime) {
-        // Take the old swapchain out and destroy it first.
+        // Take the old swapchain out and destroy it first. Wait idle
+        // before destroying it: the failed present may still be queued
+        // on the queue, and destroying a swapchain in use is UB.
+        if let Err(e) = unsafe { runtime.device().device_wait_idle() } {
+            tracing::warn!("vulkan: device idle before swapchain rebuild failed ({e})");
+        }
         if let Some(old) = self.present.take() {
             // SAFETY: nothing is presenting to it or rendering into it; the
             // frame's submission that just finished has completed, and the
@@ -302,7 +316,11 @@ impl Driver {
         };
         match made {
             Some(present) => {
+                let count = present.image_count();
                 self.present = Some(present);
+                if let Some(frame) = self.frame.as_mut() {
+                    frame.resize_images(runtime, count);
+                }
                 tracing::debug!(
                     width = self.width,
                     height = self.height,
@@ -334,6 +352,15 @@ impl Driver {
     /// Must be called before the window is destroyed and while the device is
     /// alive.
     pub(crate) fn destroy(mut self, runtime: &Runtime) {
+        // Wait the device idle first: destroying the swapchain, the frame
+        // semaphores/fences or the pool while a submit/present is still
+        // in flight is undefined behaviour (validation: "can't be called
+        // on ... that is currently in use"), and the presents just queued
+        // are exactly that. Teardown is not a hot path, so the wait costs
+        // nothing the caller can observe.
+        if let Err(e) = unsafe { runtime.device().device_wait_idle() } {
+            tracing::warn!("vulkan: device idle before driver teardown failed ({e})");
+        }
         // SAFETY: the driver owns every handle and this consumes it, so each
         // is destroyed exactly once. The order matches the dependency: the
         // swapchain (which the frame presented into) before the semaphores
