@@ -12,7 +12,7 @@ darner-core.workspace = true
 darner-pe.workspace = true
 darner-loader.workspace = true
 darner-hle.workspace = true
-darner-shader = { workspace = true, features = ["host"] }
+darner-shader = { workspace = true, features = ["host", "vulkan"] }
 darner-game.workspace = true
 # Only for the diagnostics build's counting allocator (`main.rs` `HEAP`).
 darner-gpu.workspace = true
@@ -56,6 +56,10 @@ tracy = ["darner-tracy/tracy"]
 # NVIDIA's Aftermath on Windows (`darner-gpu` `aftermath.rs`, `DARNER_AFTERMATH`): built only
 # when asked for (`--features aftermath`).
 aftermath = ["darner-hle/aftermath"]
+# Vulkan host back end (`darner-gpu` `vulkan` feature): D3D12.X command streams
+# run on host Vulkan instead of host D3D12. Chosen at run time by
+# `DARNER_BACKEND=vulkan`.
+vulkan = ["darner-gpu/vulkan", "darner-shader/vulkan"]
 
 [lints]
 workspace = true

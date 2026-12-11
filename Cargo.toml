@@ -35,6 +35,11 @@ windows = "0.62.2"
 windows-core = "0.62.2"
 blake3 = "1.8.7"
 memchr = "2.8.3"
+# Vulkan bindings for the Vulkan host back end (`crate::vulkan`), MIT OR Apache-2.0.
+# `loaded` resolves vkGetInstanceProcAddr through the Vulkan loader at run
+# time, so no Vulkan SDK is needed to build or run; `ash` also carries its own
+# vk.xml, so nothing is generated against SDK headers.
+ash = { version = "0.38.0", default-features = false, features = ["loaded", "std"] }
 # x86-64 instruction decoding, for the loader's search of title code (MIT).
 iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "instr_info"] }
 # SIMD-accelerated pure-Rust zlib/deflate (Zlib license, runtime AVX2/SSE4.2 dispatch).
