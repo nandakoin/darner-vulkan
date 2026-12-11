@@ -423,7 +423,25 @@ fn make_set(
     set_flags: &[vk::DescriptorSetLayoutCreateFlags],
 ) -> Option<vk::DescriptorSetLayout> {
     let mut flags = vk::DescriptorSetLayoutBindingFlagsCreateInfo::default();
-    let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(bindings);
+    // Choke point: a binding declared with stageFlags 0 creates fine but
+    // every shader stage using it fails pipeline creation (the purple
+    // rerun's "[Set 2, Binding 0] ... stageFlags was
+    // VkShaderStageFlags(0)"). The port's descriptors serve every stage
+    // it binds, so an unset mask means all stages — patched here, once,
+    // instead of at every builder site.
+    let patched: Vec<vk::DescriptorSetLayoutBinding> = bindings
+        .iter()
+        .map(|b| {
+            if b.stage_flags == vk::ShaderStageFlags::empty() {
+                let mut b = *b;
+                b.stage_flags = stage_flags();
+                b
+            } else {
+                *b
+            }
+        })
+        .collect();
+    let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&patched);
     let info = if binding_flags.len() == bindings.len() && !bindings.is_empty() {
         flags = flags.binding_flags(binding_flags);
         info.push_next(&mut flags)

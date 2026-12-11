@@ -1138,10 +1138,12 @@ fn current_present_format(_runtime: &Runtime) -> vk::Format {
 /// same `pipeline::create` the solid pair uses, with no vertex input:
 /// the translated loading shaders read their data through heap
 /// descriptors, not vertex attributes, so the first picture needs none.
-/// Descriptor sets the shaders declare are the next rung's problem; the
-/// empty layout here is the honest declaration that they are not yet
-/// satisfied, and a shader that declares sets the layout lacks is
-/// refused by `pipeline::create`'s own check, loudly.
+/// The layout is derived (interim, until DS2's `pso.rs` owns it) from
+/// what the two stages declare: root CBV/SRV/UAV slots, immediate
+/// samplers, user-data push size. Typed texture UAVs are not yet
+/// derived (empty list), so a shader storing to one is refused by
+/// `pipeline::create`'s own check, loudly. Binding descriptor sets and
+/// vertex buffers at draw time is the next rung after creation.
 struct GuestPipe {
     pipeline: super::pipeline::Graphics,
     layout: super::descriptor::Layout,
@@ -1156,21 +1158,32 @@ static GUEST_PIPES: LazyLock<Mutex<std::collections::HashMap<String, GuestPipe>>
 /// `unsafe` transmutation (the previous draft's `*mut` cast â€” removed).
 /// The pipeline is never destroyed until process exit.
 fn guest_pipeline(runtime: &Runtime, key: &str) -> Option<vk::Pipeline> {
+    let format = current_present_format(runtime);
+    // Cache key includes the format: the present format is re-read every
+    // frame, and a format-changing rebuild must not serve a pipeline
+    // made for the old format.
+    let cache_key = format!("{key}|{}", format.as_raw());
     {
         let held = GUEST_PIPES.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(pipe) = held.get(key) {
+        if let Some(pipe) = held.get(&cache_key) {
             return Some(pipe.pipeline.pipeline());
         }
     }
-    let stages = shader_host_words(runtime, key)?;
-    let format = current_present_format(runtime);
-    let Some(mut layout) = super::descriptor::Layout::new(runtime, &[], &[], &[], &[], 0, 0)
-    else {
+    let (vs_words, ps_words, inputs) = shader_host_words(runtime, key)?;
+    let Some(mut layout) = super::descriptor::Layout::new(
+        runtime,
+        &inputs.root_cbvs,
+        &inputs.root_srvs,
+        &inputs.root_uavs,
+        &[],
+        inputs.samplers,
+        inputs.constants,
+    ) else {
         // Named, never silent: a refusal the log cannot cite is a bug
         // report nobody can act on (the purple run's gap).
         tracing::error!(
             pipeline = %key,
-            "vulkan: replay: the guest pipeline's (empty) layout could not be made; \
+            "vulkan: replay: the guest pipeline's layout could not be made; \
              refusing this pipeline until it can"
         );
         return None;
@@ -1179,12 +1192,12 @@ fn guest_pipeline(runtime: &Runtime, key: &str) -> Option<vk::Pipeline> {
         stages: [
             super::pipeline::Stage {
                 stage: vk::ShaderStageFlags::VERTEX,
-                words: &stages.0,
+                words: &vs_words,
                 entry: "main",
             },
             super::pipeline::Stage {
                 stage: vk::ShaderStageFlags::FRAGMENT,
-                words: &stages.1,
+                words: &ps_words,
                 entry: "main",
             },
         ],
@@ -1210,15 +1223,36 @@ fn guest_pipeline(runtime: &Runtime, key: &str) -> Option<vk::Pipeline> {
     };
     let mut held = GUEST_PIPES.lock().unwrap_or_else(|e| e.into_inner());
     let pipe = held
-        .entry(key.to_string())
+        .entry(cache_key)
         .or_insert(GuestPipe { pipeline, layout });
     Some(pipe.pipeline.pipeline())
 }
 
-/// The translated SPIR-V words for a VS+PS pipeline key: `(vertex, fragment)`.
-/// `None` when either shader refuses (the reason is logged once per hash by
-/// the capability check below), or the key is not two graphics stages.
-fn shader_host_words(runtime: &Runtime, key: &str) -> Option<(Vec<u32>, Vec<u32>)> {
+/// What the two stages declare that a pipeline layout must cover,
+/// derived from their translations (interim derivation until DS2's
+/// `vulkan/pso.rs` owns layout construction).
+#[derive(Debug, Default)]
+struct GuestLayoutInputs {
+    /// Root CBV parameter indices, unioned over both stages.
+    root_cbvs: Vec<u8>,
+    /// Root SRV parameter indices, unioned over both stages.
+    root_srvs: Vec<u8>,
+    /// Root buffer-UAV parameter indices, unioned over both stages.
+    root_uavs: Vec<u8>,
+    /// Immediate (static) sampler count, the larger stage's.
+    samplers: u32,
+    /// User-data push-constant size in bytes, the larger stage's.
+    constants: u32,
+}
+
+/// The translated SPIR-V words for a VS+PS pipeline key: `(vertex,
+/// fragment, layout inputs)`. `None` when either shader refuses (the
+/// reason is logged by the lookup/capability checks), or the key is
+/// not two graphics stages.
+fn shader_host_words(
+    runtime: &Runtime,
+    key: &str,
+) -> Option<(Vec<u32>, Vec<u32>, GuestLayoutInputs)> {
     let Some((vs_hash, ps_hash)) = parse_vs_ps(key) else {
         tracing::error!(
             pipeline = %key,
@@ -1244,7 +1278,25 @@ fn shader_host_words(runtime: &Runtime, key: &str) -> Option<(Vec<u32>, Vec<u32>
             return None;
         }
     }
-    Some((vs, ps))
+    // Layout inputs from the translations just looked up (the words
+    // lookup above already logged any refusal, so a failure here is
+    // unreachable in practice; refuse closed anyway).
+    let mut inputs = GuestLayoutInputs::default();
+    for (hash, stage) in [(&vs_hash, "vertex"), (&ps_hash, "pixel")] {
+        let Ok(t) = crate::pipeline::translated_with_reason(hash, stage) else {
+            return None;
+        };
+        inputs.root_cbvs.extend(&t.host.root_cbvs);
+        inputs.root_srvs.extend(&t.host.root_srvs);
+        inputs.root_uavs.extend(&t.host.root_uavs);
+        inputs.samplers = inputs.samplers.max(t.host.samplers.len() as u32);
+        inputs.constants = inputs.constants.max(t.host.user_data_dwords() * 4);
+    }
+    for list in [&mut inputs.root_cbvs, &mut inputs.root_srvs, &mut inputs.root_uavs] {
+        list.sort_unstable();
+        list.dedup();
+    }
+    Some((vs, ps, inputs))
 }
 
 /// Scans a module's `OpCapability` operands (opcode 17, operand 1) and
