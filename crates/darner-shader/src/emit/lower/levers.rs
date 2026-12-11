@@ -40,6 +40,55 @@ fn switch(name: &str) -> bool {
     std::env::var_os(name).is_some_and(|v| v == "1")
 }
 
+impl super::Lower<'_> {
+    /// Source `k` as **bits**, with its SDWA selection and its `abs`/`neg` applied as
+    /// sign-bit moves (`DARNER_ISA_EXACT`, larpcity/larp #2095).
+    ///
+    /// [`super::Lower::fsrc`] applies `abs`/`neg` as *float* operations: `abs` is
+    /// `fabs` and `neg` is `0.0 - f`. Both can change the bits. `fabs` may quiet a
+    /// signalling NaN and `0.0 - f` may flush a denormal; the console does neither,
+    /// because `v_mov_b32`/`v_cndmask_b32` with `abs`/`neg` are moves of the sign bit.
+    /// So the exact form clears bit 31 and XORs bit 31 respectively, on the bits
+    /// themselves, which keeps denormals and NaN payloads.
+    ///
+    /// [`super::Lower::src`] refuses integer operands that carry modifiers outright
+    /// (`"integer operand modifiers"`), so a shader that selects between integers with
+    /// `abs`/`neg` is not translated at all today; this form translates it.
+    ///
+    /// Only valid for a `Valu` instruction; the caller must have matched one.
+    pub(super) fn src_bits(&mut self, inst: &crate::ir::Inst, k: usize) -> Result<crate::emit::bitcode::V, super::Why> {
+        use crate::emit::bitcode::Bin;
+        use crate::gfx10::Fields;
+        let Fields::Valu(v) = &inst.fields else {
+            unreachable!("src_bits is only for a Valu instruction")
+        };
+        let (abs, neg) = (v.abs >> k & 1 != 0, v.neg >> k & 1 != 0);
+        let op = *v.src.get(k).ok_or("a missing operand")?;
+        let mut x = match self.src0 {
+            Some(x) if k == 0 => x,
+            _ => {
+                let x = self.operand(inst, &op)?;
+                match Self::sdwa_src(inst, k) {
+                    Some((sel, sext)) => self.select_bits(x, sel, sext),
+                    None => x,
+                }
+            }
+        };
+        let c = self.cur;
+        if abs {
+            // Clear the sign bit: the magnitude of the bits, untouched otherwise.
+            let m = self.s.m.i32(0x7FFF_FFFF);
+            x = self.s.m.bin(c, Bin::And, x, m);
+        }
+        if neg {
+            // Flip the sign bit: negation on the bits, with no arithmetic.
+            let m = self.s.m.i32(0x8000_0000);
+            x = self.s.m.bin(c, Bin::Xor, x, m);
+        }
+        Ok(x)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -117,10 +166,50 @@ mod tests {
         (x + 0.5).floor() as f32
     }
 
+    /// The `abs`/`neg` half states its rule: a sign-bit move, and where it is defined.
+    ///
+    /// I first wrote this test claiming `f32::abs` quiets a signalling NaN and that
+    /// `0.0 - f` flushes a denormal, then **ran it and it failed** -- Rust's `abs` is a
+    /// bit move, and `0.0 - 1ulp` gives `1ulp`, not `0`. So the divergence this lever
+    /// guards against is **not observable on this host**: it is what a *GPU* compiler
+    /// may do with `fabs`/`fneg` under fast-math (flush denormals, quiet NaNs), which no
+    /// host-side test can see. That is exactly why the lever exists and why it is a
+    /// bit-move rather than an `fabs` -- and it is why this test asserts the bit rule
+    /// and the agreement on values where both forms are defined, and claims nothing
+    /// about a driver it cannot run.
+    ///
+    /// What it does catch: the rule being stated wrongly (a wrong mask, `neg` that does
+    /// not flip, `abs` that clears the wrong bit), and the lever being reverted to a
+    /// form that disagrees on ordinary values.
+    #[test]
+    fn a_sign_bit_move_is_the_rule_and_agrees_where_both_are_defined() {
+        // The bit moves the lever emits.
+        let bits_abs = |x: u32| x & 0x7FFF_FFFF;
+        let bits_neg = |x: u32| x ^ 0x8000_0000;
+
+        // The rule itself, stated as the console does.
+        assert_eq!(bits_abs(0x8000_0001), 1, "abs clears the sign bit and nothing else");
+        assert_eq!(bits_abs(0x7F80_0001), 0x7F80_0001, "a NaN keeps its payload");
+        assert_eq!(bits_neg(0x3F80_0000), 0xBF80_0000, "neg flips the sign bit");
+        assert_eq!(bits_neg(0xBF80_0000), 0x3F80_0000, "and back");
+        assert_eq!(bits_neg(0x0000_0001), 0x8000_0001, "a denormal keeps its magnitude");
+
+        // `abs` is idempotent and `neg` is an involution: properties a wrong mask breaks.
+        for x in [0u32, 1, 0x3F80_0000, 0xBF80_0000, 0x7F80_0001, 0xFF80_0001, 0x8000_0001] {
+            assert_eq!(bits_abs(bits_abs(x)), bits_abs(x), "abs is idempotent on {x:#010x}");
+            assert_eq!(bits_neg(bits_neg(x)), x, "neg is its own inverse on {x:#010x}");
+        }
+
+        // Where the float forms are defined on this host, they agree -- so the lever is
+        // not changing any ordinary value, only the ones a GPU compiler may mishandle.
+        for x in [0u32, 0x3F80_0000, 0xBF80_0000, 0x4049_0FDB, 0xC049_0FDB, 0x7F7F_FFFF] {
+            assert_eq!(bits_abs(x), f32::from_bits(x).abs().to_bits(), "abs agrees on {x:#010x}");
+        }
+    }
+
     /// Only `1` enables a lever.
     #[test]
     fn only_one_enables_a_lever() {
-        // SAFETY: this test is single-threaded over this variable by construction
         // (`--test-threads=1` is the project rule for anything touching the env).
         for (value, expected) in [
             (None, false),

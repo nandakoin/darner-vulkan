@@ -9867,6 +9867,14 @@ impl<'a> Lower<'a> {
                 int(self, r)
             }
             "v_mov_b32" => {
+                if (v.abs != 0 || v.neg != 0) && !v.clamp && v.omod == 0 && levers::isa_exact() {
+                    // A move of the sign bit, on the bits: `fabs` may quiet a signalling
+                    // NaN and `0.0 - f` may flush a denormal, neither of which the
+                    // console's `v_mov_b32` does (`DARNER_ISA_EXACT`). `clamp` and `omod`
+                    // stay on the float path below because they really are float work.
+                    let a = self.src_bits(inst, 0)?;
+                    return int(self, a);
+                }
                 if v.abs != 0 || v.neg != 0 || v.clamp || v.omod != 0 {
                     let a = f(self, 0)?;
                     return float(self, a);
@@ -10505,6 +10513,14 @@ impl<'a> Lower<'a> {
                     }
                     None => return Err(UNTRACKED),
                 };
+                if (v.abs != 0 || v.neg != 0) && levers::isa_exact() {
+                    // Sign-bit moves on the bits the select passes through: `fabs` may
+                    // quiet a signalling NaN and `0.0 - f` may flush a denormal, neither
+                    // of which the console's `v_cndmask_b32` does (`DARNER_ISA_EXACT`).
+                    let (a, bb) = (self.src_bits(inst, 0)?, self.src_bits(inst, 1)?);
+                    let r = self.s.m.select(c, cond, bb, a);
+                    return int(self, r);
+                }
                 if v.abs != 0 || v.neg != 0 {
                     let (a, bb) = (f(self, 0)?, f(self, 1)?);
                     let r = self.s.m.select(c, cond, bb, a);
