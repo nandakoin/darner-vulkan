@@ -3436,6 +3436,8 @@ pub(crate) extern "system" fn custom_heap_properties(
 }
 
 extern "system" fn gpu_address(this: This) -> u64 {
+    #[cfg(feature = "vulkan")]
+    crate::vulkan::coverage::did("GetGPUVirtualAddress");
     let r = resource(this);
     // (An object at a loaded handle answers with the handle: no title code
     // left standing asks a loaded texture's object for it, and one not found
