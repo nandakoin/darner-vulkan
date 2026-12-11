@@ -337,9 +337,25 @@ fn kind_index(kind: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::MutexGuard;
+
+    /// Every test here touches the global `STREAMS`, `HISTOGRAM` or
+    /// `FRAME_COUNTS` statics, and the harness runs tests on parallel
+    /// threads. Two stateful tests recording at the same time interleave
+    /// into each other's `take_stream()` drains: measured at `d1335b3`
+    /// (Qwen4 evidence/12), `per_list_streams_are_separate` failed with
+    /// len 2 vs 1 when another test's `record()` landed between its two
+    /// drains, and passed in isolation. One mutex serialises the module;
+    /// the tests are microseconds each, so this costs nothing.
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn lock() -> MutexGuard<'static, ()> {
+        TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     #[test]
     fn record_clear_rtv_bumps_histogram() {
+        let _lock = lock();
         reset_histogram();
         record(1, Record::ClearRtv { handle: 42, colour: [0.1, 0.2, 0.3, 1.0] });
         record(1, Record::ClearRtv { handle: 43, colour: [0.0, 0.0, 0.0, 0.0] });
@@ -350,6 +366,7 @@ mod tests {
 
     #[test]
     fn record_draw_and_dispatch() {
+        let _lock = lock();
         reset_histogram();
         record(1, Record::Draw { vertices: 3, instances: 1, start_vertex: 0, start_instance: 0 });
         record(1, Record::DrawIndexed { indices: 6, instances: 1, start_index: 0, vertex_offset: 0, start_instance: 0 });
@@ -363,6 +380,7 @@ mod tests {
 
     #[test]
     fn take_stream_drains() {
+        let _lock = lock();
         let _ = take_stream();
         record(1, Record::Barrier);
         record(1, Record::Barrier);
@@ -374,6 +392,7 @@ mod tests {
 
     #[test]
     fn other_kinds_are_counted() {
+        let _lock = lock();
         reset_histogram();
         record(1, Record::Other("SetBlendFactor"));
         record(1, Record::Other("SetBlendFactor"));
@@ -391,6 +410,7 @@ mod tests {
     /// must be able to tell apart from "never set".
     #[test]
     fn state_setting_payloads_are_recorded() {
+        let _lock = lock();
         let _ = take_stream();
         record(
             1,
@@ -462,6 +482,7 @@ mod tests {
 
     #[test]
     fn frame_counts_track_pipelines() {
+        let _lock = lock();
         let _ = take_stream();
         record(1, Record::SetPipeline { shaders: vec![("vs", "abc12345".into()), ("ps", "def67890".into())] });
         record(1, Record::Draw { vertices: 3, instances: 1, start_vertex: 0, start_instance: 0 });
@@ -485,6 +506,7 @@ mod tests {
 
     #[test]
     fn per_list_streams_are_separate() {
+        let _lock = lock();
         let _ = take_stream();
         record(1, Record::Barrier);
         record(2, Record::Draw { vertices: 3, instances: 1, start_vertex: 0, start_instance: 0 });
