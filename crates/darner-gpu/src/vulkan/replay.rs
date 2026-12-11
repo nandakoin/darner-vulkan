@@ -923,7 +923,8 @@ fn guest_buffer(runtime: &Runtime, addr: u64, size: u32) -> Option<vk::Buffer> {
             .usage(
                 vk::BufferUsageFlags::VERTEX_BUFFER
                     | vk::BufferUsageFlags::INDEX_BUFFER
-                    | vk::BufferUsageFlags::TRANSFER_DST,
+                    | vk::BufferUsageFlags::TRANSFER_DST
+                    | vk::BufferUsageFlags::STORAGE_BUFFER,
             );
         // SAFETY: plain creation; requirements queried before binding.
         let buffer = unsafe { device.create_buffer(&info, None) }.ok()?;
@@ -974,7 +975,10 @@ fn rect_scratch_buffer(runtime: &Runtime, bytes: &[u8]) -> Option<vk::Buffer> {
         _ => {
             let info = vk::BufferCreateInfo::default()
                 .size(bytes.len() as u64)
-                .usage(vk::BufferUsageFlags::VERTEX_BUFFER);
+                .usage(
+                    vk::BufferUsageFlags::VERTEX_BUFFER
+                        | vk::BufferUsageFlags::STORAGE_BUFFER,
+                );
             // SAFETY: plain creation.
             let buffer = unsafe { device.create_buffer(&info, None) }.ok()?;
             let req = unsafe { device.get_buffer_memory_requirements(buffer) };
