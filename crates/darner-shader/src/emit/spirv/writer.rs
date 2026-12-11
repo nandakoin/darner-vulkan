@@ -937,9 +937,44 @@ pub(crate) fn write(
             .map(|&(_, id)| id)
             .unwrap_or(0)
     };
-    // Module-space predecessors, from the terminators themselves.
+    // The blocks reached from the entry, as `bitcode::opt::reached` computes
+    // them for the DXIL writer: block 0 and everything a terminator chain
+    // from it targets. `prune()` makes edge blocks unreachable when it folds
+    // a constant branch and drops their phi pairs; the DXIL side then does
+    // not write those blocks at all. This sink must agree -- counting an
+    // unreachable block's terminator as a predecessor (or emitting its
+    // branch) invents a phantom predecessor no phi pair covers.
+    let mut reached: Vec<bool> = vec![false; module.blocks.len()];
+    if !module.blocks.is_empty() {
+        let mut stack = vec![0usize];
+        reached[0] = true;
+        while let Some(b) = stack.pop() {
+            match &module.blocks[b].term {
+                Some(Term::Br(t)) => {
+                    if !reached[*t] {
+                        reached[*t] = true;
+                        stack.push(*t);
+                    }
+                }
+                Some(Term::CondBr(_, t, f)) => {
+                    for &s in [*t, *f].iter() {
+                        if !reached[s] {
+                            reached[s] = true;
+                            stack.push(s);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    // Module-space predecessors, from the terminators themselves, over
+    // reached blocks only (see above).
     let mut mod_preds: Vec<Vec<usize>> = vec![Vec::new(); module.blocks.len()];
     for (bi, block) in module.blocks.iter().enumerate() {
+        if !reached[bi] {
+            continue;
+        }
         match &block.term {
             Some(Term::Br(t)) => mod_preds[*t].push(bi),
             Some(Term::CondBr(_, t, f)) => {
@@ -2946,6 +2981,19 @@ pub(crate) fn write(
                 "a conditional branch with no merge block (both arms exit the function)",
             ));
         }
+        // The mirror: a merge instruction with an *unconditional* branch --
+        // `prune()` folded the header's conditional to `Br`, leaving the
+        // structurer's claim pointing at a merge no selection reaches, and
+        // `OpSelectionMerge` before `OpBranch` is INVALID SPIR-V. Refuse by
+        // name (corpus: 87 Ps).
+        if node.merge.is_some()
+            && node.continue_at.is_none()
+            && matches!(block.term, Some(Term::Br(_) | Term::Ret))
+        {
+            return Err(Unwritable::Unsupported(
+                "a selection merge whose header branch is unconditional",
+            ));
+        }
         match block.term.expect("unterminated block") {
             Term::Ret => w.inst(op::RETURN, &[]),
             Term::Br(t) => w.inst(op::BRANCH, &[branch_target(mb, t, &join_ids)]),
@@ -3095,8 +3143,12 @@ pub(crate) fn write(
     // attribution: multi-pred lowering blocks) still need an `OpLabel` and
     // their body emitted, because a `Term::Br`/`CondBr` in a structured
     // block may target them. They land after the structured loop, as before.
+    // Unreachable blocks are the exception: `prune()` emptied their phi pairs
+    // precisely because no reachable block branches to them, and emitting
+    // their outgoing branch would re-create the phantom predecessor (the
+    // DXIL writer does not write them; see `reached` above).
     for b in 0..module.blocks.len() {
-        if emitted.contains(&b) {
+        if emitted.contains(&b) || !reached[b] {
             continue;
         }
         let block = &module.blocks[b];
@@ -6804,6 +6856,20 @@ mod tests {
         let text = format!("{err:?}");
         assert!(
             text.contains("a phi missing an incoming entry"),
+            "refusal names its cause, got: {text}"
+        );
+    }
+
+    /// A structurer-claimed merge whose header the lowering made
+    /// unconditional refuses by name instead of emitting `OpSelectionMerge`
+    /// before `OpBranch` (INVALID SPIR-V; corpus: 113 modules).
+    #[test]
+    fn a_folded_selection_refuses_by_name() {
+        let err = super::super::folded_selection_compute()
+            .expect_err("a folded selection must not write");
+        let text = format!("{err:?}");
+        assert!(
+            text.contains("a selection merge whose header branch is unconditional"),
             "refusal names its cause, got: {text}"
         );
     }

@@ -2679,11 +2679,14 @@ pub(crate) fn compare_predicate_compute(pred: u8) -> Result<Vec<u8>, writer::Unw
 }
 
 /// A module whose merge block has a phi with one incoming entry but two
-/// module-space predecessors (a branch from the second pred never got a
-/// phi incoming). The writer's integrity gate must refuse by name
-/// instead of emitting an OpPhi with fewer pairs than predecessors
-/// (corpus: 44 Ps modules emitted INVALID SPIR-V this way, masked for
-/// months behind the missing `pred::UNE` compare mapping).
+/// *reachable* module-space predecessors (the `arm` branch never got a phi
+/// incoming). The writer's integrity gate must refuse by name instead of
+/// emitting an OpPhi with fewer pairs than predecessors (corpus: 44 Ps
+/// modules emitted INVALID SPIR-V this way, masked for months behind the
+/// missing `pred::UNE` compare mapping). An *unreachable* pred is not a
+/// refusal: `prune()` drops its pair because no reachable block branches to
+/// it, and the writer mirrors that reachability (see `reached` in the
+/// writer) -- the arm here is therefore made reachable on purpose.
 pub(crate) fn phi_missing_pred_compute() -> Result<Vec<u8>, writer::Unwritable> {
     use crate::emit::bitcode::{Module, Term};
     use crate::emit::spirv::writer::{write, Stage};
@@ -2694,10 +2697,12 @@ pub(crate) fn phi_missing_pred_compute() -> Result<Vec<u8>, writer::Unwritable> 
     let arm = m.new_block();
     let merge = m.new_block();
     let zero = m.i32(0);
+    let flag = m.bool(true);
     let phi = m.phi(merge, m.type_of(zero));
-    // Only `entry` is named; `arm` branches to the merge unaccounted.
+    // Only `entry` is named; `arm` branches to the merge unaccounted, and is
+    // reachable (entry's conditional targets it), so the gate must refuse.
     m.set_phi(phi, vec![(zero, entry)]);
-    m.terminate(entry, Term::Br(merge));
+    m.terminate(entry, Term::CondBr(flag, arm, merge));
     m.terminate(arm, Term::Br(merge));
     m.terminate(merge, Term::Ret);
 
@@ -2722,6 +2727,60 @@ pub(crate) fn phi_missing_pred_compute() -> Result<Vec<u8>, writer::Unwritable> 
             Block {
                 offset: 8,
                 preds: Vec::new(),
+                phis: Vec::new(),
+                insts: Vec::new(),
+                exit: Exit::End,
+            },
+        ],
+        inputs: Vec::new(),
+    };
+    let flow = structure::structure(&program);
+    write(&m.view(), &flow, Stage::Compute { threads: [1, 1, 1] }, &[], &[], 0)
+}
+
+/// The folded-selection shape: the program is a plain selection whose header
+/// claims a merge, but the module header now branches unconditionally
+/// (`prune()` folded its conditional). Writing `OpSelectionMerge` before
+/// `OpBranch` is INVALID SPIR-V; the writer must refuse by name instead
+/// (corpus: 113 modules, 89 Ps + 24 Cs, reached once the phi gate stopped
+/// refusing them earlier).
+pub(crate) fn folded_selection_compute() -> Result<Vec<u8>, writer::Unwritable> {
+    use crate::emit::bitcode::{Module, Term};
+    use crate::emit::spirv::writer::{write, Stage};
+    use crate::ir::{Block, Exit, Program};
+
+    let mut m = Module::default();
+    let entry = m.new_block();
+    let arm = m.new_block();
+    let merge = m.new_block();
+    // Program space says "selection": entry branches to arm and merge,
+    // both arms join at merge. Module space (post-prune) says entry jumps
+    // straight to merge; the arm block still exists and joins too.
+    m.terminate(entry, Term::Br(merge));
+    m.terminate(arm, Term::Br(merge));
+    m.terminate(merge, Term::Ret);
+
+    let program = Program {
+        wave64: false,
+        vgprs: 4,
+        blocks: vec![
+            Block {
+                offset: 0,
+                preds: Vec::new(),
+                phis: Vec::new(),
+                insts: Vec::new(),
+                exit: Exit::Branch { taken: 1, not_taken: 2 },
+            },
+            Block {
+                offset: 4,
+                preds: vec![0],
+                phis: Vec::new(),
+                insts: Vec::new(),
+                exit: Exit::Jump(2),
+            },
+            Block {
+                offset: 8,
+                preds: vec![0, 1],
                 phis: Vec::new(),
                 insts: Vec::new(),
                 exit: Exit::End,
