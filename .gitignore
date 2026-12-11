@@ -6,3 +6,6 @@ target-p2/
 # Per-user local config: a copy of darner.example.toml pointed at your own
 # game, cache and data folders. Never commit real paths.
 darner.toml
+
+# Local benchmark notes and port references. Kept on disk only.
+docs/
