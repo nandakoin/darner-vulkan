@@ -247,7 +247,26 @@ pub(crate) fn heap_kinds(
         let Some(props0) = props.first().and_then(|&p| const_int(view, p)) else {
             continue;
         };
-        kinds.insert(*h, (props0 as u32) & 0x1F);
+        let kind = (props0 as u32) & 0x1F;
+        // A **buffer** kind (10/11) that wraps a `createHandleFromBinding` is a
+        // root buffer, not a heap handle: pass 2b already resolved its id to
+        // the root variable, so recording it here would make the writer
+        // decorate that variable `NonUniform` (illegal) and declare a buffer
+        // heap the shader never uses. Only buffer kinds wrapping a
+        // `createHandleFromHeap` are heap handles. Image/sampler kinds keep
+        // the historical behaviour (recorded either way).
+        if kind == KIND_TYPED_BUFFER || kind == KIND_RAW_BUFFER {
+            let Some(wrapped) = view.insts.get(*h as usize) else {
+                continue;
+            };
+            let Op::Call(wf, _) = &wrapped.op else {
+                continue;
+            };
+            if short_name(call_name(view, *wf)) != "createHandleFromHeap" {
+                continue;
+            }
+        }
+        kinds.insert(*h, kind);
     }
     kinds
 }

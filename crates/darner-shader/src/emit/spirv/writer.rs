@@ -220,6 +220,12 @@ mod op {
     pub const BITWISE_AND: u32 = 199;
     pub const BITWISE_OR: u32 = 197;
     pub const BITWISE_XOR: u32 = 198;
+    /// `OpLogicalOr`/`OpLogicalAnd` (assembler-derived): the bool forms of
+    /// `Bin::Or`/`Bin::And`. There is no `OpLogicalXor` in core SPIR-V --
+    /// bool-xor is `OpLogicalNotEqual` (165), spelled out in `bin_opcode`.
+    pub const LOGICAL_OR: u32 = 166;
+    pub const LOGICAL_AND: u32 = 167;
+    pub const LOGICAL_NOT_EQUAL: u32 = 165;
     pub const F_ADD: u32 = 129;
     pub const F_SUB: u32 = 131;
     pub const F_MUL: u32 = 133;
@@ -277,6 +283,7 @@ const MODEL_GL_COMPUTE: u32 = 5;
 const MODEL_GL_FRAGMENT: u32 = 4;
 const MODEL_GL_VERTEX: u32 = 0;
 const MODE_LOCAL_SIZE: u32 = 17;
+const MODE_ORIGIN_UPPER_LEFT: u32 = 7;
 
 // Capabilities.
 const CAP_SHADER: u32 = 1;
@@ -403,11 +410,11 @@ const BUILTIN_WORKGROUP_ID: u32 = 26;
 const BUILTIN_LOCAL_INVOCATION_ID: u32 = 27;
 
 /// The descriptor set that holds the bindless heaps (`descriptor.rs`'s
-/// `SET_HEAPS`), and the bindings inside it: the sampled-image heap
-/// (`HEAP_IMAGES` = 2) and the sampler heap (`HEAP_SAMPLERS` = 1). The buffer
-/// heap is binding 0 and the storage-image heap binding 3; this writer reads
-/// the image and sampler heaps.
+/// `SET_HEAPS`), and the bindings inside it: the buffer heap (`HEAP_VIEWS` = 0,
+/// `STORAGE_BUFFER`), the sampler heap (`HEAP_SAMPLERS` = 1) and the
+/// sampled-image heap (`HEAP_IMAGES` = 2). The storage-image heap is binding 3.
 const SET_HEAPS: u32 = 2;
+const HEAP_VIEWS: u32 = 0;
 const HEAP_IMAGES: u32 = 2;
 const HEAP_SAMPLERS: u32 = 1;
 
@@ -624,6 +631,15 @@ pub(crate) fn write(
     // Whether any heap sample is a depth comparison. If so the heap's image type
     // must be a depth image (`OpImageSampleDref*` accepts only a depth image).
     let depth_heap = super::intrinsics::samples_depth(module);
+    // Whether any `createHandleFromHeap` names a **buffer** kind (10 typed /
+    // 11 raw). Such a shader needs the buffer heap declared (set 2 binding
+    // `HEAP_VIEWS`), the i32 scaffolding, and the descriptor-indexing
+    // capabilities -- none of which the image-heap tests cover alone, so a
+    // buffer-only shader would otherwise reference an undefined id.
+    let has_buffer_heap = heap_kinds.values().any(|&kind| {
+        kind == super::intrinsics::KIND_TYPED_BUFFER
+            || kind == super::intrinsics::KIND_RAW_BUFFER
+    });
     // ---- pass 2b: the resource variables the handles name -----------------
     //
     // A `createHandleFromBinding` result is not a value: it is the memory the
@@ -960,7 +976,7 @@ pub(crate) fn write(
     // `RuntimeDescriptorArray` (a Vulkan 1.2 / `VK_EXT_descriptor_indexing`
     // capability). Declared only when the shader samples through the heap. The
     // capability requires the extension to be named (SPV_EXT_descriptor_indexing).
-    if !image_dims.is_empty() {
+    if !image_dims.is_empty() || has_buffer_heap {
         w.inst(op::CAPABILITY, &[CAP_RUNTIME_DESCRIPTOR_ARRAY]);
     }
     // A descriptor-heap access chain is decorated `NonUniform` (see the
@@ -968,7 +984,10 @@ pub(crate) fn write(
     // Declared only when such a chain is actually emitted: a capability the
     // module does not use is a validation warning.
     if heap_kinds.values().any(|&kind| {
-        super::intrinsics::image_dim(kind).is_some() || kind == super::intrinsics::KIND_SAMPLER
+        super::intrinsics::image_dim(kind).is_some()
+            || kind == super::intrinsics::KIND_SAMPLER
+            || kind == super::intrinsics::KIND_TYPED_BUFFER
+            || kind == super::intrinsics::KIND_RAW_BUFFER
     }) {
         w.inst(op::CAPABILITY, &[CAP_SHADER_NON_UNIFORM]);
     }
@@ -977,7 +996,7 @@ pub(crate) fn write(
     if !texture_uavs.is_empty() {
         w.inst(op::CAPABILITY, &[CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT]);
     }
-    if !image_dims.is_empty() {
+    if !image_dims.is_empty() || has_buffer_heap {
         let ext = string_words("SPV_EXT_descriptor_indexing");
         let count = (1 + ext.len()) as u32;
         w.word((count << 16) | op::EXTENSION);
@@ -1044,6 +1063,14 @@ pub(crate) fn write(
             op::EXECUTION_MODE,
             &[main_id, MODE_LOCAL_SIZE, threads[0], threads[1], threads[2]],
         );
+    }
+    // A fragment entry point requires an origin execution mode (spirv-val:
+    // "Fragment execution model entry points require either an
+    // OriginUpperLeft or OriginLowerLeft execution mode"). D3D12's rasterizer
+    // uses a top-left origin, so `OriginUpperLeft` (7) is the match. Without
+    // this every Ps module was INVALID once it otherwise translated.
+    if matches!(stage, Stage::Fragment) {
+        w.inst(op::EXECUTION_MODE, &[main_id, MODE_ORIGIN_UPPER_LEFT]);
     }
 
     // Types.
@@ -1344,12 +1371,14 @@ pub(crate) fn write(
     // is emitted later with the body -- the comment on `createHandleFromHeap`
     // claimed this decoration existed long before it did.
     //
-    // Only image (1..=9) and sampler (14) kinds become an access chain. A
-    // buffer kind emits nothing (pass 2b rewrote its id to the `OpVariable`),
-    // and `NonUniform` on a descriptor variable is not legal.
+    // Image (1..=9), sampler (14) and buffer (10/11) kinds all become an access
+    // chain into their heap, so all three carry the decoration. (`NonUniform` on
+    // a descriptor *variable* is not legal; on the chain result it is.)
     for (&inst, &kind) in &heap_kinds {
         if super::intrinsics::image_dim(kind).is_none()
             && kind != super::intrinsics::KIND_SAMPLER
+            && kind != super::intrinsics::KIND_TYPED_BUFFER
+            && kind != super::intrinsics::KIND_RAW_BUFFER
         {
             continue;
         }
@@ -1360,7 +1389,7 @@ pub(crate) fn write(
     }
     // A shader that samples through the heap needs the same i32 scaffolding a
     // resource shader does, so the block below runs for either.
-    if !bindings.variables.is_empty() || !image_dims.is_empty() {
+    if !bindings.variables.is_empty() || !image_dims.is_empty() || has_buffer_heap {
         // The `i32` type: `module.types` almost always has one, but a shader
         // that touches no integer could not, so it is made if missing.
         let i32_id = match module
@@ -1663,6 +1692,47 @@ pub(crate) fn write(
             res.sampler_heap_var = Some(samp_var);
             res.sampler_elem_ptr = Some(samp_elem_ptr);
             res.sampler_ty = Some(samp_ty);
+        }
+
+        // The **buffer heap** (`ResourceDescriptorHeap[]` as buffers, set 2
+        // binding `HEAP_VIEWS` = 0). A buffer reached through
+        // `createHandleFromHeap` is an access chain into a runtime array of
+        // `BufferBlock` structs, exactly like a root SRV/UAV but indexed at
+        // runtime. The chain yields a pointer to the block; the consuming
+        // `bufferLoad`/`rawBufferLoad` then indexes `[block, 0, dword]` as it
+        // does for a root buffer. Declared only when a buffer kind appears.
+        if has_buffer_heap {
+            // Runtime array of i32 (the buffer's dwords), one `BufferBlock`
+            // struct wrapping it -- the same shape a root SRV/UAV declares.
+            let barr = ids.take();
+            w.inst(op::TYPE_RUNTIME_ARRAY, &[barr, i32_id]);
+            decos.inst(op::DECORATE, &[barr, dec::ARRAY_STRIDE, 4]);
+            let bblock = ids.take();
+            w.inst(op::TYPE_STRUCT, &[bblock, barr]);
+            decos.inst(op::DECORATE, &[bblock, dec::BLOCK]);
+            decos.inst(op::MEMBER_DECORATE, &[bblock, 0, dec::OFFSET, 0]);
+            // The heap itself: a runtime array of blocks.
+            let heap_arr = ids.take();
+            w.inst(op::TYPE_RUNTIME_ARRAY, &[heap_arr, bblock]);
+            let heap_ptr = ids.take();
+            w.inst(op::TYPE_POINTER, &[heap_ptr, SC_STORAGE_BUFFER, heap_arr]);
+            let heap_var = ids.take();
+            w.inst(op::VARIABLE, &[heap_ptr, heap_var, SC_STORAGE_BUFFER]);
+            decos.inst(op::DECORATE, &[heap_var, dec::DESCRIPTOR_SET, SET_HEAPS]);
+            decos.inst(op::DECORATE, &[heap_var, dec::BINDING, HEAP_VIEWS]);
+            // The pointer type an access chain into the heap yields (to one
+            // block), for the chain's result type.
+            let block_ptr = ids.take();
+            w.inst(op::TYPE_POINTER, &[block_ptr, SC_STORAGE_BUFFER, bblock]);
+            res.buffer_heap_var = Some(heap_var);
+            res.buffer_elem_ptr = Some(block_ptr);
+            // The i32 storage pointer a `[block, 0, dword]` chain yields, if a
+            // root resource has not already made it.
+            if res.storage_i32_ptr.is_none() {
+                let p = ids.take();
+                w.inst(op::TYPE_POINTER, &[p, SC_STORAGE_BUFFER, i32_id]);
+                res.storage_i32_ptr = Some(p);
+            }
         }
     }
 
@@ -2139,11 +2209,11 @@ fn emit_intrinsic(
             Ok(())
         }
 
-        // A handle from the descriptor heap. For a **buffer** kind it is the
-        // variable pass 2b already resolved (a no-op here). For a **texture**
-        // kind it is an access chain into the sampled-image heap: the descriptor
-        // at `index` is a `COMBINED_IMAGE_SAMPLER`, so the chain yields a ready
-        // `OpTypeSampledImage`. The chain is decorated `NonUniform` because the
+        // A handle from the descriptor heap. Every kind becomes an access
+        // chain into its heap: a **texture** into the sampled-image heap
+        // (yielding a ready `OpTypeSampledImage`), a **buffer** into the
+        // buffer heap (yielding a `BufferBlock` pointer), a **sampler** into
+        // the sampler heap. The chain is decorated `NonUniform` because the
         // index may differ between lanes.
         "createHandleFromHeap" => {
             let kind = res
@@ -2173,20 +2243,34 @@ fn emit_intrinsic(
                     w.result(op::ACCESS_CHAIN, ptr, _id, &[var, operand(index)]);
                     Ok(())
                 }
-                // A buffer heap handle keeps its existing treatment (pass 2b
-                // resolves it to the buffer variable; nothing to emit here).
+                // A **buffer** heap handle (kinds 10/11): an access chain into
+                // the buffer heap, yielding a pointer to one `BufferBlock`.
+                // The consuming `bufferLoad`/`rawBufferLoad`/`bufferStore`
+                // indexes `[block, 0, dword]` exactly as it does for a root
+                // buffer, so no consumer change is needed. Previously this arm
+                // emitted nothing, leaving the handle id undefined -- the
+                // "ID has not been defined" INVALIDs.
                 //
-                // This covers a **typed** buffer reached through the heap too,
-                // and that is a known gap rather than a correct answer: a typed
-                // buffer is an `OpTypeImage` with `Dim = Buffer` in SPIR-V,
-                // fetched with `OpImageFetch`, while this arm lets it be read as
-                // a `StorageBuffer`. The root path (`t<i>`/`u<i>`, kinds 10/11)
-                // *is* handled -- `bufferLoad`/`bufferStore` scale by the format
-                // stride -- so the gap is specific to a typed buffer bound
-                // through a descriptor heap. Not fixed here: there is no
-                // evidence yet that the shipped corpus does that, and refusing
-                // it blind would be a guess dressed as caution. To-do 8.3a.
-                None => Ok(()),
+                // A **typed** buffer through the heap is still read as a
+                // `StorageBuffer` dwords array rather than an `OpTypeImage`
+                // `Dim=Buffer` fetches -- the root path does the same scaling
+                // (see `bufferLoad`), so this is consistent, not a new gap.
+                // To-do 8.3a tracks the typed-image form.
+                None if kind == Some(super::intrinsics::KIND_TYPED_BUFFER)
+                    || kind == Some(super::intrinsics::KIND_RAW_BUFFER) =>
+                {
+                    let index = ops.first().copied().ok_or(Unwritable::Intrinsic)?;
+                    let var = res.buffer_heap_var.ok_or(Unwritable::Intrinsic)?;
+                    let ptr = res.buffer_elem_ptr.ok_or(Unwritable::Intrinsic)?;
+                    w.result(op::ACCESS_CHAIN, ptr, _id, &[var, operand(index)]);
+                    Ok(())
+                }
+                // Any other kind has no heap to resolve against; refusing is
+                // the honest answer (a silent `Ok(())` would leave the id
+                // undefined and reach the driver as INVALID SPIR-V).
+                None => Err(Unwritable::Unsupported(
+                    "createHandleFromHeap with an unhandled resource kind",
+                )),
             }
         }
 
@@ -3406,6 +3490,13 @@ struct Res {
     /// The `OpTypeSampledImage` id, the result type of an access chain into the
     /// heap.
     sampled_ty: Option<Id>,
+    /// The buffer-heap variable (`OpVariable` of the `BufferBlock` runtime
+    /// array at set 2 binding `HEAP_VIEWS`), when the shader reads a buffer
+    /// through the descriptor heap.
+    buffer_heap_var: Option<Id>,
+    /// The `OpTypePointer StorageBuffer BufferBlock` type an access chain into
+    /// the buffer heap yields.
+    buffer_elem_ptr: Option<Id>,
     /// The sampler-heap variable (`OpVariable` of the `OpTypeSampler` runtime
     /// array), when the shader samples with a runtime sampler index.
     sampler_heap_var: Option<Id>,
@@ -3618,6 +3709,9 @@ fn binary_opcode(dxil: i64, float: bool) -> Option<u32> {
 /// selects between the two operands.
 fn min_max(dxil: i64, float: bool) -> Option<(u32, bool)> {
     Some(match (dxil, float) {
+        // DXIL FMax 35 / FMin 36 (`binary.f32`): ordered compare + select.
+        (35, true) => (op::F_ORD_GREATER_THAN, false),
+        (36, true) => (op::F_ORD_LESS_THAN, true),
         (40, false) => (op::S_LESS_THAN, true),
         (41, false) => (op::S_GREATER_THAN, false),
         (42, false) => (op::U_LESS_THAN, true),
@@ -3635,23 +3729,31 @@ fn bin_opcode(
         module.types.get(ty.0 as usize),
         Some(TypeDef::Float) | Some(TypeDef::Double) | Some(TypeDef::Half)
     );
-    Ok(match (op, float) {
-        (Bin::Add, false) => op::I_ADD,
-        (Bin::Add, true) => op::F_ADD,
-        (Bin::Sub, false) => op::I_SUB,
-        (Bin::Sub, true) => op::F_SUB,
-        (Bin::Mul, false) => op::I_MUL,
-        (Bin::Mul, true) => op::F_MUL,
-        (Bin::UDiv, false) => op::U_DIV,
-        (Bin::SDiv, false) => op::S_DIV,
-        (Bin::UDiv | Bin::SDiv, true) => op::F_DIV,
-        (Bin::URem, _) => op::U_MOD,
-        (Bin::Shl, _) => op::SHIFT_LEFT,
-        (Bin::LShr, _) => op::SHIFT_RIGHT_LOGICAL,
-        (Bin::AShr, _) => op::SHIFT_RIGHT_ARITHMETIC,
-        (Bin::And, _) => op::BITWISE_AND,
-        (Bin::Or, _) => op::BITWISE_OR,
-        (Bin::Xor, _) => op::BITWISE_XOR,
+    // A bool-typed `And`/`Or`/`Xor` (lowering `Bin::Or` over compare results,
+    // e.g. f32 min/max tie-breaking) is a logical op, not a bitwise one:
+    // `OpBitwiseOr` requires an int result type and spirv-val rejects the
+    // module ("Expected int scalar or vector type as Result Type").
+    let boolean = matches!(module.types.get(ty.0 as usize), Some(TypeDef::Int(1)));
+    Ok(match (op, float, boolean) {
+        (Bin::Add, false, _) => op::I_ADD,
+        (Bin::Add, true, _) => op::F_ADD,
+        (Bin::Sub, false, _) => op::I_SUB,
+        (Bin::Sub, true, _) => op::F_SUB,
+        (Bin::Mul, false, _) => op::I_MUL,
+        (Bin::Mul, true, _) => op::F_MUL,
+        (Bin::UDiv, false, _) => op::U_DIV,
+        (Bin::SDiv, false, _) => op::S_DIV,
+        (Bin::UDiv | Bin::SDiv, true, _) => op::F_DIV,
+        (Bin::URem, _, _) => op::U_MOD,
+        (Bin::Shl, _, _) => op::SHIFT_LEFT,
+        (Bin::LShr, _, _) => op::SHIFT_RIGHT_LOGICAL,
+        (Bin::AShr, _, _) => op::SHIFT_RIGHT_ARITHMETIC,
+        (Bin::And, _, true) => op::LOGICAL_AND,
+        (Bin::Or, _, true) => op::LOGICAL_OR,
+        (Bin::Xor, _, true) => op::LOGICAL_NOT_EQUAL,
+        (Bin::And, _, false) => op::BITWISE_AND,
+        (Bin::Or, _, false) => op::BITWISE_OR,
+        (Bin::Xor, _, false) => op::BITWISE_XOR,
     })
 }
 
