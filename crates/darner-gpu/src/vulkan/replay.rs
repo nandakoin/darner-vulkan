@@ -1046,6 +1046,61 @@ fn expand_rects_guest(runtime: &Runtime, state: &ReplayState) -> Option<vk::Buff
     rect_scratch_buffer(runtime, &dst)
 }
 
+/// Fills set-2 HEAP_VIEWS slots from one guest descriptor heap
+/// (B3 stage 3a): buffer-view records become mirrored storage-buffer
+/// descriptors in contiguous runs via one batched write each.
+/// Texture views and sampler heaps are stage 3b (counted by the
+/// caller's unwritten accounting, not here). Stops after 64
+/// consecutive non-buffer records or 8192 slots.
+fn fill_heap_buffers(runtime: &Runtime, set: vk::DescriptorSet, heap: u64) {
+    fn flush(runtime: &Runtime, set: vk::DescriptorSet, start: u32, run: &[(vk::Buffer, u64, u64)]) {
+        if !run.is_empty() {
+            super::descriptor::write_buffers(
+                runtime,
+                set,
+                super::descriptor::HEAP_VIEWS,
+                start,
+                vk::DescriptorType::STORAGE_BUFFER,
+                run,
+            );
+        }
+    }
+    let mut run: Vec<(vk::Buffer, u64, u64)> = Vec::new();
+    let mut run_start = 0u32;
+    let mut consecutive_none = 0u32;
+    for i in 0..8192u32 {
+        let resolved = guest_desc_words(heap + i as u64 * 32)
+            .and_then(crate::descriptor::view_from)
+            .and_then(|v| crate::descriptor::host::buffer_range(&v))
+            .filter(|(_, len)| *len > 0 && *len <= u32::MAX as u64)
+            .and_then(|(addr, len)| guest_buffer(runtime, addr, len as u32).map(|b| (b, len)));
+        match resolved {
+            Some((buf, len)) => {
+                consecutive_none = 0;
+                if run.is_empty() {
+                    run_start = i;
+                } else if i != run_start + run.len() as u32 {
+                    flush(runtime, set, run_start, &run);
+                    run.clear();
+                    run_start = i;
+                }
+                run.push((buf, 0, len));
+            }
+            None => {
+                if !run.is_empty() {
+                    flush(runtime, set, run_start, &run);
+                    run.clear();
+                }
+                consecutive_none += 1;
+                if consecutive_none > 64 {
+                    break;
+                }
+            }
+        }
+    }
+    flush(runtime, set, run_start, &run);
+}
+
 /// What one [`execute`] call did, for the log line. Counted into coverage
 /// as it goes, so the status line carries the same numbers.
 #[derive(Debug, Default, Clone)]
@@ -1122,6 +1177,8 @@ pub fn execute(
     // other draw state and pushed at draw time with the drawing
     // pipeline's own layout (see `record_draw`).
     let mut push_scratch = [0u32; 64];
+    // (pipeline key, heap handle) pairs already heap-filled this execute.
+    let mut heap_done: Vec<(String, u64)> = Vec::new();
 
     let solid_on = solid_draw_asked();
     let suppressed = draws_suppressed();
@@ -1298,6 +1355,7 @@ pub fn execute(
                     solid_on,
                     cap_first_only,
                     &push_scratch,
+                    &mut heap_done,
                     &mut recorded_first,
                     &mut rep,
                 );
@@ -1338,6 +1396,7 @@ pub fn execute(
                     solid_on,
                     cap_first_only,
                     &push_scratch,
+                    &mut heap_done,
                     &mut recorded_first,
                     &mut rep,
                 );
@@ -1374,6 +1433,7 @@ fn record_draw(
     solid_on: bool,
     cap_first_only: bool,
     _push_scratch: &[u32; 64],
+    heap_done: &mut Vec<(String, u64)>,
     recorded_first: &mut bool,
     rep: &mut ExecReport,
 ) {
@@ -1489,6 +1549,16 @@ fn record_draw(
             }
             if bind_mask & 4 != 0 {
                 super::record::bind_descriptor_set(runtime, cmd, layout, 2, &sets[2..3]);
+            }
+            // Heap buffer fills (B3 stage 3a), once per pipeline+heap
+            // per execute: guest CBV/SRV/UAV heap buffer records into
+            // set-2 HEAP_VIEWS slots.
+            if bind_mask & 4 != 0
+                && let Some(h) = state.heaps.first().copied()
+                && !heap_done.contains(&(key.clone(), h))
+            {
+                fill_heap_buffers(runtime, sets[2], h);
+                heap_done.push((key.clone(), h));
             }
             // Set-1 shadow writes: direct roots (stage 1, engine-known
             // sizes via rootsize::bound, consumed per bind) + root
