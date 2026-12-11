@@ -87,6 +87,11 @@ pub const BIND_IB_FORMAT: &str = "replay::bind::ib-format";
 /// Set 1 (root descriptors) not yet written/bound at draw time —
 /// shadow-store writes are binding rung B3; counted per guest draw.
 pub const BIND_SET1_NOT_WRITTEN: &str = "replay::bind::set1-not-written";
+/// An indexed rectangle draw (topology 17 indexed): rect expansion
+/// covers non-indexed draws only for now.
+pub const BIND_RECT_INDEXED: &str = "replay::bind::rect-indexed";
+/// A rectangle draw whose vertex bytes/elements could not be expanded.
+pub const BIND_RECT_UNRESOLVED: &str = "replay::bind::rect-unresolved";
 
 
 /// The state a draw needs, accumulated from the state-setting records.
@@ -906,6 +911,93 @@ fn guest_buffer(runtime: &Runtime, addr: u64, size: u32) -> Option<vk::Buffer> {
     Some(buf.buffer)
 }
 
+/// Rect-expansion scratch: one grow-only host-visible buffer holding
+/// the latest expanded rects (previous contents leaked process-wide
+/// on growth — destroying one a prior submit may still read is UB,
+/// and rect draws are the loading draw only today).
+static RECT_SCRATCH: LazyLock<Mutex<Option<(vk::Buffer, vk::DeviceMemory, u64)>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+fn rect_scratch_buffer(runtime: &Runtime, bytes: &[u8]) -> Option<vk::Buffer> {
+    let device = runtime.device();
+    let mut held = RECT_SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
+    let (buffer, memory, capacity) = match *held {
+        Some((b, m, cap)) if cap >= bytes.len() as u64 => (b, m, cap),
+        _ => {
+            let info = vk::BufferCreateInfo::default()
+                .size(bytes.len() as u64)
+                .usage(vk::BufferUsageFlags::VERTEX_BUFFER);
+            // SAFETY: plain creation.
+            let buffer = unsafe { device.create_buffer(&info, None) }.ok()?;
+            let req = unsafe { device.get_buffer_memory_requirements(buffer) };
+            let memory = super::memory::allocate(
+                runtime,
+                &req,
+                super::memory::Kind::Upload,
+                false,
+                false,
+                "replay rect scratch",
+            )?;
+            // SAFETY: fresh buffer, fits its requirements. A replaced
+            // scratch buffer is leaked, never destroyed (in-flight use).
+            unsafe { device.bind_buffer_memory(buffer, memory.0, 0) }.ok()?;
+            let cap = bytes.len() as u64;
+            *held = Some((buffer, memory.0, cap));
+            (buffer, memory.0, cap)
+        }
+    };
+    let mapped = unsafe {
+        device.map_memory(memory, 0, bytes.len() as u64, vk::MemoryMapFlags::empty())
+    }
+    .ok()?;
+    // SAFETY: mapped range is exactly the scratch allocation.
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), mapped as *mut u8, bytes.len())
+    };
+    // SAFETY: the mapping above is live.
+    unsafe { device.unmap_memory(memory) };
+    let _ = capacity;
+    Some(buffer)
+}
+
+/// Expands the slot-0 rect list (topology 17, non-indexed) from guest
+/// memory into the scratch buffer via the host's own
+/// `primitive::expand_rects`. `None` = named refusal upstream (no
+/// view/elements/unreadable guest bytes).
+fn expand_rects_guest(runtime: &Runtime, state: &ReplayState) -> Option<vk::Buffer> {
+    let (addr, size, stride) = state.vertex_buffers.first().and_then(|v| *v)?;
+    if stride == 0 || size < stride * 3 {
+        return None;
+    }
+    let desc = state.pipeline_desc.as_ref()?;
+    let elements: Vec<(u32, u32)> = desc
+        .elements
+        .iter()
+        .filter(|e| e.slot == 0)
+        .map(|e| (e.offset, e.format))
+        .collect();
+    if elements.is_empty() {
+        return None;
+    }
+    let rects = (size as usize) / (3 * stride as usize);
+    if rects == 0 {
+        return None;
+    }
+    let ptr = crate::pieces::readable(addr, size as u64, crate::pieces::Reader::Rects);
+    if ptr == 0 {
+        return None;
+    }
+    // SAFETY: `rects * 3 * stride <= size` and `ptr` is the readable
+    // guest pointer for exactly that range (pieces::readable).
+    let src: Vec<u8> = unsafe {
+        std::slice::from_raw_parts(ptr as *const u8, rects * 3 * stride as usize)
+    }
+    .to_vec();
+    let mut dst = vec![0u8; rects * 6 * stride as usize];
+    crate::primitive::expand_rects(&src, &mut dst, stride as usize, &elements);
+    rect_scratch_buffer(runtime, &dst)
+}
+
 /// What one [`execute`] call did, for the log line. Counted into coverage
 /// as it goes, so the status line carries the same numbers.
 #[derive(Debug, Default, Clone)]
@@ -1429,10 +1521,33 @@ fn record_draw(
                 1.0,
             );
             super::record::set_scissor(runtime, cmd, 0, 0, extent.width, extent.height);
+            // Rectangles (topology 17): CPU-expand non-indexed rects
+            // into scratch (factory maps 17 to TRIANGLE_LIST on exactly
+            // this contract); indexed rects refuse named for now.
+            if state.topology == 17 && indexed {
+                coverage::skipped(BIND_RECT_INDEXED);
+                rep.refused += 1;
+                return;
+            }
+            let rect_scratch = if state.topology == 17 && !indexed {
+                match expand_rects_guest(runtime, state) {
+                    Some(b) => Some(b),
+                    None => {
+                        coverage::skipped(BIND_RECT_UNRESOLVED);
+                        rep.refused += 1;
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
             // Vertex buffers from recorded views (mirrored guest bytes,
             // refreshed per bind). Unresolvable view = named refusal of
             // this draw, never an invalid bind.
             for (slot, view) in state.vertex_buffers.iter().enumerate() {
+                if slot == 0 && rect_scratch.is_some() {
+                    continue;
+                }
                 let Some((addr, size, _stride)) = view else { continue };
                 match guest_buffer(runtime, *addr, *size) {
                     Some(buf) => {
@@ -1450,6 +1565,14 @@ fn record_draw(
             if let Some((slot, buf)) = synth {
                 super::record::bind_vertex_buffer(runtime, cmd, slot, buf, 0);
             }
+            if let Some(buf) = rect_scratch {
+                super::record::bind_vertex_buffer(runtime, cmd, 0, buf, 0);
+            }
+            let draw_vertices = if rect_scratch.is_some() {
+                (vertices / 3).max(1) * 6
+            } else {
+                vertices.max(3)
+            };
             if indexed {
                 let Some((addr, size, format)) = state.index_buffer else {
                     coverage::skipped(BIND_IB_UNRESOLVED);
@@ -1485,7 +1608,7 @@ fn record_draw(
                 super::record::draw(
                     runtime,
                     cmd,
-                    vertices.max(3),
+                    draw_vertices,
                     instances.max(1),
                     first_vertex,
                     first_instance,
