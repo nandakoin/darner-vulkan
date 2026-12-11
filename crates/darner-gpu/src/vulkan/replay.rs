@@ -40,7 +40,7 @@
 //! order, so the dump is ordered but its list provenance is not. The
 //! wiring commit adds a with-lists variant for per-list dumps.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex, OnceLock};
 
 use ash::vk;
@@ -1983,6 +1983,26 @@ pub fn execute(
 
 /// Records one guest draw (or counts why it was not), per the module docs.
 #[allow(clippy::too_many_arguments)]
+/// Env-gated push/list dump range over the recorded-draw sequence
+/// (`DARNER_VULKAN_DUMP_PUSHLIST=N` or `A-B`): the discriminator
+/// instrument for "draws execute but the screen stays black" —
+/// compare pushed dwords + list head against the surviving
+/// single-mechanism streams. Off (no range) = zero behaviour change.
+static DUMP_PUSHLIST: OnceLock<Option<(u64, u64)>> = OnceLock::new();
+static DRAW_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn dump_pushlist_range() -> Option<(u64, u64)> {
+    *DUMP_PUSHLIST.get_or_init(|| {
+        let v = std::env::var("DARNER_VULKAN_DUMP_PUSHLIST").ok()?;
+        let v = v.trim();
+        if let Some((a, b)) = v.split_once('-') {
+            Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
+        } else {
+            Some((0, v.parse().ok()?))
+        }
+    })
+}
+
 fn record_draw(
     runtime: &Runtime,
     cmd: vk::CommandBuffer,
@@ -2232,6 +2252,8 @@ fn record_draw(
             // counted unwritten. Sampler/texture ranges likewise.
             let mut list_bases: std::collections::HashMap<u8, u32> =
                 std::collections::HashMap::new();
+            // Only populated when the push/list dump instrument is on.
+            let mut list_head: Vec<u32> = Vec::new();
             if b3_list_on() && roots.srvs.contains(&252) && !tables.is_empty() {
                 // Fixed-size zeroed list buffer: shader reads past the
                 // filled span land on zeros (null slot), never past the
@@ -2299,6 +2321,9 @@ fn record_draw(
                         }
                     }
                 }
+                if dump_pushlist_range().is_some() {
+                    list_head = list[..16.min(list.len())].to_vec();
+                }
                 if !bases.is_empty() {
                     let mut bytes = Vec::with_capacity(list.len() * 4);
                     for d in &list {
@@ -2345,6 +2370,16 @@ fn record_draw(
                         if e.root == darner_shader::native::RootType::Table {
                             synth[e.index as usize] =
                                 list_bases.get(&e.slot).copied().map(|b| b * 8).unwrap_or(0);
+                        }
+                    }
+                    if let Some((lo, hi)) = dump_pushlist_range() {
+                        let seq = DRAW_SEQ.fetch_add(1, Ordering::Relaxed);
+                        if (lo..=hi).contains(&seq) {
+                            tracing::info!(
+                                "vulkan: pushlist seq={seq} key={key} push0={:x?} list0={:x?} list_bases={list_bases:?}",
+                                &synth[..16],
+                                &list_head[..],
+                            );
                         }
                     }
                     let n = (synth.len() * 4).min(scratch.len());
