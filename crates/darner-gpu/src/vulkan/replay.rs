@@ -1005,6 +1005,12 @@ static GUEST_BUFFERS: LazyLock<Mutex<std::collections::HashMap<(u64, u32), Optio
 /// no description (`buffer_range` answers None for those, which used
 /// to misclassify every descriptor-less buffer view as a texture).
 fn view_buffer_range(view: &crate::descriptor::View) -> Option<(u64, u64)> {
+    // Constant views carry their range directly (the referenced far
+    // slots are CBVs: Constant(addr, size) — ensure traces at
+    // 7ef0886 named exactly this class).
+    if let crate::descriptor::View::Constant(addr, size) = view {
+        return (*size > 0).then_some((*addr, u64::from(*size)));
+    }
     crate::descriptor::host::buffer_range(view).or_else(|| match view {
         crate::descriptor::View::Shader(r, _)
         | crate::descriptor::View::Unordered(r, _, _) => {
