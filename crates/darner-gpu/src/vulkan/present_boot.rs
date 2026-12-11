@@ -158,13 +158,33 @@ pub(crate) fn show() -> Option<bool> {
         return None;
     };
     let n = SHOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    // The guest's own clear colour when it has cleared a render target, else the
-    // breathing near-black that proves liveness on a frame the guest did not
-    // clear (the first frames, before the title has drawn anything).
-    let (colour, from_guest) = match guest_clear() {
-        Some(c) => (c, true),
-        None => (colour(n), false),
+
+    // Replay: take the recorded command stream and walk it. The last ClearRtv
+    // before Present is almost always the backbuffer clear (games clear the
+    // backbuffer last, then present). This is a heuristic -- not a resource
+    // bridge -- but it is the cheapest path to showing the guest's own clear
+    // colour on the swapchain image instead of the breathing placeholder.
+    let stream = super::guest_cmds::take_stream();
+    let last_guest_clear = stream
+        .iter()
+        .rev()
+        .find_map(|r| match r {
+            super::guest_cmds::Record::ClearRtv { colour, .. } => Some(*colour),
+            _ => None,
+        });
+
+    // The colour to present: the last guest clear if we found one, else the
+    // recorded `record_guest_clear` (which may be from an earlier list), else
+    // the breathing near-black.
+    let (colour, from_guest) = if let Some(c) = last_guest_clear {
+        (c, true)
+    } else {
+        match guest_clear() {
+            Some(c) => (c, true),
+            None => (colour(n), false),
+        }
     };
+
     let clear = Clear { colour, store: true };
     let shown = driver.present_clear(runtime, clear);
     // Report the coverage line once in a while so the log carries it even when
@@ -187,7 +207,31 @@ pub(crate) fn show() -> Option<bool> {
                 .join(" ");
             tracing::info!(
                 total,
-                "vulkan: guest command histogram (recorded, not yet replayed): {summary}"
+                "vulkan: guest command histogram (cumulative): {summary}"
+            );
+        }
+        // Per-frame distribution (Claude's 0430: "report per-frame, not only
+        // totals"). 55,560 draws / 4,201 presents ≈ 13 draws/frame — menu/logo
+        // volume, not a 3D scene.
+        let fc = super::guest_cmds::frame_counts();
+        tracing::info!(
+            stream_len = stream.len(),
+            draws = fc.draw + fc.draw_indexed,
+            dispatches = fc.dispatch,
+            clears = fc.clear_rtv + fc.clear_dsv,
+            pipes = fc.set_pipeline,
+            "vulkan: per-frame distribution (drained at Present)"
+        );
+        // Pipeline ranking: which pipelines got the most draws/dispatches.
+        // Claude's 0380 directive: "log the shader/pipeline hash on every
+        // SetPipeline, with draw and dispatch counts per hash."
+        if !fc.pipelines.is_empty() {
+            let mut ranked = fc.pipelines.clone();
+            ranked.sort_by(|a, b| (b.1 + b.2).cmp(&(a.1 + a.2)));
+            let top = ranked.iter().take(5).map(|(h, d, c)| format!("0x{h:x}: {d}d/{c}c")).collect::<Vec<_>>().join(", ");
+            tracing::info!(
+                pipelines = fc.pipelines.len(),
+                "vulkan: top pipelines by usage (draws/dispatches): {top}"
             );
         }
     }

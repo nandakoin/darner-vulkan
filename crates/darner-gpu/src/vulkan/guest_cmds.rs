@@ -19,7 +19,7 @@
 //! walk the stream at submit time.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 
 /// The kinds of command the guest records.
 ///
@@ -52,8 +52,9 @@ pub enum Record {
     Barrier,
     /// `ExecuteIndirect`.
     ExecuteIndirect,
-    /// `SetPipelineState`.
-    SetPipeline,
+    /// `SetPipelineState`: carries the pipeline object pointer as a cheap hash
+    /// for the per-hash draw/dispatch ranking Claude asked for in 0380.
+    SetPipeline { hash: usize },
     /// `ExecuteCommandLists` — the queue-level entry point, recorded when the
     /// queue submits lists. Each list's stream is walked at this point.
     Execute,
@@ -76,15 +77,90 @@ impl Record {
             Record::Resolve => "Resolve",
             Record::Barrier => "Barrier",
             Record::ExecuteIndirect => "ExecuteIndirect",
-            Record::SetPipeline => "SetPipeline",
+            Record::SetPipeline { .. } => "SetPipeline",
             Record::Execute => "Execute",
             Record::Other(name) => name,
         }
     }
 }
 
-/// The per-list command stream. Cleared on `reset`.
+/// The per-frame command stream. Accumulates across lists within a frame
+/// (multiple lists are recorded, then submitted together). NOT cleared on
+/// `list::reset` — only drained at `Present` (or `ExecuteCommandLists` when
+/// the replay moves there per Claude's 0430 guidance). This fixes the
+/// `stream_len=0` bug where `reset` cleared the stream before `Present` could
+/// drain it.
 static STREAM: Mutex<Vec<Record>> = Mutex::new(Vec::new());
+
+/// Per-frame counters: snapshot of the stream's contents at drain time.
+/// Reported alongside the cumulative histogram so Claude's "per-frame
+/// distribution" question is answered (55,560 draws / 4,201 presents ≈ 13
+/// draws/frame — menu/logo volume, not a 3D scene).
+static FRAME_COUNTS: LazyLock<Mutex<FrameCounts>> = LazyLock::new(|| Mutex::new(FrameCounts::default()));
+
+#[derive(Debug, Default, Clone)]
+pub struct FrameCounts {
+    pub clear_rtv: u32,
+    pub clear_dsv: u32,
+    pub draw: u32,
+    pub draw_indexed: u32,
+    pub dispatch: u32,
+    pub copy_buffer: u32,
+    pub copy_texture: u32,
+    pub copy_resource: u32,
+    pub barrier: u32,
+    pub set_pipeline: u32,
+    pub total: u32,
+    /// Pipeline hashes (as raw pointers) seen this frame, with draw/dispatch
+    /// counts per hash. Claude's 0380 directive: log the shader/pipeline hash
+    /// on every SetPipeline, with draw and dispatch counts per hash.
+    pub pipelines: Vec<(usize, u32, u32)>, // (hash, draws, dispatches)
+}
+
+impl FrameCounts {
+    fn from_stream(stream: &[Record]) -> Self {
+        let mut fc = FrameCounts::default();
+        let mut pipe_draws: std::collections::HashMap<usize, (u32, u32)> = std::collections::HashMap::new();
+        let mut current_pipe: Option<usize> = None;
+        for r in stream {
+            fc.total += 1;
+            match r {
+                Record::ClearRtv { .. } => fc.clear_rtv += 1,
+                Record::ClearDsv { .. } => fc.clear_dsv += 1,
+                Record::Draw { .. } => {
+                    fc.draw += 1;
+                    if let Some(h) = current_pipe {
+                        pipe_draws.entry(h).or_default().0 += 1;
+                    }
+                }
+                Record::DrawIndexed { .. } => {
+                    fc.draw_indexed += 1;
+                    if let Some(h) = current_pipe {
+                        pipe_draws.entry(h).or_default().0 += 1;
+                    }
+                }
+                Record::Dispatch { .. } => {
+                    fc.dispatch += 1;
+                    if let Some(h) = current_pipe {
+                        pipe_draws.entry(h).or_default().1 += 1;
+                    }
+                }
+                Record::CopyBuffer => fc.copy_buffer += 1,
+                Record::CopyTexture => fc.copy_texture += 1,
+                Record::CopyResource => fc.copy_resource += 1,
+                Record::Barrier => fc.barrier += 1,
+                Record::SetPipeline { hash } => {
+                    fc.set_pipeline += 1;
+                    current_pipe = Some(*hash);
+                    pipe_draws.entry(*hash).or_default();
+                }
+                _ => {}
+            }
+        }
+        fc.pipelines = pipe_draws.into_iter().map(|(h, (d, c))| (h, d, c)).collect();
+        fc
+    }
+}
 
 /// The global histogram: one counter per kind, keyed by index into `KINDS`.
 /// Reported by the coverage line. This is the thing Claude asked for: "for the
@@ -109,7 +185,7 @@ pub const KINDS: &[&str] = &[
 /// counted without polluting the main array.
 static OTHER: Mutex<Vec<(&'static str, u64)>> = Mutex::new(Vec::new());
 
-/// Records a command into the per-list stream and bumps the histogram.
+/// Records a command into the per-frame stream and bumps the histogram.
 pub fn record(r: Record) {
     let kind = r.kind();
     if let Some(idx) = kind_index(kind) {
@@ -126,14 +202,25 @@ pub fn record(r: Record) {
     STREAM.lock().unwrap_or_else(|e| e.into_inner()).push(r);
 }
 
-/// Clears the per-list stream (called from `reset`).
+/// No-op: the stream is NOT cleared on `list::reset`. Multiple lists accumulate
+/// into the same per-frame stream. The stream is drained only by `take_stream()`
+/// at Present (or ExecuteCommandLists when the replay moves there).
 pub fn clear_stream() {
-    STREAM.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    // Intentionally does nothing — see comment above.
 }
 
-/// Takes the current stream for replay (called at `Present`/`Execute`).
+/// Takes the current stream for replay (called at `Present`). Also snapshots
+/// per-frame counts before draining.
 pub fn take_stream() -> Vec<Record> {
-    std::mem::take(&mut *STREAM.lock().unwrap_or_else(|e| e.into_inner()))
+    let mut stream = STREAM.lock().unwrap_or_else(|e| e.into_inner());
+    let snapshot = FrameCounts::from_stream(&stream);
+    *FRAME_COUNTS.lock().unwrap_or_else(|e| e.into_inner()) = snapshot;
+    std::mem::take(&mut *stream)
+}
+
+/// The per-frame counts from the last `take_stream()` call.
+pub fn frame_counts() -> FrameCounts {
+    FRAME_COUNTS.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 /// The histogram as `(kind, count)` pairs, for the coverage line.
@@ -165,6 +252,13 @@ pub fn reset_histogram() {
         c.store(0, Ordering::Relaxed);
     }
     OTHER.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+/// Resets the stream and frame counts (for testing).
+#[cfg(test)]
+pub fn reset_stream() {
+    STREAM.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    *FRAME_COUNTS.lock().unwrap_or_else(|e| e.into_inner()) = FrameCounts::default();
 }
 
 fn kind_index(kind: &str) -> Option<usize> {
@@ -200,7 +294,8 @@ mod tests {
 
     #[test]
     fn take_stream_drains() {
-        clear_stream();
+        // Drain any leftover state first (clear_stream is a no-op now).
+        let _ = take_stream();
         record(Record::Barrier);
         record(Record::Barrier);
         let stream = take_stream();
@@ -219,5 +314,32 @@ mod tests {
         assert_eq!(h.iter().find(|(k, _)| *k == "Other").unwrap().1, 3);
         assert_eq!(h.iter().find(|(k, _)| *k == "SetBlendFactor").unwrap().1, 2);
         assert_eq!(h.iter().find(|(k, _)| *k == "SetViewport").unwrap().1, 1);
+    }
+
+    #[test]
+    fn frame_counts_track_pipelines() {
+        clear_stream();
+        // Reset the stream by taking it.
+        let _ = take_stream();
+        record(Record::SetPipeline { hash: 0x1000 });
+        record(Record::Draw { vertices: 3, instances: 1, start_vertex: 0, start_instance: 0 });
+        record(Record::Draw { vertices: 6, instances: 1, start_vertex: 0, start_instance: 0 });
+        record(Record::SetPipeline { hash: 0x2000 });
+        record(Record::DrawIndexed { indices: 12, instances: 1, start_index: 0, vertex_offset: 0, start_instance: 0 });
+        record(Record::Dispatch { x: 1, y: 1, z: 1 });
+        let _ = take_stream();
+        let fc = frame_counts();
+        assert_eq!(fc.draw, 2);
+        assert_eq!(fc.draw_indexed, 1);
+        assert_eq!(fc.dispatch, 1);
+        assert_eq!(fc.set_pipeline, 2);
+        // Pipeline 0x1000: 2 draws, 0 dispatches
+        // Pipeline 0x2000: 1 draw (indexed), 1 dispatch
+        let p1 = fc.pipelines.iter().find(|(h, _, _)| *h == 0x1000).unwrap();
+        assert_eq!(p1.1, 2); // 2 draws
+        assert_eq!(p1.2, 0); // 0 dispatches
+        let p2 = fc.pipelines.iter().find(|(h, _, _)| *h == 0x2000).unwrap();
+        assert_eq!(p2.1, 1); // 1 draw
+        assert_eq!(p2.2, 1); // 1 dispatch
     }
 }

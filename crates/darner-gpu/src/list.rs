@@ -1986,7 +1986,7 @@ static ALLOCATOR_FUNCTIONS: Table<24> = {
 extern "system" fn set_pipeline(this: This, pipeline: This) {
     let _zone = darner_tracy::zone_fine!("list: set pipeline");
     #[cfg(feature = "vulkan")]
-    crate::vulkan::record_cmd(crate::vulkan::guest_cmds::Record::SetPipeline);
+    crate::vulkan::record_cmd(crate::vulkan::guest_cmds::Record::SetPipeline { hash: pipeline as usize });
     crate::pipeline::bound(pipeline);
     with_state(this, |_, state| state.set_pipeline(pipeline));
 }

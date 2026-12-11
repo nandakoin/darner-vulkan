@@ -91,6 +91,11 @@ pub fn cmd_total() -> u64 {
     guest_cmds::total()
 }
 
+/// Record/replay: per-frame counts from the last `take_stream()` call.
+pub fn frame_counts() -> guest_cmds::FrameCounts {
+    guest_cmds::frame_counts()
+}
+
 /// How many hard stops the boot has taken, and where. Under bring-up, a stop
 /// that cannot be skipped (a non-returning branch, `mips::unreached`) is counted
 /// here first, so the log and the coverage line say how far the run got before
