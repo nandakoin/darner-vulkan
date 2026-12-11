@@ -52,6 +52,13 @@
     D3D12) at which to capture. Default 5 and 35 (early loading-ish
     and steady).
 
+.PARAMETER InjectInput
+    At InjectOffsetsSec after the present trigger, focus the game
+    window (verified), click its center and tap Enter. The guest's
+    phase advancement is input-gated (owner test 2026-12-11: keypress
+    flipped the stream 19->20 draws within seconds; no-input runs
+    never flip). Events are logged with timestamps in the summary.
+
 .PARAMETER DumpFrames
     Sets DARNER_VULKAN_DUMP_FRAMES to dump-frames\ inside the evidence
     folder (DARNER_VULKAN_DUMP_MAX default 12) for per-frame record
@@ -81,6 +88,10 @@ param(
     [switch]$KillswitchClear,
     [switch]$SuppressDraws,
     [switch]$DumpFrames,
+    [switch]$AdvanceProbe,
+    [switch]$Trace,
+    [switch]$InjectInput,
+    [int[]]$InjectOffsetsSec = @(30, 45),
     [string]$CompareRef = '',
     [int]$Tol = 8,
     [switch]$RequireClean
@@ -138,6 +149,11 @@ if ($Validation) {
 if ($KillswitchDraw) { $env:DARNER_VULKAN_KILLSWITCH_DRAW = '1' }
 if ($KillswitchClear) { $env:DARNER_VULKAN_KILLSWITCH_CLEAR = '1' }
 if ($SuppressDraws) { $env:DARNER_VULKAN_SUPPRESS_DRAWS = '1' }
+if ($AdvanceProbe) { $env:DARNER_ADVANCE_PROBE = '1' }
+if ($Trace) {
+    $env:DARNER_DIVERGENCE_TRACE = '1'
+    if (-not $env:DARNER_ADVANCE_PROBE) { $env:DARNER_ADVANCE_PROBE = '1' }
+}
 if ($DumpFrames) {
     $dumpDir = Join-Path $folder 'dump-frames'
     New-Item -ItemType Directory -Force -Path $dumpDir | Out-Null
@@ -158,6 +174,7 @@ public static class ProofRunNative {
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
   [DllImport("user32.dll")] public static extern void mouse_event(uint f, int dx, int dy, uint data, UIntPtr extra);
+  [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
   public struct RECT { public int Left, Top, Right, Bottom; }
 }
 '@
@@ -213,6 +230,44 @@ if (-not $tTrig -or -not $proc) {
 }
 Write-Host "trigger at t+$([int]($tTrig - $t0).TotalSeconds)s clicks=$clicks applog=$($applog.Name)"
 
+# Scripted input injection (guest advancement is input-gated): at each
+# offset after the trigger, verify foreground, click window center, tap
+# Enter. Events are logged into the summary with timestamps.
+$injectLines = @()
+if ($InjectInput) {
+    foreach ($ioff in @($InjectOffsetsSec | Sort-Object)) {
+        $wait = $ioff - [int]((Get-Date) - $tTrig).TotalSeconds
+        if ($wait -gt 0) { Start-Sleep -Seconds $wait }
+        if (-not (Get-Process -Id $proc.Id -EA SilentlyContinue)) {
+            $injectLines += "inject t+$ioff SKIPPED process-exited time=$((Get-Date).ToString('HH:mm:ss'))"
+            Write-Host "inject t+$ioff skipped: process exited"
+            break
+        }
+        $proc.Refresh()
+        $fgOk = $false
+        for ($try = 0; $try -lt 6; $try++) {
+            [void][ProofRunNative]::ShowWindow($proc.MainWindowHandle, 9)
+            [void][ProofRunNative]::BringWindowToTop($proc.MainWindowHandle)
+            [void][ProofRunNative]::SetForegroundWindow($proc.MainWindowHandle)
+            Start-Sleep -Seconds 1
+            if ([ProofRunNative]::GetForegroundWindow() -eq $proc.MainWindowHandle) { $fgOk = $true; break }
+        }
+        $rect = New-Object ProofRunNative+RECT
+        [void][ProofRunNative]::GetWindowRect($proc.MainWindowHandle, [ref]$rect)
+        $cx = [int](($rect.Left + $rect.Right) / 2); $cy = [int](($rect.Top + $rect.Bottom) / 2)
+        [void][ProofRunNative]::SetCursorPos($cx, $cy)
+        [ProofRunNative]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
+        Start-Sleep -Milliseconds 80
+        [ProofRunNative]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
+        Start-Sleep -Milliseconds 250
+        [ProofRunNative]::keybd_event(0x0D, 0, 0, [UIntPtr]::Zero)
+        Start-Sleep -Milliseconds 80
+        [ProofRunNative]::keybd_event(0x0D, 0, 2, [UIntPtr]::Zero)
+        $injectLines += "inject t+$ioff click-center+Enter fg_verified=$fgOk time=$((Get-Date).ToString('HH:mm:ss'))"
+        Write-Host "inject t+$ioff click+Enter fg=$fgOk"
+    }
+}
+
 function Get-FallbackValue([string]$Path) {
     if (-not $Path -or -not (Test-Path $Path)) { return 'no-applog' }
     $m = Select-String -Path $Path -Pattern 'drain-fallback-records[^\d]*(\d+)' -AllMatches -EA SilentlyContinue |
@@ -224,8 +279,18 @@ function Get-FallbackValue([string]$Path) {
 $captureLines = @()
 $offsets = @($CaptureOffsets | Sort-Object)
 foreach ($off in $offsets) {
+    if (-not (Get-Process -Id $proc.Id -EA SilentlyContinue)) {
+        $captureLines += "capture t+$off SKIPPED process-exited"
+        Write-Host "capture t+$off skipped: process exited"
+        break
+    }
     $wait = $off - [int]((Get-Date) - $tTrig).TotalSeconds
     if ($wait -gt 0) { Start-Sleep -Seconds $wait }
+    if (-not (Get-Process -Id $proc.Id -EA SilentlyContinue)) {
+        $captureLines += "capture t+$off SKIPPED process-exited-after-wait"
+        Write-Host "capture t+$off skipped: process died during wait"
+        break
+    }
     $proc.Refresh()
     $fgOk = $false
     for ($try = 0; $try -lt 6; $try++) {
@@ -304,7 +369,7 @@ $summary = @(
     "proof run summary",
     "backend=$Backend commit=$headFull branch=$branch dirty_entries=$($dirty.Count) dirty_first=$($dirty | Select-Object -First 1)",
     "binary=$exe built=$((Get-Item $exe).LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss'))",
-    "env validation=$Validation killswitch_draw=$KillswitchDraw killswitch_clear=$KillswitchClear suppress_draws=$SuppressDraws dump_frames=$DumpFrames",
+    "env validation=$Validation killswitch_draw=$KillswitchDraw killswitch_clear=$KillswitchClear suppress_draws=$SuppressDraws dump_frames=$DumpFrames advance_probe=$AdvanceProbe trace=$Trace",
     "gpu: $gpu",
     "t0=$($t0.ToString('yyyy-MM-dd HH:mm:ss')) trigger_offset_s=$([int]($tTrig - $t0).TotalSeconds) playnow_clicks=$clicks",
     "validation tee ERROR=$errs WARNING=$warns applog ERROR=$appErrs WARNING=$appWarns",
@@ -312,6 +377,8 @@ $summary = @(
     "last_distribution=$lastDist",
     "last_bringup=$lastBringup",
     "last_counters=$lastCounters",
+    "injected_events:",
+    $injectLines,
     "captures:",
     $captureLines,
     "compare_vs_ref=$CompareRef tol=$Tol",
