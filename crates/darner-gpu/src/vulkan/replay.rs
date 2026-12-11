@@ -1537,6 +1537,7 @@ fn make_mirrored_image(
     view_format: u32,
     srv_dim: Option<u32>,
     base_mip: u32,
+    desc_layout: u32,
 ) -> Option<GuestImage> {
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_SUBRESOURCE_FOOTPRINT,
@@ -1641,7 +1642,12 @@ fn make_mirrored_image(
     };
     if !crate::texture::detile_into(&plane.layout, &tiled, linear.as_mut_ptr(), &[part]) {
         if trace_images_on() {
-            tracing::info!("vulkan: image skip detile-failed dxgi={view_format} {width}x{height}");
+            // Layout word splits explicit (0x100|mode, title-chosen)
+            // from suggested (0) XOR picks for the detile project.
+            tracing::info!(
+                "vulkan: image skip detile-failed dxgi={view_format} {width}x{height} layout={desc_layout:#x} swizzle={:?}",
+                plane.layout.desc.swizzle
+            );
         }
         return None;
     }
@@ -1841,7 +1847,7 @@ fn mirrored_placed(
     let rdesc: crate::resource::ResourceDesc = unsafe {
         std::ptr::read_unaligned(res_words.as_ptr() as *const crate::resource::ResourceDesc)
     };
-    let (dimension, alignment, width, height, depth_or_array, mip_levels, res_format, samples, flags) =
+    let (dimension, alignment, width, height, depth_or_array, mip_levels, res_format, samples, flags, desc_layout) =
         rdesc.bridge_fields();
     let view_format = if desc_words[0] != 0 {
         desc_words[0]
@@ -1871,6 +1877,7 @@ fn mirrored_placed(
         view_format,
         Some(desc_words[1]),
         desc_words[3],
+        desc_layout,
     );
     // Only successes are cached: a texture whose pages have not
     // streamed in yet (uncommitted) or whose detile failed this
@@ -1927,7 +1934,7 @@ fn mirrored_image_registry(
         }
         return None;
     };
-    let (dimension, alignment, width, height, depth_or_array, mip_levels, res_format, samples, flags) =
+    let (dimension, alignment, width, height, depth_or_array, mip_levels, res_format, samples, flags, desc_layout) =
         rdesc.bridge_fields();
     let view_format = desc_words
         .map(|d| d[0])
@@ -1958,6 +1965,7 @@ fn mirrored_image_registry(
         view_format,
         srv_dim,
         base_mip,
+        desc_layout,
     );
     // Only successes are cached (see mirrored_placed): failures
     // retry on later frames once pages stream in.
