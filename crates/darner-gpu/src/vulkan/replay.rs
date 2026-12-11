@@ -2538,7 +2538,8 @@ fn record_draw(
             // step starves the list fill, and how many slot indices
             // were held back because no fill wrote that descriptor.
             let mut list_stats = (0u32, 0u32, 0u32, 0u32, 0u32);
-            let written_ref = heap_written.get(&(key.clone(), state.heaps.first().copied().unwrap_or(0)));
+            let heap_obj = state.heaps.first().copied().unwrap_or(0);
+            let written_ref = heap_written.entry((key.clone(), heap_obj)).or_default();
             if b3_list_on() && roots.srvs.contains(&252) && !tables.is_empty() {
                 // Fixed-size zeroed list buffer: shader reads past the
                 // filled span land on zeros (null slot), never past the
@@ -2611,38 +2612,146 @@ fn record_draw(
                                 } else {
                                     (byte_off / 32) as u32
                                 };
-                                // Gate: only emit a slot this execute's
-                                // fills actually wrote (in the binding
-                                // the shader will read it from). An
-                                // emitted-but-unwritten index makes the
-                                // GPU dereference garbage descriptor
-                                // memory (b1e3635 hang: real slot list
-                                // + mostly-unwritten heaps). Held-back
-                                // slots read the null slot (0), which
-                                // reads zero safely.
-                                let safe = written_ref.is_some_and(|w| {
+                                // Targeted fill: tables reference slots
+                                // far past the prefix scans (guest slot
+                                // 552703 observed vs the 8192-slot scan
+                                // cap), so ensure this slot's descriptor
+                                // in THIS pipeline's set now (mirrors and
+                                // images are cache-global; the write is
+                                // per-set, remembered per execute).
+                                let in_array =
+                                    guest_slot < runtime.features.max_sampled_images.max(1);
+                                if in_array
+                                    && crate::descriptor::host::buffer_range(&view).is_some()
+                                    && !written_ref.buffers.contains(&guest_slot)
+                                    && let Some((addr, len)) =
+                                        crate::descriptor::host::buffer_range(&view)
+                                            .filter(|(_, len)| {
+                                                *len > 0 && *len <= u32::MAX as u64
+                                            })
+                                            .and_then(|(addr, len)| {
+                                                guest_buffer(runtime, addr, len as u32)
+                                                    .map(|b| (b, len))
+                                            })
+                                {
+                                    super::descriptor::write_buffer(
+                                        runtime,
+                                        sets[2],
+                                        super::descriptor::HEAP_VIEWS,
+                                        guest_slot,
+                                        vk::DescriptorType::STORAGE_BUFFER,
+                                        addr,
+                                        0,
+                                        len,
+                                    );
+                                    written_ref.buffers.insert(guest_slot);
+                                }
+                                if in_array {
                                     use crate::descriptor::View;
-                                    if crate::descriptor::host::buffer_range(&view).is_some() {
-                                        w.buffers.contains(&guest_slot)
-                                    } else {
-                                        match &view {
-                                            View::Shader(..) => {
-                                                w.sampled.contains(&guest_slot)
+                                    match &view {
+                                        View::Shader(..)
+                                            if !written_ref.sampled.contains(&guest_slot) =>
+                                        {
+                                            if let Some((sampled, _)) =
+                                                mirrored_image(runtime, &view)
+                                            {
+                                                super::descriptor::write_sampled_image(
+                                                    runtime,
+                                                    sets[2],
+                                                    guest_slot,
+                                                    sampled,
+                                                    vk::ImageLayout::GENERAL,
+                                                );
+                                                written_ref.sampled.insert(guest_slot);
                                             }
-                                            View::Unordered(..) => {
-                                                w.storage.contains(&guest_slot)
-                                            }
-                                            View::Placed(unordered, ..) => {
-                                                if *unordered {
-                                                    w.storage.contains(&guest_slot)
-                                                } else {
-                                                    w.sampled.contains(&guest_slot)
-                                                }
-                                            }
-                                            _ => false,
                                         }
+                                        View::Unordered(..)
+                                            if !written_ref.storage.contains(&guest_slot) =>
+                                        {
+                                            if let Some((_, Some(storage))) =
+                                                mirrored_image(runtime, &view)
+                                            {
+                                                super::descriptor::write_image(
+                                                    runtime,
+                                                    sets[2],
+                                                    super::descriptor::HEAP_UAV_IMAGES,
+                                                    guest_slot,
+                                                    vk::DescriptorType::STORAGE_IMAGE,
+                                                    storage,
+                                                    vk::ImageLayout::GENERAL,
+                                                );
+                                                written_ref.storage.insert(guest_slot);
+                                            }
+                                        }
+                                        View::Placed(false, ..)
+                                            if !written_ref.sampled.contains(&guest_slot) =>
+                                        {
+                                            if let Some((sampled, _)) =
+                                                mirrored_image(runtime, &view)
+                                            {
+                                                super::descriptor::write_sampled_image(
+                                                    runtime,
+                                                    sets[2],
+                                                    guest_slot,
+                                                    sampled,
+                                                    vk::ImageLayout::GENERAL,
+                                                );
+                                                written_ref.sampled.insert(guest_slot);
+                                            }
+                                        }
+                                        View::Placed(true, ..)
+                                            if !written_ref.storage.contains(&guest_slot) =>
+                                        {
+                                            if let Some((_, Some(storage))) =
+                                                mirrored_image(runtime, &view)
+                                            {
+                                                super::descriptor::write_image(
+                                                    runtime,
+                                                    sets[2],
+                                                    super::descriptor::HEAP_UAV_IMAGES,
+                                                    guest_slot,
+                                                    vk::DescriptorType::STORAGE_IMAGE,
+                                                    storage,
+                                                    vk::ImageLayout::GENERAL,
+                                                );
+                                                written_ref.storage.insert(guest_slot);
+                                            }
+                                        }
+                                        _ => {}
                                     }
-                                });
+                                }
+                                // Gate: only emit a slot this execute's
+                                // fills (prefix or targeted) actually
+                                // wrote (in the binding the shader will
+                                // read it from). An emitted-but-unwritten
+                                // index makes the GPU dereference garbage
+                                // descriptor memory (b1e3635 hang: real
+                                // slot list + mostly-unwritten heaps).
+                                // Held-back slots read the null slot (0),
+                                // which reads zero safely.
+                                let safe = if crate::descriptor::host::buffer_range(&view)
+                                    .is_some()
+                                {
+                                    written_ref.buffers.contains(&guest_slot)
+                                } else {
+                                    use crate::descriptor::View;
+                                    match &view {
+                                        View::Shader(..) => {
+                                            written_ref.sampled.contains(&guest_slot)
+                                        }
+                                        View::Unordered(..) => {
+                                            written_ref.storage.contains(&guest_slot)
+                                        }
+                                        View::Placed(unordered, ..) => {
+                                            if *unordered {
+                                                written_ref.storage.contains(&guest_slot)
+                                            } else {
+                                                written_ref.sampled.contains(&guest_slot)
+                                            }
+                                        }
+                                        _ => false,
+                                    }
+                                };
                                 if safe {
                                     list[li] = guest_slot;
                                     list_stats.3 += 1;
