@@ -249,6 +249,7 @@ pub(crate) fn show() -> Option<bool> {
             solid_replaced = rep.solid_replaced,
             refused = rep.refused,
             not_recorded = rep.not_recorded,
+            suppressed = rep.suppressed,
             skipped_refused_dispatches = rep.skipped_refused_dispatches,
             approximate = rep.approximate,
             kill_switch = if solid_on { "draw-solid" } else { "off" },

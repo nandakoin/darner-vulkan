@@ -69,6 +69,10 @@ pub const DRAW_SOLID_REPLACED: &str = "replay::draw::solid-replaced";
 /// the same seam: `shader.rs`'s `Refused` reason is logged once per hash).
 pub const DRAW_REFUSED_SHADER: &str = "replay::draw::refused-shader";
 
+/// Resolvable draws not recorded because `DARNER_VULKAN_SUPPRESS_DRAWS`
+/// is on (the negative control; the clear is what presents).
+pub const DRAW_SUPPRESSED: &str = "replay::draw::suppressed";
+
 /// The state a draw needs, accumulated from the state-setting records.
 ///
 /// `#[allow(dead_code)]`: the scaffold carries fields the walker only
@@ -679,6 +683,27 @@ pub fn solid_draw_asked() -> bool {
     SOLID_DRAW.load(Ordering::Relaxed)
 }
 
+/// The suppress-draws toggle (negative control): when set, `execute`
+/// walks the stream but records no draws, so the presented frame is the
+/// guest clear alone. The proof script's suppress pair uses it to show a
+/// colour match came from the draws, not the clear. Read once from
+/// `DARNER_VULKAN_SUPPRESS_DRAWS` (same spelling family).
+static SUPPRESS_DRAWS: AtomicBool = AtomicBool::new(false);
+
+pub fn draws_suppressed() -> bool {
+    static INIT: AtomicBool = AtomicBool::new(false);
+    if !INIT.load(Ordering::Relaxed) {
+        if matches!(
+            std::env::var("DARNER_VULKAN_SUPPRESS_DRAWS").as_deref(),
+            Ok("1" | "true" | "on" | "yes")
+        ) {
+            SUPPRESS_DRAWS.store(true, Ordering::Relaxed);
+        }
+        INIT.store(true, Ordering::Relaxed);
+    }
+    SUPPRESS_DRAWS.load(Ordering::Relaxed)
+}
+
 /// The magenta proof-2a colour, linear RGBA.
 pub const MAGENTA: [f32; 4] = [1.0, 0.0, 1.0, 1.0];
 
@@ -793,6 +818,9 @@ pub struct ExecReport {
     pub skipped_refused_dispatches: u32,
     /// The pipeline key of the first (recorded) draw, for the log.
     pub first_draw_pipeline: Option<String>,
+    /// Resolvable draws suppressed by `DARNER_VULKAN_SUPPRESS_DRAWS`
+    /// (negative control; the guest clear presents alone).
+    pub suppressed: u32,
     /// Whether the picture is approximate (any skipped refused dispatch).
     pub approximate: bool,
 }
@@ -823,6 +851,7 @@ pub fn execute(
     let mut recorded_first = false;
 
     let solid_on = solid_draw_asked();
+    let suppressed = draws_suppressed();
 
     for r in stream {
         match r {
@@ -867,6 +896,18 @@ pub fn execute(
                 vertices,
                 instances,
                 ..
+            } if suppressed => {
+                // Negative control: count the resolvable draw, record
+                // nothing; the guest clear presents alone.
+                if state.draw_block_reason(false).is_none() {
+                    rep.suppressed += 1;
+                    coverage::skipped(DRAW_SUPPRESSED);
+                }
+            }
+            Record::Draw {
+                vertices,
+                instances,
+                ..
             } => {
                 record_draw(
                     runtime,
@@ -880,6 +921,16 @@ pub fn execute(
                     &mut recorded_first,
                     &mut rep,
                 );
+            }
+            Record::DrawIndexed {
+                indices,
+                instances,
+                ..
+            } if suppressed => {
+                if state.draw_block_reason(true).is_none() {
+                    rep.suppressed += 1;
+                    coverage::skipped(DRAW_SUPPRESSED);
+                }
             }
             Record::DrawIndexed {
                 indices,
