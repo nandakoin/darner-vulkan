@@ -1201,7 +1201,7 @@ fn fill_heap_buffers(runtime: &Runtime, set: vk::DescriptorSet, heap: u64) {
                     run.clear();
                 }
                 consecutive_none += 1;
-                if consecutive_none > 64 {
+                if consecutive_none > 1024 {
                     break;
                 }
             }
@@ -1672,9 +1672,85 @@ fn make_mirrored_image(
     })
 }
 
+/// Mirror cache for placed-memory textures, keyed by
+/// (guest memory address, view DXGI format).
+static PLACED_IMAGES: LazyLock<
+    Mutex<std::collections::HashMap<(u64, u32), Option<GuestImage>>>,
+> = LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+/// Mirrors a texture the title placed in its own memory: the view
+/// words carry the resource description and the memory address
+/// (desc[10..11]), so no registry object is needed — the dominant
+/// heap view kind in-game (placed=32 of the first 65 slots).
+fn mirrored_placed(
+    runtime: &Runtime,
+    res_words: &[u32; 14],
+    desc_words: &[u32; 16],
+) -> Option<(vk::ImageView, Option<vk::ImageView>)> {
+    let addr = u64::from(desc_words[10]) | u64::from(desc_words[11]) << 32;
+    if addr == 0 {
+        return None;
+    }
+    // SAFETY: 14 words = the 56-byte ResourceDesc layout.
+    let rdesc: crate::resource::ResourceDesc = unsafe {
+        std::ptr::read_unaligned(res_words.as_ptr() as *const crate::resource::ResourceDesc)
+    };
+    let (dimension, alignment, width, height, depth_or_array, mip_levels, res_format, samples, flags) =
+        rdesc.bridge_fields();
+    let view_format = if desc_words[0] != 0 {
+        desc_words[0]
+    } else {
+        res_format
+    };
+    let key = (addr, view_format);
+    {
+        let held = PLACED_IMAGES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = held.get(&key) {
+            return entry.as_ref().map(|g| (g.sampled, g.storage));
+        }
+    }
+    let made = make_mirrored_image(
+        runtime,
+        addr as *const u8,
+        &rdesc,
+        dimension,
+        alignment,
+        width,
+        height,
+        depth_or_array,
+        mip_levels,
+        res_format,
+        samples,
+        flags,
+        view_format,
+        Some(desc_words[1]),
+        desc_words[3],
+    );
+    let mut held = PLACED_IMAGES.lock().unwrap_or_else(|e| e.into_inner());
+    held.entry(key)
+        .or_insert(made)
+        .as_ref()
+        .map(|g| (g.sampled, g.storage))
+}
+
 /// The mirrored views for one guest heap record's view, if it is a
-/// texture this bridge covers: `(sampled, storage)`.
+/// texture this bridge covers: `(sampled, storage)`. Registry
+/// objects first; placed-memory views fall back to mirroring from
+/// the placed memory itself.
 fn mirrored_image(
+    runtime: &Runtime,
+    view: &crate::descriptor::View,
+) -> Option<(vk::ImageView, Option<vk::ImageView>)> {
+    if let Some(out) = mirrored_image_registry(runtime, view) {
+        return Some(out);
+    }
+    if let crate::descriptor::View::Placed(_, res_words, desc_words) = view {
+        return mirrored_placed(runtime, res_words, desc_words);
+    }
+    None
+}
+
+fn mirrored_image_registry(
     runtime: &Runtime,
     view: &crate::descriptor::View,
 ) -> Option<(vk::ImageView, Option<vk::ImageView>)> {
@@ -1795,7 +1871,7 @@ fn fill_heap_images(runtime: &Runtime, set: vk::DescriptorSet, heap: u64) {
             None => {
                 skipped += 1;
                 consecutive_none += 1;
-                if consecutive_none > 64 {
+                if consecutive_none > 1024 {
                     break;
                 }
             }
