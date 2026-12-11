@@ -1903,6 +1903,8 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
 /// `BeginQuery(heap, type, index)`: an occlusion query runs on the host
 /// (`crate::query`).
 extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
+    #[cfg(feature = "vulkan")]
+    crate::vulkan::record_cmd(this as usize, crate::vulkan::guest_cmds::Record::Other("BeginQuery"));
     if let Some(host) = host_list(this) {
         crate::query::begin(host, heap, kind, index);
     }
@@ -1910,6 +1912,8 @@ extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
 
 /// `EndQuery(heap, type, index)`, likewise.
 extern "system" fn end_query(this: This, heap: This, kind: u32, index: u32) {
+    #[cfg(feature = "vulkan")]
+    crate::vulkan::record_cmd(this as usize, crate::vulkan::guest_cmds::Record::Other("EndQuery"));
     if let Some(host) = host_list(this) {
         crate::query::end(host, heap, kind, index);
     }
@@ -1937,6 +1941,8 @@ extern "system" fn resolve_queries(
     offset: u64,
 ) {
     let _zone = darner_tracy::zone_fine!("list: resolve queries");
+    #[cfg(feature = "vulkan")]
+    crate::vulkan::record_cmd(this as usize, crate::vulkan::guest_cmds::Record::Other("ResolveQueries"));
     use crate::query::{BINARY_OCCLUSION as BINARY, OCCLUSION, PIPELINE_STATISTICS, TIMESTAMP};
     let Some((data, size)) = crate::resource::buffer_bytes(buffer) else {
         return;
@@ -2122,6 +2128,8 @@ mod state {
         with_state(this, |list, s| s.set_stencil_ref(list, reference));
     }
     pub(super) extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
+        #[cfg(feature = "vulkan")]
+        crate::vulkan::record_cmd(this as usize, crate::vulkan::guest_cmds::Record::Other("SetDepthBounds"));
         with_state(this, |list, s| s.set_depth_bounds(list, min, max));
     }
     pub(super) extern "system" fn quad_mask(this: This, mask: u64) {

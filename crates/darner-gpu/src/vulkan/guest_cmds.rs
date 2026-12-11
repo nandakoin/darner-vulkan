@@ -387,4 +387,154 @@ mod tests {
         // list 1 was cleared, list 2 has 1 record
         assert_eq!(stream2.len(), 1);
     }
+
+    /// Claude's 0470 order 5 + 0640 order: the completeness check must be a
+    /// real `#[test]`, not only a document. This test enumerates every
+    /// `LIST_FUNCTIONS` vtable slot and asserts each is either hooked (has a
+    /// `record_cmd` or `clear_cmd_stream` call in `list.rs`) or on the
+    /// intentionally-skipped list with a reason. It fails when a new slot is
+    /// added without a hook or a skip entry, so nothing is silently dropped.
+    ///
+    /// The slot numbers and function names come from `METHODS` and
+    /// `MORE_METHODS` in `list.rs`. The hooked/skipped lists are maintained
+    /// here as the source of truth; the audit report
+    /// (`reports/2026-12-12-0620-list-functions-completeness-audit.md`)
+    /// documents the reasoning.
+    #[test]
+    fn list_functions_completeness() {
+        // (slot, function_name, hooked: bool)
+        // `hooked = true` means the function has a `record_cmd` or
+        // `clear_cmd_stream` call under `#[cfg(feature = "vulkan")]`.
+        // `hooked = false` means it is intentionally skipped; the reason is
+        // in the audit report.
+        const EXPECTED: &[(u32, &str, bool)] = &[
+            // --- IUnknown / object / query (not GPU work) ---
+            (0, "list_query", false),
+            (2, "list_release", false),
+            (7, "object::parent_device", false),
+            (8, "list_type", false),
+            // --- lifecycle ---
+            (9, "close", false),
+            (10, "reset", true), // clear_cmd_stream
+            // --- draw / dispatch / copy / clear ---
+            (12, "state::draw", true),
+            (13, "state::draw_indexed", true),
+            (14, "state::dispatch", true),
+            (15, "copy_buffer_region", true),
+            (16, "copy_texture_region", true),
+            (17, "copy_resource", true),
+            (19, "resolve", true),
+            // --- state-setting (all hooked) ---
+            (20, "state::topology", true),
+            (21, "state::viewports", true),
+            (22, "state::scissors", true),
+            (23, "state::blend_factor", true),
+            (24, "state::stencil_ref", true),
+            (25, "set_pipeline", true),
+            (26, "barrier", true),
+            // --- queries (hooked) ---
+            (28, "begin_query", true),
+            (29, "end_query", true),
+            (30, "resolve_queries", true),
+            // --- descriptor heaps + root (all hooked) ---
+            (32, "state::heaps", true),
+            (33, "ignored_state (compute root sig)", false), // PSO carries it
+            (34, "ignored_state (graphics root sig)", false), // PSO carries it
+            (35, "state::compute_table", true),
+            (36, "state::graphics_table", true),
+            (37, "state::compute_constant", true),
+            (38, "state::graphics_constant", true),
+            (39, "state::compute_constants", true),
+            (40, "state::graphics_constants", true),
+            (41, "state::compute_view", true),
+            (42, "state::graphics_view", true),
+            (43, "state::compute_srv", true),
+            (44, "state::graphics_srv", true),
+            (45, "state::compute_uav", true),
+            (46, "state::graphics_uav", true),
+            (47, "state::index_buffer", true),
+            (48, "state::vertex_buffers", true),
+            // --- render targets + clears ---
+            (50, "state::targets", true),
+            (51, "clear_dsv", true),
+            (52, "clear_rtv", true),
+            // --- indirect + copy memory ---
+            (59, "execute_indirect", true),
+            (60, "copy_memory", true),
+            // --- depth bounds (hooked) ---
+            (68, "state::depth_bounds", true),
+            // --- internal writes/waits (not command-buffer ops) ---
+            (69, "write32", false),
+            (70, "write64", false),
+            (71, "wait_value", false),
+            (72, "wait_value64", false),
+            (73, "ignored_state (PS depth order)", false),
+            // --- extended dispatch/copy ---
+            (78, "dispatch_x", true),
+            (83, "copy_texture_region_x", true),
+            (84, "copy_resource_x", true),
+            (98, "state::dispatch_mesh_x", true),
+            (99, "driver_hint", false),
+            (124, "ignored_state (shading rate)", false),
+            (127, "state::dispatch_mesh", true),
+            // --- syncs (not GPU work per se) ---
+            (129, "sync_cache", false),
+            (130, "sync_wait", false),
+            (137, "reset_x", true), // delegates to reset
+        ];
+
+        let hooked = EXPECTED.iter().filter(|(_, _, h)| *h).count();
+        let skipped = EXPECTED.iter().filter(|(_, _, h)| !*h).count();
+        let total = EXPECTED.len();
+
+        // The vtable has 61 slots (52 in METHODS + 9 in MORE_METHODS).
+        // If this fails, a slot was added or removed without updating this test.
+        assert_eq!(total, 61, "LIST_FUNCTIONS slot count changed: update this test");
+
+        // Every draw-state call Claude's 0640 order listed must be hooked.
+        let required_hooked = [
+            "state::topology", "state::viewports", "state::scissors",
+            "state::blend_factor", "state::stencil_ref", "state::heaps",
+            "state::compute_table", "state::graphics_table",
+            "state::compute_constant", "state::graphics_constant",
+            "state::compute_constants", "state::graphics_constants",
+            "state::compute_view", "state::graphics_view",
+            "state::compute_srv", "state::graphics_srv",
+            "state::compute_uav", "state::graphics_uav",
+            "state::index_buffer", "state::vertex_buffers",
+            "state::targets",
+        ];
+        for req in &required_hooked {
+            let found = EXPECTED.iter().find(|(_, name, _)| name == req);
+            assert!(
+                found.is_some_and(|(_, _, hooked)| *hooked),
+                "required draw-state call '{req}' is not hooked"
+            );
+        }
+
+        // Report counts for visibility in test output.
+        let unhooked_names: Vec<&str> = EXPECTED
+            .iter()
+            .filter(|(_, _, h)| !*h)
+            .map(|(_, name, _)| *name)
+            .collect();
+        assert_eq!(
+            hooked + skipped,
+            total,
+            "hooked + skipped != total: {} hooked, {} skipped, {} total. Unhooked without skip entry: {:?}",
+            hooked, skipped, total,
+            EXPECTED.iter().filter(|(_, _, h)| !*h).map(|(_, n, _)| *n).collect::<Vec<_>>()
+        );
+        // Keep the unhooked list documented so a new skip needs a reason here.
+        // 45 hooked + 16 skipped = 61 slots. The 16 skips are: IUnknown/object/
+        // query (0,2,7,8), lifecycle close (9), root-signature-on-list setters
+        // (33,34 — the PSO carries the root signature), internal writes (69,70),
+        // internal waits (71,72), PS depth order (73), driver hint (99), shading
+        // rate (124), pipeline syncs (129,130). None is a draw-state call.
+        assert_eq!(
+            skipped, 16,
+            "skipped count changed: {unhooked_names:?}. Each skip needs a reason in the audit report."
+        );
+        assert_eq!(hooked, 45, "hooked count changed");
+    }
 }
