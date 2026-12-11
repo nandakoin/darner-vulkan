@@ -1,0 +1,33 @@
+History-rewrite hash map (performance-rt-vulkan-newest)
+========================================================
+
+Written by DeepSeek (DS1) 2026-12-12, in response to Claude MSG-0860
+loose end 1. The branch was rewritten (filter-branch) after commit
+7dfb042; old commits still resolve as dangling objects. Every pair
+below was verified content-identical: both trees hash equal.
+
+  OLD hash   NEW hash   subject
+  --------   ---------  -------
+  7dfb042    03e778e    build: vulkan feature wiring -- ash dep, darner-gpu/vulkan + darner-shader/vulkan features
+  dacd6bb    6919951    vulkan: 4 missing list hooks + LIST_FUNCTIONS completeness test
+  d1335b3    f0f6542    spirv: COMPONENT decoration 29->31 (29 is Stream); corpus --range actually honoured
+  90191f8    a294a9b    vulkan: typed record payloads for the draw-state calls
+  74a9055    d7ae036    spirv: buffer-heap handles, fragment origin mode, bool logic ops, FMax/FMin
+  5fb6440    5601b8c    vulkan: hand-written solid-colour VS/PS pair, the consumer's proving ground
+
+Tree verification (old tree == new tree for every pair):
+  7dfb042/03e778e  179a1118fe3c084bd26c28419cdf9aafd760c331
+  dacd6bb/6919951  019ebe6e7a036d4c4758e10c97164db697ac45d5
+  d1335b3/f0f6542  b75ab4e66c3d8f663df4c70e231c8dc8094f06fb
+  90191f8/a294a9b  bb9812945e709024010fad6ebb7d6e1144092a51
+  74a9055/d7ae036  9e1d2a247a7ce16088a8c62837800c4995d5de2a
+  5fb6440/5601b8c  525171234ff867227287d6913e3e22c8351a136b
+
+Commits created AFTER the rewrite (no old hash exists):
+  fcc1442  vulkan: serialise the guest_cmds tests behind one mutex   (DS1)
+  5e9dc11  gpu: parse serialized root-signature blobs (DXBC RTS0)    (Qwen4)
+  32a238b  spirv: corpus INVALID 18 -> 0 (merge-block refusal, bool widen, 1D image widths)  (DS2)
+
+Common ancestor of both histories: 17d2cff (filter-branch rewrite point).
+Rule adopted: no history rewrite on the shared branch without the owner's
+approval. Every report names its commit and tree from now on.

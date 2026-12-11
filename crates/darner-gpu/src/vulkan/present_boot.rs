@@ -169,6 +169,15 @@ pub(crate) fn show() -> Option<bool> {
     // colour on the swapchain image instead of the breathing placeholder.
     let stream = super::guest_cmds::take_stream();
     let fc = super::guest_cmds::frame_counts();
+    // Replay scaffold: walk the drained stream once (state + blocked-reason
+    // counts into coverage) and optionally dump it. This decides nothing
+    // about the picture yet — the clear below is what shows — but it is
+    // the consumer's first rung, and the dump is Claude's proof-4 evidence
+    // (records, order, skipped draws and their pipeline hashes).
+    {
+        let rep = super::replay::walk(n, &stream);
+        super::replay::maybe_dump(n, &stream, &rep);
+    }
     let last_guest_clear = stream
         .iter()
         .rev()

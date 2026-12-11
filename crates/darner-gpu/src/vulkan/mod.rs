@@ -45,6 +45,7 @@ pub(crate) mod memory;
 pub(crate) mod pipeline;
 pub(crate) mod present_boot;
 pub(crate) mod record;
+pub(crate) mod replay;
 pub(crate) mod resource;
 pub(crate) mod retire;
 pub(crate) mod shader;
