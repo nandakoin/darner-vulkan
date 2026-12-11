@@ -1015,9 +1015,28 @@ fn guest_buffer(runtime: &Runtime, addr: u64, size: u32) -> Option<vk::Buffer> {
 static RECT_SCRATCH: LazyLock<Mutex<Option<(vk::Buffer, vk::DeviceMemory, u64)>>> =
     LazyLock::new(|| Mutex::new(None));
 
+/// The list-buffer twin of [`rect_scratch_buffer`]: SEPARATE storage.
+/// Rect vertices and list contents are both recorded into the same
+/// command buffer and read at execution time — sharing one buffer
+/// meant loading rects read list dwords (and vice versa), the
+/// ff89702/8b86d5f device-lost interaction.
+fn list_buffer(runtime: &Runtime, bytes: &[u8]) -> Option<vk::Buffer> {
+    static SCRATCH: LazyLock<Mutex<Option<(vk::Buffer, vk::DeviceMemory, u64)>>> =
+        LazyLock::new(|| Mutex::new(None));
+    scratch_buffer(runtime, &SCRATCH, bytes)
+}
+
 fn rect_scratch_buffer(runtime: &Runtime, bytes: &[u8]) -> Option<vk::Buffer> {
+    scratch_buffer(runtime, &RECT_SCRATCH, bytes)
+}
+
+fn scratch_buffer(
+    runtime: &Runtime,
+    slot: &LazyLock<Mutex<Option<(vk::Buffer, vk::DeviceMemory, u64)>>>,
+    bytes: &[u8],
+) -> Option<vk::Buffer> {
     let device = runtime.device();
-    let mut held = RECT_SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
+    let mut held = slot.lock().unwrap_or_else(|e| e.into_inner());
     let (buffer, memory, capacity) = match *held {
         Some((b, m, cap)) if cap >= bytes.len() as u64 => (b, m, cap),
         _ => {
@@ -1151,6 +1170,137 @@ fn fill_heap_buffers(runtime: &Runtime, set: vk::DescriptorSet, heap: u64) {
         }
     }
     flush(runtime, set, run_start, &run);
+}
+
+/// VkSampler cache keyed by the guest sampler description words
+/// (13 PC / 27 console, kind-tagged). Process-lifetime like pipelines.
+static SAMPLER_CACHE: LazyLock<
+    Mutex<std::collections::HashMap<Vec<u32>, vk::Sampler>>,
+> = LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+/// The VkSampler for a guest sampler description (PC 13-word form as
+/// a D3D12_SAMPLER_DESC, or console 27-word form via sampler::console).
+fn vk_sampler_for(
+    runtime: &Runtime,
+    key: &[u32],
+    desc: &windows::Win32::Graphics::Direct3D12::D3D12_SAMPLER_DESC,
+) -> Option<vk::Sampler> {
+    {
+        let held = SAMPLER_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = held.get(key) {
+            return Some(*s);
+        }
+    }
+    use windows::Win32::Graphics::Direct3D12::*;
+    let filter = desc.Filter.0 as u32;
+    let aniso = filter & 0x55 == 0x55 && desc.MaxAnisotropy > 1;
+    let lin = |bit: u32| {
+        if filter & bit != 0 {
+            vk::Filter::LINEAR
+        } else {
+            vk::Filter::NEAREST
+        }
+    };
+    let addr = |m: D3D12_TEXTURE_ADDRESS_MODE| match m {
+        x if x == D3D12_TEXTURE_ADDRESS_MODE_WRAP => vk::SamplerAddressMode::REPEAT,
+        x if x == D3D12_TEXTURE_ADDRESS_MODE_CLAMP => vk::SamplerAddressMode::CLAMP_TO_EDGE,
+        x if x == D3D12_TEXTURE_ADDRESS_MODE_MIRROR => vk::SamplerAddressMode::MIRRORED_REPEAT,
+        x if x == D3D12_TEXTURE_ADDRESS_MODE_BORDER => {
+            vk::SamplerAddressMode::CLAMP_TO_BORDER
+        }
+        _ => vk::SamplerAddressMode::MIRROR_CLAMP_TO_EDGE,
+    };
+    let reduction = (filter >> 7) & 0x3;
+    let (compare_on, compare_op) = if reduction == 1 {
+        let op = match desc.ComparisonFunc {
+            x if x == D3D12_COMPARISON_FUNC_NEVER => vk::CompareOp::NEVER,
+            x if x == D3D12_COMPARISON_FUNC_LESS => vk::CompareOp::LESS,
+            x if x == D3D12_COMPARISON_FUNC_EQUAL => vk::CompareOp::EQUAL,
+            x if x == D3D12_COMPARISON_FUNC_LESS_EQUAL => vk::CompareOp::LESS_OR_EQUAL,
+            x if x == D3D12_COMPARISON_FUNC_GREATER => vk::CompareOp::GREATER,
+            x if x == D3D12_COMPARISON_FUNC_NOT_EQUAL => vk::CompareOp::NOT_EQUAL,
+            x if x == D3D12_COMPARISON_FUNC_GREATER_EQUAL => {
+                vk::CompareOp::GREATER_OR_EQUAL
+            }
+            _ => vk::CompareOp::ALWAYS,
+        };
+        (true, op)
+    } else {
+        (false, vk::CompareOp::ALWAYS)
+    };
+    let border = match desc.BorderColor {
+        [0.0, 0.0, 0.0, 0.0] => vk::BorderColor::FLOAT_TRANSPARENT_BLACK,
+        [0.0, 0.0, 0.0, 1.0] => vk::BorderColor::FLOAT_OPAQUE_BLACK,
+        [1.0, 1.0, 1.0, 1.0] => vk::BorderColor::FLOAT_OPAQUE_WHITE,
+        _ => vk::BorderColor::FLOAT_OPAQUE_BLACK,
+    };
+    let info = vk::SamplerCreateInfo::default()
+        .mag_filter(lin(0x4))
+        .min_filter(lin(0x10))
+        .mipmap_mode(if filter & 0x1 != 0 {
+            vk::SamplerMipmapMode::LINEAR
+        } else {
+            vk::SamplerMipmapMode::NEAREST
+        })
+        .address_mode_u(addr(desc.AddressU))
+        .address_mode_v(addr(desc.AddressV))
+        .address_mode_w(addr(desc.AddressW))
+        .mip_lod_bias(desc.MipLODBias)
+        .anisotropy_enable(aniso)
+        .max_anisotropy(desc.MaxAnisotropy.clamp(1, 16) as f32)
+        .compare_enable(compare_on)
+        .compare_op(compare_op)
+        .min_lod(desc.MinLOD)
+        .max_lod(desc.MaxLOD)
+        .border_color(border)
+        .unnormalized_coordinates(false);
+    // SAFETY: plain creation.
+    let sampler = unsafe { runtime.device().create_sampler(&info, None) }.ok()?;
+    let mut held = SAMPLER_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    Some(*held.entry(key.to_vec()).or_insert(sampler))
+}
+
+/// Fills set-2 HEAP_SAMPLERS slots from one guest sampler heap
+/// (B3 stage 3b): records resolve via view_from to Sampler /
+/// ConsoleSampler views, each becomes a cached VkSampler.
+fn fill_sampler_heap(runtime: &Runtime, set: vk::DescriptorSet, heap: u64) {
+    use windows::Win32::Graphics::Direct3D12::D3D12_SAMPLER_DESC;
+    let mut consecutive_none = 0u32;
+    for i in 0..8192u32 {
+        // Sampler heap increment is 16 bytes (descriptor.rs increment()).
+        let Some(words) = guest_desc_words(heap + i as u64 * 16) else {
+            break;
+        };
+        let resolved = crate::descriptor::view_from(words).and_then(|view| match view {
+            crate::descriptor::View::Sampler(w) => {
+                // SAFETY: 13 words = the 52-byte PC sampler desc.
+                let desc: D3D12_SAMPLER_DESC =
+                    unsafe { std::ptr::read_unaligned(w.as_ptr() as *const D3D12_SAMPLER_DESC) };
+                let mut key = vec![0u32];
+                key.extend_from_slice(&w);
+                vk_sampler_for(runtime, &key, &desc).map(|s| (s, w.to_vec()))
+            }
+            crate::descriptor::View::ConsoleSampler(w) => {
+                let desc = crate::sampler::console(&w);
+                let mut key = vec![1u32];
+                key.extend_from_slice(&w);
+                vk_sampler_for(runtime, &key, &desc).map(|s| (s, w.to_vec()))
+            }
+            _ => None,
+        });
+        match resolved {
+            Some((sampler, _)) => {
+                consecutive_none = 0;
+                super::descriptor::write_sampler(runtime, set, i, sampler);
+            }
+            None => {
+                consecutive_none += 1;
+                if consecutive_none > 64 {
+                    break;
+                }
+            }
+        }
+    }
 }
 
 /// What one [`execute`] call did, for the log line. Counted into coverage
@@ -1612,6 +1762,14 @@ fn record_draw(
                 fill_heap_buffers(runtime, sets[2], h);
                 heap_done.push((key.clone(), h));
             }
+            // Sampler heap fills (stage 3b): second shader-visible heap.
+            if bind_mask & 4 != 0
+                && let Some(h) = state.heaps.get(1).copied()
+                && !heap_done.contains(&(key.clone(), h))
+            {
+                fill_sampler_heap(runtime, sets[2], h);
+                heap_done.push((key.clone(), h));
+            }
             // Set-1 shadow writes: direct roots (stage 1, engine-known
             // sizes via rootsize::bound, consumed per bind) + root
             // tables (stage 2 below, guest heap records parsed at draw).
@@ -1759,7 +1917,7 @@ fn record_draw(
                     for d in &list {
                         bytes.extend_from_slice(&d.to_le_bytes());
                     }
-                    if let Some(buf) = rect_scratch_buffer(runtime, &bytes) {
+                    if let Some(buf) = list_buffer(runtime, &bytes) {
                         super::descriptor::write_buffer(
                             runtime,
                             sets[1],
