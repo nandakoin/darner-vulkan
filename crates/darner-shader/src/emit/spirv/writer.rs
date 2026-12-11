@@ -549,13 +549,17 @@ pub(crate) fn write(
     // the block order the structurer chose, so the body reads in id order.
     let mut inst_ids: Vec<Id> = vec![0; module.insts.len()];
     // First pass: structured blocks (in `flow.order`).
+    let mut pass1_count = 0u32;
     for &b in &flow.order {
         let mb = module.block_map.get(b).copied().unwrap_or(b);
         let block = &module.blocks[mb];
         for &i in block.phis.iter().chain(&block.body) {
             let inst = &module.insts[i as usize];
-            if !module.is_void(inst.ty) {
-                inst_ids[i as usize] = ids.take();
+            if !module.is_void(inst.ty) && !is_handle_call(module, inst) {
+                if inst_ids[i as usize] == 0 {
+                    inst_ids[i as usize] = ids.take();
+                    pass1_count += 1;
+                }
             }
         }
     }
@@ -569,6 +573,7 @@ pub(crate) fn write(
         .iter()
         .map(|&b| module.block_map.get(b).copied().unwrap_or(b))
         .collect();
+    let mut pass2_count = 0u32;
     for b in 0..module.blocks.len() {
         if in_order.contains(&b) {
             continue;
@@ -576,11 +581,13 @@ pub(crate) fn write(
         let block = &module.blocks[b];
         for &i in block.phis.iter().chain(&block.body) {
             let inst = &module.insts[i as usize];
-            if !module.is_void(inst.ty) && inst_ids[i as usize] == 0 {
+            if !module.is_void(inst.ty) && !is_handle_call(module, inst) && inst_ids[i as usize] == 0 {
                 inst_ids[i as usize] = ids.take();
+                pass2_count += 1;
             }
         }
     }
+    eprintln!("spirv: pass1={} pass2={} insts={}", pass1_count, pass2_count, module.insts.len());
 
     // The resource kind of each descriptor-heap handle, keyed by its result id,
     // so `emit_intrinsic` knows whether a `createHandleFromHeap` reads the image
@@ -1833,17 +1840,18 @@ pub(crate) fn write(
 // would add a layer to the emitter's hot path without making a call site
 // clearer, since every caller already holds them separately.
 #[allow(clippy::too_many_arguments)]
-/// Stub: DS2's in-progress void-typed instruction emitter. Returns Ok so the
-/// build works; DS2 fills in the real logic.
+/// Stub: DS2's in-progress void-typed instruction emitter. Returns an error
+/// naming the missing operation so unsupported shaders are refused and counted,
+/// never emitted wrong (Claude's 0520 order: no silent no-op stubs).
 fn emit_op_void(
     _w: &mut Words,
     _module: &crate::emit::bitcode::View<'_>,
     _ids: &mut Ids,
     _res: &Res,
-    _inst: &crate::emit::bitcode::Inst,
+    inst: &crate::emit::bitcode::Inst,
     _operand: &impl Fn(V) -> Id,
 ) -> Result<(), Unwritable> {
-    Ok(())
+    Err(Unwritable::Intrinsic)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3548,6 +3556,25 @@ fn value_id(
             let _ = (module, type_ids);
             0
         }
+    }
+}
+
+/// Whether an instruction is a handle-creation call whose result is not
+/// emitted as a SPIR-V value. `createHandleFromBinding` and `annotateHandle`
+/// return `Ok(())` in `emit_op` without writing a result instruction, because
+/// the handle is resolved through the resource interface (descriptor
+/// variables), not as an SSA value. If such an instruction has a non-void
+/// type, allocating an id for it would produce an "ID has not been defined"
+/// error in `spirv-val`, because the id is never emitted.
+fn is_handle_call(
+    module: &crate::emit::bitcode::View<'_>,
+    inst: &crate::emit::bitcode::Inst,
+) -> bool {
+    if let crate::emit::bitcode::Op::Call(f, _) = &inst.op {
+        let name = super::intrinsics::short_name(super::intrinsics::call_name(module, *f));
+        name == "createHandleFromBinding" || name == "annotateHandle"
+    } else {
+        false
     }
 }
 

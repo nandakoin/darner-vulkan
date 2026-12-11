@@ -2088,6 +2088,8 @@ mod state {
     }
 
     pub(super) extern "system" fn topology(this: This, topology: u32) {
+        #[cfg(feature = "vulkan")]
+        crate::vulkan::record_cmd(this as usize, crate::vulkan::guest_cmds::Record::Other("SetTopology"));
         with_state(this, |list, s| s.set_topology(list, topology));
     }
     pub(super) extern "system" fn viewports(
@@ -2095,20 +2097,28 @@ mod state {
         count: u32,
         viewports: *const D3D12_VIEWPORT,
     ) {
+        #[cfg(feature = "vulkan")]
+        crate::vulkan::record_cmd(this as usize, crate::vulkan::guest_cmds::Record::Other("SetViewports"));
         // (Through the draw state, which keeps them for the host list
         // that continues this one after a cut: `State::replay`.)
         with_state(this, |list, s| s.set_viewports(list, items(viewports, count)));
     }
     pub(super) extern "system" fn scissors(this: This, count: u32, rects: *const RECT) {
+        #[cfg(feature = "vulkan")]
+        crate::vulkan::record_cmd(this as usize, crate::vulkan::guest_cmds::Record::Other("SetScissors"));
         with_state(this, |list, s| s.set_scissors(list, items(rects, count)));
     }
     pub(super) extern "system" fn blend_factor(this: This, factor: *const [f32; 4]) {
+        #[cfg(feature = "vulkan")]
+        crate::vulkan::record_cmd(this as usize, crate::vulkan::guest_cmds::Record::Other("SetBlendFactor"));
         with_state(this, |list, s| {
             // SAFETY: the title passes four floats or null.
             s.set_blend_factor(list, unsafe { factor.as_ref() })
         });
     }
     pub(super) extern "system" fn stencil_ref(this: This, reference: u32) {
+        #[cfg(feature = "vulkan")]
+        crate::vulkan::record_cmd(this as usize, crate::vulkan::guest_cmds::Record::Other("SetStencilRef"));
         with_state(this, |list, s| s.set_stencil_ref(list, reference));
     }
     pub(super) extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
@@ -2118,17 +2128,25 @@ mod state {
         with_state(this, |_, s| s.set_quad_mask(mask));
     }
     pub(super) extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
+        #[cfg(feature = "vulkan")]
+        crate::vulkan::record_cmd(this as usize, crate::vulkan::guest_cmds::Record::Other("SetDescriptorHeaps"));
         with_state(this, |_, s| s.set_heaps(items(heaps, count)));
     }
     pub(super) extern "system" fn compute_table(this: This, slot: u32, handle: u64) {
         let _zone = darner_tracy::zone_fine!("list: table");
+        #[cfg(feature = "vulkan")]
+        crate::vulkan::record_cmd(this as usize, crate::vulkan::guest_cmds::Record::Other("SetComputeRootTable"));
         with_state(this, |_, s| s.set_table(true, slot, handle));
     }
     pub(super) extern "system" fn graphics_table(this: This, slot: u32, handle: u64) {
         let _zone = darner_tracy::zone_fine!("list: table");
+        #[cfg(feature = "vulkan")]
+        crate::vulkan::record_cmd(this as usize, crate::vulkan::guest_cmds::Record::Other("SetGraphicsRootTable"));
         with_state(this, |_, s| s.set_table(false, slot, handle));
     }
     pub(super) extern "system" fn compute_constant(this: This, slot: u32, value: u32, offset: u32) {
+        #[cfg(feature = "vulkan")]
+        crate::vulkan::record_cmd(this as usize, crate::vulkan::guest_cmds::Record::Other("SetComputeRootConstant"));
         with_state(this, |_, s| s.set_constants(true, slot, &[value], offset));
     }
     pub(super) extern "system" fn graphics_constant(
@@ -2137,6 +2155,8 @@ mod state {
         value: u32,
         offset: u32,
     ) {
+        #[cfg(feature = "vulkan")]
+        crate::vulkan::record_cmd(this as usize, crate::vulkan::guest_cmds::Record::Other("SetGraphicsRootConstant"));
         with_state(this, |_, s| s.set_constants(false, slot, &[value], offset));
     }
     pub(super) extern "system" fn compute_constants(
@@ -2147,6 +2167,8 @@ mod state {
         offset: u32,
     ) {
         let _zone = darner_tracy::zone_fine!("list: constants");
+        #[cfg(feature = "vulkan")]
+        crate::vulkan::record_cmd(this as usize, crate::vulkan::guest_cmds::Record::Other("SetComputeRootConstants"));
         with_state(this, |_, s| {
             s.set_constants(true, slot, items(values, count), offset)
         });
@@ -2159,6 +2181,8 @@ mod state {
         offset: u32,
     ) {
         let _zone = darner_tracy::zone_fine!("list: constants");
+        #[cfg(feature = "vulkan")]
+        crate::vulkan::record_cmd(this as usize, crate::vulkan::guest_cmds::Record::Other("SetGraphicsRootConstants"));
         with_state(this, |_, s| {
             s.set_constants(false, slot, items(values, count), offset)
         });
@@ -2166,12 +2190,16 @@ mod state {
     /// Root constant buffer, shader resource and unordered access views.
     pub(super) extern "system" fn compute_view(this: This, slot: u32, address: u64) {
         let _zone = darner_tracy::zone_fine!("list: root view");
+        #[cfg(feature = "vulkan")]
+        crate::vulkan::record_cmd(this as usize, crate::vulkan::guest_cmds::Record::Other("SetComputeRootCBV"));
         #[cfg(feature = "diagnostics")]
         crate::writers::view(true, slot, address, false);
         with_state(this, |_, s| s.set_view(true, slot, address, 0));
     }
     pub(super) extern "system" fn graphics_view(this: This, slot: u32, address: u64) {
         let _zone = darner_tracy::zone_fine!("list: root view");
+        #[cfg(feature = "vulkan")]
+        crate::vulkan::record_cmd(this as usize, crate::vulkan::guest_cmds::Record::Other("SetGraphicsRootCBV"));
         #[cfg(feature = "diagnostics")]
         crate::writers::view(false, slot, address, false);
         with_state(this, |_, s| s.set_view(false, slot, address, 0));
@@ -2196,26 +2224,36 @@ mod state {
     /// for a shader resource view (`crate::rootsize`).
     pub(super) extern "system" fn compute_srv(this: This, slot: u32, address: u64) {
         let _zone = darner_tracy::zone_fine!("list: root view");
+        #[cfg(feature = "vulkan")]
+        crate::vulkan::record_cmd(this as usize, crate::vulkan::guest_cmds::Record::Other("SetComputeRootSRV"));
         let size = root_size(true, false, slot, address);
         with_state(this, |_, s| s.set_view(true, slot, address, size));
     }
     pub(super) extern "system" fn graphics_srv(this: This, slot: u32, address: u64) {
         let _zone = darner_tracy::zone_fine!("list: root view");
+        #[cfg(feature = "vulkan")]
+        crate::vulkan::record_cmd(this as usize, crate::vulkan::guest_cmds::Record::Other("SetGraphicsRootSRV"));
         let size = root_size(false, false, slot, address);
         with_state(this, |_, s| s.set_view(false, slot, address, size));
     }
     pub(super) extern "system" fn compute_uav(this: This, slot: u32, address: u64) {
         let _zone = darner_tracy::zone_fine!("list: root view");
+        #[cfg(feature = "vulkan")]
+        crate::vulkan::record_cmd(this as usize, crate::vulkan::guest_cmds::Record::Other("SetComputeRootUAV"));
         let size = root_size(true, true, slot, address);
         with_state(this, |_, s| s.set_view(true, slot, address, size));
     }
     pub(super) extern "system" fn graphics_uav(this: This, slot: u32, address: u64) {
         let _zone = darner_tracy::zone_fine!("list: root view");
+        #[cfg(feature = "vulkan")]
+        crate::vulkan::record_cmd(this as usize, crate::vulkan::guest_cmds::Record::Other("SetGraphicsRootUAV"));
         let size = root_size(false, true, slot, address);
         with_state(this, |_, s| s.set_view(false, slot, address, size));
     }
     pub(super) extern "system" fn index_buffer(this: This, view: *const IndexView) {
         let _zone = darner_tracy::zone_fine!("list: index buffer");
+        #[cfg(feature = "vulkan")]
+        crate::vulkan::record_cmd(this as usize, crate::vulkan::guest_cmds::Record::Other("SetIndexBuffer"));
         // SAFETY: the title passes a view or null.
         with_state(this, |_, s| s.set_index_buffer(unsafe { view.as_ref() }));
     }
@@ -2226,6 +2264,8 @@ mod state {
         views: *const VertexView,
     ) {
         let _zone = darner_tracy::zone_fine!("list: vertex buffers");
+        #[cfg(feature = "vulkan")]
+        crate::vulkan::record_cmd(this as usize, crate::vulkan::guest_cmds::Record::Other("SetVertexBuffers"));
         with_state(this, |_, s| {
             if views.is_null() {
                 s.clear_vertex_buffers(start, count);
@@ -2244,6 +2284,8 @@ mod state {
         depth: *const u64,
     ) {
         let _zone = darner_tracy::zone_fine!("list: targets");
+        #[cfg(feature = "vulkan")]
+        crate::vulkan::record_cmd(this as usize, crate::vulkan::guest_cmds::Record::Other("OMSetRenderTargets"));
         // A copy of the handles, on the stack up to the eight targets a
         // list sets at most.
         let mut fixed = [0u64; 8];
