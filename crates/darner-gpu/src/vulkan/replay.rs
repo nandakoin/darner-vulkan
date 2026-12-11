@@ -1267,7 +1267,7 @@ fn record_draw(
         &strides,
         current_present_format(runtime),
     ) {
-        Ok((pipe, layout, range, sets, bind_mask)) => {
+        Ok((pipe, layout, range, sets, bind_mask, synth)) => {
             super::record::bind_pipeline(runtime, cmd, pipe);
             // Factory-allocated sets: immutable samplers (set 0, only
             // when declared) + heaps (set 2). Set 1 binds with shadow
@@ -1320,6 +1320,11 @@ fn record_draw(
                         return;
                     }
                 }
+            }
+            // Synthetic zero-fill binding for VS locations the recorded
+            // layout lacks (factory-declared; dummy buffer from pso).
+            if let Some((slot, buf)) = synth {
+                super::record::bind_vertex_buffer(runtime, cmd, slot, buf, 0);
             }
             if indexed {
                 let Some((addr, size, format)) = state.index_buffer else {

@@ -143,6 +143,9 @@ struct PsoKey {
 struct CachedPipe {
     pipeline: Graphics,
     layout: descriptor::Layout,
+    /// Synthetic zero-fill binding (slot, dummy buffer) when the VS
+    /// uses locations the recorded layout lacks.
+    synth: Option<(u32, vk::Buffer)>,
     /// This pipeline's allocated descriptor sets (pool-owned,
     /// process-lifetime like the pipeline itself).
     pool: descriptor::Pool,
@@ -201,7 +204,7 @@ pub(crate) fn guest_pipeline(
     topology: u32,
     strides: &[(u32, u32)],
     present_format: vk::Format,
-) -> Result<(vk::Pipeline, vk::PipelineLayout, u32, [vk::DescriptorSet; 3], u32), PsoRefusal> {
+) -> Result<(vk::Pipeline, vk::PipelineLayout, u32, [vk::DescriptorSet; 3], u32, Option<(u32, vk::Buffer)>), PsoRefusal> {
     let key_label = format!("vertex:{vs_hash} pixel:{ps_hash}");
     match make(
         runtime,
@@ -229,7 +232,7 @@ fn make(
     topology: u32,
     strides: &[(u32, u32)],
     present_format: vk::Format,
-) -> Result<(vk::Pipeline, vk::PipelineLayout, u32, [vk::DescriptorSet; 3], u32), PsoRefusal> {
+) -> Result<(vk::Pipeline, vk::PipelineLayout, u32, [vk::DescriptorSet; 3], u32, Option<(u32, vk::Buffer)>), PsoRefusal> {
     // 4 = TRIANGLE_LIST (purple census). 17 refuses named: guest 17 is
     // Xbox RECTANGLES (draw.rs RECTANGLES=17; the D3D12 host completes
     // rects CPU-side via primitive.rs expand_rects before host topology
@@ -270,6 +273,14 @@ fn make(
         }
         colour_formats.push(f);
     }
+    // Single-target pipelines render into the swapchain image this
+    // rung (no offscreen RTV bridge yet): a lone recorded format
+    // differing from the swapchain's only mismatches at draw
+    // (measured: R8G8B8A8 pipe vs B8G8R8A8 swapchain x11). Float
+    // outputs convert identically — force the present format.
+    if colour_formats.len() == 1 {
+        colour_formats[0] = present_format;
+    }
     let depth_format = if depth_raw == 0 {
         vk::Format::UNDEFINED
     } else {
@@ -299,6 +310,7 @@ fn make(
                 range,
                 cached.sets,
                 cached.bind_mask,
+                cached.synth,
             ));
         }
     }
@@ -352,6 +364,7 @@ fn make(
     // `ps_meta.colour_outputs` stays available for diagnostics.
 
     // ---- vertex input from the recorded layout (Option A) ----
+    let mut synth: Option<(u32, vk::Buffer)> = None;
     let (bindings, attributes) = match desc {
         None => {
             if vs_meta.vertex_input_count > 0 {
@@ -399,6 +412,54 @@ fn make(
                         stride,
                         instance: e.per_instance,
                     });
+                }
+            }
+            // Synthetic zero-fill for statically-used locations the
+            // recorded layout lacks (D3D12 feeds zero there): declare
+            // them over a dummy zero binding the caller binds per draw.
+            {
+                let recorded_locs: std::collections::HashSet<u32> =
+                    (0..d.elements.len() as u32).collect();
+                let mut by_loc: std::collections::HashMap<
+                    u32,
+                    (u32, darner_shader::emit::spirv::ScalarKind),
+                > = std::collections::HashMap::new();
+                for vi in &vs_meta.vertex_inputs {
+                    let e = by_loc.entry(vi.location).or_insert((0, vi.kind));
+                    e.0 = e.0.max(vi.component + 1);
+                }
+                let missing: Vec<u32> = by_loc
+                    .keys()
+                    .copied()
+                    .filter(|l| !recorded_locs.contains(l))
+                    .collect();
+                if !missing.is_empty() {
+                    let slot = d
+                        .elements
+                        .iter()
+                        .map(|e| e.slot)
+                        .max()
+                        .map(|s| s + 1)
+                        .unwrap_or(0);
+                    if slot <= 31
+                        && let Some(buf) = zero_vertex_buffer(runtime)
+                    {
+                        for loc in &missing {
+                            let (width, kind) = by_loc[loc];
+                            attributes.push(pipeline::Attribute {
+                                location: *loc,
+                                binding: slot,
+                                format: synth_format(kind, width),
+                                offset: 0,
+                            });
+                        }
+                        bindings.push(pipeline::Binding {
+                            binding: slot,
+                            stride: 0,
+                            instance: false,
+                        });
+                        synth = Some((slot, buf));
+                    }
                 }
             }
             (bindings, attributes)
@@ -556,11 +617,13 @@ fn make(
         range,
         sets,
         bind_mask,
+        synth,
     );
     let mut held = PIPES.lock().unwrap_or_else(|e| e.into_inner());
     held.entry(key).or_insert(CachedPipe {
         pipeline,
         layout,
+        synth,
         pool,
         sets,
         bind_mask,
@@ -630,6 +693,73 @@ fn map_blend(d: &RecordedPipeline) -> Result<pipeline::Blend, PsoRefusal> {
         dst_alpha: factor(d.blend[4])?,
         op_alpha: op(d.blend[5])?,
     })
+}
+
+/// Format for a synthetic zero-fill attribute: component width from
+/// the meta scan, family from the scalar kind. Zeros read identically
+/// in every format; the family matters only for validation's
+/// shader-type match. Bool/Unknown read as unsigned payloads.
+fn synth_format(kind: darner_shader::emit::spirv::ScalarKind, width: u32) -> vk::Format {
+    use darner_shader::emit::spirv::ScalarKind;
+    match kind {
+        ScalarKind::Int(64, _) | ScalarKind::Float(64) => vk::Format::R32G32B32A32_SFLOAT,
+        ScalarKind::Int(_, true) => match width {
+            1 => vk::Format::R32_SINT,
+            2 => vk::Format::R32G32_SINT,
+            3 => vk::Format::R32G32B32_SINT,
+            _ => vk::Format::R32G32B32A32_SINT,
+        },
+        ScalarKind::Int(_, false) => match width {
+            1 => vk::Format::R32_UINT,
+            2 => vk::Format::R32G32_UINT,
+            3 => vk::Format::R32G32B32_UINT,
+            _ => vk::Format::R32G32B32A32_UINT,
+        },
+        _ => match width {
+            1 => vk::Format::R32_SFLOAT,
+            2 => vk::Format::R32G32_SFLOAT,
+            3 => vk::Format::R32G32B32_SFLOAT,
+            _ => vk::Format::R32G32B32A32_SFLOAT,
+        },
+    }
+}
+
+/// The process-lifetime 16-byte zero vertex buffer synthetic
+/// attributes read from (made once, zero-filled at creation).
+fn zero_vertex_buffer(runtime: &Runtime) -> Option<vk::Buffer> {
+    static ZERO: LazyLock<Mutex<Option<(vk::Buffer, vk::DeviceMemory)>>> =
+        LazyLock::new(|| Mutex::new(None));
+    let mut held = ZERO.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((b, _)) = *held {
+        return Some(b);
+    }
+    let device = runtime.device();
+    let info = vk::BufferCreateInfo::default()
+        .size(16)
+        .usage(vk::BufferUsageFlags::VERTEX_BUFFER);
+    // SAFETY: plain creation.
+    let buffer = unsafe { device.create_buffer(&info, None) }.ok()?;
+    let req = unsafe { device.get_buffer_memory_requirements(buffer) };
+    let memory = super::memory::allocate(
+        runtime,
+        &req,
+        super::memory::Kind::Upload,
+        false,
+        false,
+        "pso zero vertex buffer",
+    )?;
+    // SAFETY: fresh buffer, fits its requirements.
+    unsafe { device.bind_buffer_memory(buffer, memory.0, 0) }.ok()?;
+    // SAFETY: freshly allocated host-visible memory, 16 bytes.
+    let mapped = unsafe {
+        device.map_memory(memory.0, 0, 16, vk::MemoryMapFlags::empty())
+    }
+    .ok()?;
+    unsafe { std::ptr::write_bytes(mapped as *mut u8, 0, 16) };
+    // SAFETY: the mapping above is live.
+    unsafe { device.unmap_memory(memory.0) };
+    *held = Some((buffer, memory.0));
+    Some(buffer)
 }
 
 fn push_range_of(layout: &descriptor::Layout) -> u32 {
