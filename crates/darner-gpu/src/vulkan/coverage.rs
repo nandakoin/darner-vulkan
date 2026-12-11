@@ -137,6 +137,19 @@ pub(crate) fn rows() -> Vec<Row> {
         .collect()
 }
 
+/// A one-line dump of all named counters with non-zero counts, sorted by
+/// count descending. For Claude's 0520 order: resource/map/fence/descriptor
+/// counters alongside the command histogram.
+pub(crate) fn all_named() -> String {
+    let mut rs = rows();
+    rs.retain(|r| r.seen > 0);
+    rs.sort_by(|a, b| b.seen.cmp(&a.seen));
+    rs.iter()
+        .map(|r| format!("{}={}", r.name, r.seen))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// The numbers a frame shows: how many entry points were touched and how many
 /// were actually performed, over the counts of calls.
 ///

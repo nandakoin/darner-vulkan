@@ -2590,6 +2590,8 @@ pub(crate) extern "system" fn create_committed(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    #[cfg(feature = "vulkan")]
+    crate::vulkan::coverage::did("CreateCommittedResource");
     committed(heap, heap_flags, desc, crate::barriers::state_layout(state), clear, &[], iid, out)
 }
 
@@ -3284,6 +3286,8 @@ pub(crate) extern "system" fn create_placed(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    #[cfg(feature = "vulkan")]
+    crate::vulkan::coverage::did("CreatePlacedResource");
     // SAFETY: the title passes a description (null is tolerated).
     let Some(&desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
@@ -3342,6 +3346,8 @@ extern "system" fn resource_release(this: This) -> u32 {
 /// Memory is always mapped (subresources are not told apart yet); a null
 /// `out` only asks for residency.
 extern "system" fn map(this: This, _sub: u32, read: *const c_void, out: *mut *mut u8) -> HRESULT {
+    #[cfg(feature = "vulkan")]
+    crate::vulkan::coverage::did("Map");
     // An object at a loaded handle has no memory: the title's use of the
     // pointer faults at the instruction that names the reader (said here
     // first, counted).
@@ -3382,6 +3388,8 @@ extern "system" fn map(this: This, _sub: u32, read: *const c_void, out: *mut *mu
 /// statement that its memory holds new contents (`crate::texevents`); the
 /// written range is not used (the title passes none for textures).
 extern "system" fn unmap(this: This, _sub: u32, _written: *const c_void) {
+    #[cfg(feature = "vulkan")]
+    crate::vulkan::coverage::did("Unmap");
     if resource(this).desc.dimension != BUFFER && !matches!(resource(this).backing, Backing::Handle(_)) {
         crate::texevents::object_unmapped(this);
     }

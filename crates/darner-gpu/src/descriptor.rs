@@ -398,6 +398,8 @@ pub(crate) extern "system" fn create_rtv(
     if handle == 0 {
         return;
     }
+    #[cfg(feature = "vulkan")]
+    crate::vulkan::coverage::did("CreateRTV");
     // SAFETY: the title passes a description or null.
     let described = unsafe { desc.as_ref() };
     let record = RtvRecord {
@@ -1700,6 +1702,8 @@ pub(crate) extern "system" fn create_heap(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    #[cfg(feature = "vulkan")]
+    crate::vulkan::coverage::did("CreateDescriptorHeap");
     // SAFETY: the title passes a description (null is tolerated).
     let Some(&desc) = (unsafe { desc_ptr.as_ref() }) else {
         return E_INVALIDARG;

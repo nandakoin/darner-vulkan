@@ -1056,6 +1056,16 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         return;
     }
     let _ = this;
+    #[cfg(feature = "vulkan")]
+    {
+        crate::vulkan::coverage::did("ExecuteCommandLists");
+        // Claude's 0430 directive: drain the per-list command stream at ECL,
+        // not Present, because guest memory can change between ECL and Present.
+        // For now the stream is still drained at Present (present_boot::show)
+        // for the clears-only replay. When copies/draws land, the drain moves
+        // here so the replay sees the correct memory state.
+        // TODO: move take_stream() here for full replay.
+    }
     static ONCE: AtomicBool = AtomicBool::new(false);
     if !ONCE.swap(true, Ordering::Relaxed) {
         tracing::warn!(count, "queues: command lists submitted with no host device to run them");
@@ -1140,6 +1150,8 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     if fence.is_null() {
         return E_INVALIDARG;
     }
+    #[cfg(feature = "vulkan")]
+    crate::vulkan::coverage::did("QueueSignal");
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Signal);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Signal);
     crate::framewaits::signalled(fence as usize, value);

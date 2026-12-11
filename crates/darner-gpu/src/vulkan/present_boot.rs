@@ -227,6 +227,11 @@ pub(crate) fn show() -> Option<bool> {
             "vulkan: presented the guest's own clear colour (M1 first rung)"
         );
         tracing::info!("{}", super::coverage::Coverage::read().line());
+        // Claude's 0520 order: resource/map/fence/descriptor counters.
+        let named = super::coverage::all_named();
+        if !named.is_empty() {
+            tracing::info!("vulkan: device-level counters: {named}");
+        }
         // The record/replay histogram: what the guest actually called.
         let hist = super::guest_cmds::histogram();
         if !hist.is_empty() {

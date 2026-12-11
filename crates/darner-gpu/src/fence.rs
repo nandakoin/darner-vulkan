@@ -84,6 +84,8 @@ pub(crate) fn value(this: This) -> u64 {
 }
 extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c_void) -> HRESULT {
     let _zone = darner_tracy::zone!("fence: SetEventOnCompletion");
+    #[cfg(feature = "vulkan")]
+    crate::vulkan::coverage::did("SetEventOnCompletion");
     let fence = fence(this);
     // Lock-free fast path when the fence has already reached `value`.
     if fence.value.load(Ordering::Acquire) >= value {
@@ -160,6 +162,8 @@ pub(crate) fn set(this: This, value: u64) {
     }
 }
 pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
+    #[cfg(feature = "vulkan")]
+    crate::vulkan::coverage::did("FenceSignal");
     set(this, value);
     // A queue may have waited for it: what it held runs now.
     crate::queue::release_held(false, crate::queue::Releaser::Fence);
