@@ -407,7 +407,20 @@ counted!(
 counted!(
     clear_colour(this, view: D3D12_CPU_DESCRIPTOR_HANDLE, colour: *const f32, rects: u32, rect: *const RECT) -> (),
     l0().ClearRenderTargetView,
-    { clear(this, view.ptr) }
+    {
+        // The guest's clear colour is the first thing it asks for each frame, and
+        // the only real pixel value it produces before any draw. Under the Vulkan
+        // backend the clear below reaches no image (there is no D3D12 host), so the
+        // *colour* is recorded here, on the guest's path, for the Vulkan present to
+        // show instead of an invented one. This is the M1 first rung.
+        #[cfg(feature = "vulkan")]
+        if !colour.is_null() {
+            // SAFETY: the title passes four floats, or null (checked above).
+            let c = unsafe { std::ptr::read_unaligned(colour as *const [f32; 4]) };
+            crate::vulkan::record_guest_clear(c);
+        }
+        clear(this, view.ptr)
+    }
 );
 counted!(
     clear_uint(this, table: D3D12_GPU_DESCRIPTOR_HANDLE, view: D3D12_CPU_DESCRIPTOR_HANDLE, resource: *mut c_void, values: *const u32, rects: u32, rect: *const RECT) -> (),

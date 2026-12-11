@@ -60,6 +60,40 @@ pub fn bringup_buffer(resource: usize, case: u32) -> u64 {
     present_boot::bringup_buffer(resource, case)
 }
 
+/// M1 first rung: records the colour the guest cleared a render target to, so
+/// the Vulkan present can show the guest's own clear instead of an invented one.
+/// Called from `list::clear_rtv` before it returns early for lack of a D3D12
+/// host. See [`present_boot::record_guest_clear`].
+pub fn record_guest_clear(colour: [f32; 4]) {
+    present_boot::record_guest_clear(colour)
+}
+
+/// How many hard stops the boot has taken, and where. Under bring-up, a stop
+/// that cannot be skipped (a non-returning branch, `mips::unreached`) is counted
+/// here first, so the log and the coverage line say how far the run got before
+/// it ended rather than only that it ended.
+static ABORTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Counts a hard stop at `address`. Called just before the process ends.
+pub fn count_abort(address: u64) {
+    let n = ABORTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    tracing::error!(address = format_args!("{address:#x}"), total = n, "vulkan: a hard stop was reached");
+}
+
+/// How many hard stops were counted this run.
+pub fn aborts() -> u64 {
+    ABORTS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Counts one guest ask the Vulkan host did **not** perform, into the
+/// coverage numbers every frame carries ([`coverage`]). Public because the
+/// app's copyback path (`apps/darner`) counts what it skips in bring-up the
+/// same way the host's own refusals are counted: a skip that is only logged
+/// is a skip the status line cannot see.
+pub fn count_skipped(name: &'static str) {
+    coverage::skipped(name);
+}
+
 #[cfg(test)]
 mod tests;
 

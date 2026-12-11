@@ -2103,3 +2103,61 @@ pub(crate) fn unknown_intrinsic_compute(name: &str) -> Result<Vec<u8>, writer::U
     let flow = structure::structure(&program);
     write(&m.view(), &flow, Stage::Compute { threads: [1, 1, 1] })
 }
+
+/// A compute shader that emits one group barrier, for the writer's test.
+///
+/// The barrier is a **void** call (`dx.op.barrier`, opcode 80, one operand:
+/// the meeting mode `1 | 8`), exactly as the lowering emits it at
+/// `lower.rs:5243`. The `unknown_intrinsic_compute` helper cannot be reused
+/// here because it calls the intrinsic as a *value* (`Attr::ReadOnly, s.t.i32`)
+/// and stores its result; a barrier has no result, so a store that depends on
+/// its id would fail for the wrong reason. This module stores a constant
+/// instead, so the only thing being tested is the barrier arm.
+#[cfg(test)]
+pub(crate) fn barrier_compute() -> Result<Vec<u8>, writer::Unwritable> {
+    use crate::emit::bitcode::{Attr, Module, Term};
+    use crate::emit::spirv::writer::{write, Stage};
+    use crate::ir::{Block, Exit, Program};
+
+    let mut s = crate::emit::shader::Shader::new(false);
+    let b = s.entry;
+    let zero = s.m.i32(0);
+    // A root UAV, so the storage-buffer pointer the store needs is set up
+    // (the `rawBufferStore` arm reads `res.storage_i32_ptr`).
+    let uav = s.root_uav_handle(0);
+    // The barrier, exactly as the lowering emits it: opcode 80, one operand,
+    // the meeting mode. `MEETING_MODE` is 1 | 8.
+    let mode = s.m.i32(1 | 8);
+    s.op(b, "barrier", Attr::NoDuplicate, s.t.void, 80, &[mode]);
+    // A store of a constant, so the module has a real instruction after the
+    // barrier and a valid stage, without depending on the barrier's (void)
+    // result.
+    let one = s.m.i32(1);
+    let all = s.m.i8(3);
+    let align = s.m.i32(4);
+    s.op(
+        b,
+        "rawBufferStore.i32",
+        Attr::NoUnwind,
+        s.t.void,
+        140,
+        &[uav, zero, one, one, one, one, one, all, align],
+    );
+    s.m.terminate(b, Term::Ret);
+
+    let m: Module = s.m;
+    let program = Program {
+        wave64: false,
+        vgprs: 4,
+        blocks: vec![Block {
+            offset: 0,
+            preds: Vec::new(),
+            phis: Vec::new(),
+            insts: Vec::new(),
+            exit: Exit::End,
+        }],
+        inputs: Vec::new(),
+    };
+    let flow = structure::structure(&program);
+    write(&m.view(), &flow, Stage::Compute { threads: [1, 1, 1] })
+}

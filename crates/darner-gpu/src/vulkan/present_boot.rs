@@ -14,8 +14,9 @@
 //!
 //! * makes a [`Driver`] on the title's real window the first time (lazily, on
 //!   the presenting thread, because a surface belongs to the window's thread);
-//! * presents a **clear** whose colour advances each frame, so a moving picture
-//!   proves the present loop is live rather than a still image left on screen.
+//! * presents a **near-black** clear whose brightness breathes slightly each frame,
+//!   so a moving picture proves the present loop is live rather than a still image
+//!   left on screen, while still reading as "nothing drawn yet".
 //!
 //! # What this is not
 //!
@@ -28,11 +29,17 @@
 //!
 //! # Why the colour moves
 //!
-//! A still clear and a hung frame look identical on screen. A clear whose hue
-//! advances with the frame number cannot be mistaken for a frozen process: if
-//! the window is changing, `Present` is being called and the swapchain is
-//! turning over. That is the cheapest honest "it is alive" signal there is, and
+//! A still clear and a hung frame look identical on screen. A clear whose
+//! brightness advances with the frame number cannot be mistaken for a frozen
+//! process: if the window is changing, `Present` is being called and the swapchain
+//! is turning over. That is the cheapest honest "it is alive" signal there is, and
 //! it costs one `sin` per frame.
+//!
+//! It used to be a **hue wheel**, which was a bad choice for the same reason it was
+//! a good liveness signal: it looks like a broken picture. The user saw it and read
+//! it as a colour bug, which is the most expensive kind of false signal -- it sends
+//! people looking at shaders. Black reads as "nothing drawn", which is the truth,
+//! and the breathing keeps the liveness proof without the false alarm.
 
 use std::sync::Mutex;
 
@@ -55,17 +62,62 @@ static SHOWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0
 
 /// The colour for frame `n`, in linear space.
 ///
-/// A slow cycle through the hue wheel at low saturation: bright enough to see,
-/// dim enough not to burn an OLED left on the boot screen. The three channels
-/// are out of phase so the colour is never grey for long.
+/// **Near-black, with a slow, slight brightness pulse.** It used to cycle the hue
+/// wheel, which proved the present loop was live but read on screen as a corrupted
+/// image: the user reported "it show rainbow instead" and reasonably took it for a
+/// colour bug. A rainbow is the wrong signal for "nothing has been drawn yet".
+///
+/// Black is the right colour, because it is what an empty frame *is* -- but a
+/// perfectly static black cannot be told from a frozen process, which was the
+/// original point of moving. So the brightness breathes between 0.02 and 0.06 on a
+/// slow cycle: dark enough to read as "empty", not static enough to read as "hung".
+/// The coverage line carries the numbers that say why it is empty.
 fn colour(n: u64) -> [f32; 4] {
     let t = n as f32 * 0.05;
-    [
-        0.35 + 0.25 * t.sin(),
-        0.35 + 0.25 * (t + 2.094).sin(),
-        0.35 + 0.25 * (t + 4.188).sin(),
-        1.0,
-    ]
+    let v = 0.04 + 0.02 * t.sin();
+    [v, v, v, 1.0]
+}
+
+/// The last colour the guest asked a render target to be cleared to, when it
+/// asked for one under the Vulkan backend.
+///
+/// # Why this exists (M1, first rung)
+///
+/// The guest's `ClearRenderTargetView` (`list::clear_rtv`) asks for a D3D12
+/// host and a host texture and returns early when either is missing — which,
+/// under Vulkan, is always. So the guest's own clear never reaches a Vulkan
+/// image. But the *colour* it asked for is real information the guest produced,
+/// and it is the first thing the title draws each frame.
+///
+/// M0 shows a breathing near-black. That proves the present loop is live but it
+/// is not the guest's picture. This is the next honest step: when the guest
+/// clears a render target, its colour is recorded here, and [`show`] presents
+/// **that** colour instead of the invented one. It is still not the title's
+/// picture (nothing is drawn into the target), but it is the first pixel value
+/// the guest chose, shown on a Vulkan window — which is exactly the M1 line
+/// "the first real colours from the game could come earlier, once the game
+/// clears its own screen buffer and that gets shown".
+///
+/// A `Mutex<Option<[f32; 4]>>` rather than an atomic because a colour is four
+/// floats and a torn read would be a wrong picture; the lock is taken once per
+/// guest clear and once per present, both once a frame, so it is not a hot path.
+static GUEST_CLEAR: Mutex<Option<[f32; 4]>> = Mutex::new(None);
+
+/// Records the colour the guest cleared a render target to. Called from
+/// `list::clear_rtv` **before** it returns early for lack of a D3D12 host, so
+/// the colour survives even though the clear itself does not reach an image.
+///
+/// `colour` is linear RGBA, as the title passed it. Only the first clear of a
+/// frame matters for what is on screen (later clears are of off-screen targets),
+/// but every clear is recorded: the last one before `Present` is what the
+/// back buffer most recently was, and recording all of them costs one lock.
+pub(crate) fn record_guest_clear(colour: [f32; 4]) {
+    *GUEST_CLEAR.lock().unwrap_or_else(|e| e.into_inner()) = Some(colour);
+}
+
+/// The guest's last clear colour, if it has cleared anything yet.
+fn guest_clear() -> Option<[f32; 4]> {
+    *GUEST_CLEAR.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Presents one cleared frame on the title's Vulkan window.
@@ -106,14 +158,23 @@ pub(crate) fn show() -> Option<bool> {
         return None;
     };
     let n = SHOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let clear = Clear {
-        colour: colour(n),
-        store: true,
+    // The guest's own clear colour when it has cleared a render target, else the
+    // breathing near-black that proves liveness on a frame the guest did not
+    // clear (the first frames, before the title has drawn anything).
+    let (colour, from_guest) = match guest_clear() {
+        Some(c) => (c, true),
+        None => (colour(n), false),
     };
+    let clear = Clear { colour, store: true };
     let shown = driver.present_clear(runtime, clear);
     // Report the coverage line once in a while so the log carries it even when
     // no overlay is drawn (M0 has no overlay path yet).
     if n % 60 == 0 {
+        tracing::info!(
+            from_guest,
+            colour = ?colour,
+            "vulkan: presented the guest's own clear colour (M1 first rung)"
+        );
         tracing::info!("{}", super::coverage::Coverage::read().line());
     }
     shown
@@ -236,21 +297,38 @@ mod tests {
         }
     }
 
-    /// The three channels are out of phase, so the colour is not grey for long:
-    /// at the frame where one channel peaks the others do not all match it.
+    /// The clear is a **dark neutral grey**, not a colour, and it still breathes.
+    ///
+    /// This replaces a test that asserted the opposite -- that the three channels
+    /// separate enough to be "seen as a colour". That was the hue wheel's intent, and
+    /// it was the wrong intent: on screen it read as a corrupted picture and sent the
+    /// user looking at shaders for a bug that was not there. So the test now asserts
+    /// what the picture should be: near-black, grey (all channels equal), and still
+    /// changing so a frozen process is distinguishable.
+    ///
+    /// Both halves matter. Without "grey" the rainbow could come back; without
+    /// "changing" a static black would pass and lose the liveness proof.
     #[test]
-    fn the_clear_colour_is_never_a_dull_grey_for_long() {
-        // Over one full cycle, at least one frame must have visible spread
-        // between channels — otherwise the "moving picture" is a moving grey.
-        let mut widest = 0.0f32;
-        for n in 0..200u64 {
+    fn the_clear_is_a_dark_grey_that_still_breathes() {
+        let mut lowest = f32::MAX;
+        let mut highest = 0.0f32;
+        for n in 0..400u64 {
             let c = colour(n);
-            let spread = (c[0] - c[1]).abs().max((c[1] - c[2]).abs());
-            widest = widest.max(spread);
+            assert_eq!(c[3], 1.0, "the clear is opaque at frame {n}");
+            assert_eq!(c[0], c[1], "frame {n} must be grey, not a colour");
+            assert_eq!(c[1], c[2], "frame {n} must be grey, not a colour");
+            assert!(
+                (0.0..0.1).contains(&c[0]),
+                "frame {n} must be near-black, got {}",
+                c[0]
+            );
+            lowest = lowest.min(c[0]);
+            highest = highest.max(c[0]);
         }
         assert!(
-            widest > 0.2,
-            "the colour never separates enough to be seen as a colour: {widest}"
+            highest - lowest > 0.01,
+            "the clear must still change, or a frozen process looks identical: \
+             range {lowest}..{highest}"
         );
     }
 
@@ -286,5 +364,31 @@ mod tests {
             assert_eq!(*p, 0, "the first byte is zero");
             assert_eq!(*p.add(1024 * 1024), 0, "a byte 1 MiB in is zero");
         }
+    }
+
+    /// The guest's own clear colour is what the present shows once it has cleared
+    /// anything, and the invented breathing grey only stands in before that.
+    ///
+    /// This is the M1 first rung: the first pixel value the *guest* chose reaching
+    /// a Vulkan window. If the recorder were wrong — not stored, or overwritten by
+    /// the invented colour — the picture would be the wrong one and the log would
+    /// claim `from_guest: true` while showing a colour the title never asked for.
+    #[test]
+    fn the_guest_clear_colour_is_what_is_presented_once_recorded() {
+        // Before any guest clear, there is no guest colour to show.
+        assert_eq!(guest_clear(), None, "no clear recorded yet");
+        // The guest clears to a known colour; that is now what the present shows.
+        let wanted = [0.25, 0.5, 0.75, 1.0];
+        record_guest_clear(wanted);
+        assert_eq!(
+            guest_clear(),
+            Some(wanted),
+            "the guest's clear colour must be what is presented"
+        );
+        // A later clear replaces it: the last clear before Present is the one on
+        // screen, so the recorder must not keep the first.
+        let later = [0.1, 0.2, 0.3, 1.0];
+        record_guest_clear(later);
+        assert_eq!(guest_clear(), Some(later), "the latest clear wins");
     }
 }

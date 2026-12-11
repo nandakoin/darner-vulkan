@@ -105,6 +105,8 @@ pub mod backend;
 /// queues and memory. Compiled only with the `vulkan` feature.
 #[cfg(feature = "vulkan")]
 pub mod vulkan;
+#[cfg(feature = "vulkan")]
+pub use vulkan::{bringup_buffer, count_abort, count_skipped, aborts, record_guest_clear};
 pub mod regions;
 pub mod resource;
 pub mod root;

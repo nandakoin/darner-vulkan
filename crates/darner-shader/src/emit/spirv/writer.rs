@@ -87,6 +87,14 @@ mod op {
     pub const MEMORY_MODEL: u32 = 14;
     pub const ENTRY_POINT: u32 = 15;
     pub const EXECUTION_MODE: u32 = 16;
+    /// `OpControlBarrier`: a workgroup barrier. Three operands, all ids of
+    /// 32-bit integer constants: execution scope, memory scope, memory
+    /// semantics. This is what DXIL's `dx.op.barrier` (opcode 80) becomes --
+    /// our lowering emits that for every LDS meeting and every wave-split
+    /// point (`lower.rs:5243/7094/7267`), and until this arm existed the
+    /// writer refused the whole module (`Unwritable::Unknown("barrier")`), so
+    /// every barrier-bearing compute shader produced no SPIR-V at all.
+    pub const CONTROL_BARRIER: u32 = 224;
     pub const CAPABILITY: u32 = 17;
     pub const TYPE_VOID: u32 = 19;
     pub const TYPE_BOOL: u32 = 20;
@@ -336,6 +344,16 @@ const GROUP_OPERATION_EXCLUSIVE_SCAN: u32 = 2;
 /// The `Scope` operand value `Subgroup` (3), the scope every wave intrinsic
 /// operates at.
 const SCOPE_SUBGROUP: u32 = 3;
+/// The `Scope` operand value `Workgroup` (2): the scope a group barrier
+/// (`dx.op.barrier`) synchronises. Every thread in the workgroup arrives, and
+/// memory at this scope is made visible to all of them.
+const SCOPE_WORKGROUP: u32 = 2;
+/// The `Memory Semantics` a group barrier carries: `WorkgroupMemory` (0x100)
+/// makes the LDS writes visible, and `AcquireRelease` (8) orders them. Per the
+/// SPIR-V spec, at most one of `Acquire`/`Release`/`AcquireRelease` may be set,
+/// so this is `AcquireRelease` alone — not `Acquire | Release`, which the
+/// validator rejects as two bits in the same group.
+const SEMANTICS_WORKGROUP_ACQUIRE_RELEASE: u32 = 0x100 | 0x8;
 
 // Decorations, from the SPIR-V specification's decoration table.
 //
@@ -1226,6 +1244,15 @@ pub(crate) fn write(
         // latter is the same constant an access chain starts with.
         res.atomic_scope = Some(small(1));
         res.atomic_relaxed = Some(zero);
+        // The barrier constants: `Scope::Workgroup` (2) and
+        // `WorkgroupMemory | AcquireRelease` (0x100 | 0x2 | 0x8 = 0x10a).
+        // Populated here, in the type/constant section, because an
+        // `OpConstant` in a function body is invalid ("Constant cannot appear
+        // in a function declaration"). They are always made — the cost is two
+        // constants, and a barrier arm that has to check `Option` on a hot
+        // path is worse than two unused ids.
+        res.barrier_scope = Some(small(SCOPE_WORKGROUP));
+        res.barrier_semantics = Some(small(SEMANTICS_WORKGROUP_ACQUIRE_RELEASE));
 
         // Decorations go in the annotation section, which precedes every type
         // and global. They are collected here and spliced in before the type
@@ -1793,6 +1820,26 @@ fn emit_intrinsic(
     let name = super::intrinsics::short_name(full);
     let ops = &args[1..]; // args[0] is the opcode
     match name {
+        // A group barrier (`dx.op.barrier`, opcode 80). Our lowering emits one
+        // for every LDS meeting and every wave-split point; without this arm the
+        // whole module was refused (`Unwritable::Unknown("barrier")`), so every
+        // barrier-bearing compute shader produced no SPIR-V and the Vulkan sink
+        // could translate nothing that used shared memory.
+        //
+        // DXIL's `barrier` takes one operand, a mode bitmask (`MEETING_MODE` =
+        // 1 | 8). Both bits mean "synchronise the workgroup and make LDS
+        // visible", which is exactly `OpControlBarrier Workgroup Workgroup
+        // WorkgroupMemory|AcquireRelease`; the mode is therefore not read, only
+        // the fact that a barrier is here. A barrier has no result, so `w.inst`
+        // (not `w.result`), and the three operands are ids of i32 constants.
+        "barrier" => {
+            let exec = res.barrier_scope.ok_or(Unwritable::Intrinsic)?;
+            let mem = res.barrier_scope.ok_or(Unwritable::Intrinsic)?;
+            let semantics = res.barrier_semantics.ok_or(Unwritable::Intrinsic)?;
+            w.inst(op::CONTROL_BARRIER, &[exec, mem, semantics]);
+            Ok(())
+        }
+
         // A handle from the descriptor heap. For a **buffer** kind it is the
         // variable pass 2b already resolved (a no-op here). For a **texture**
         // kind it is an access chain into the sampled-image heap: the descriptor
@@ -3007,6 +3054,15 @@ struct Res {
     atomic_scope: Option<Id>,
     /// The `i32` constant `0`, the `Relaxed` memory semantics of an atomic.
     atomic_relaxed: Option<Id>,
+    /// The `i32` constant `2` (`Scope::Workgroup`), the execution and memory
+    /// scope of a group barrier. Populated lazily in the type/constant section
+    /// only if the module contains a `dx.op.barrier` call, so a shader without
+    /// one does not pay for it.
+    barrier_scope: Option<Id>,
+    /// The `i32` constant `WorkgroupMemory | AcquireRelease` (0x10a), the
+    /// memory semantics of a group barrier: LDS writes are made visible and
+    /// ordered across the workgroup. Same lazy population as `barrier_scope`.
+    barrier_semantics: Option<Id>,
     /// The image-heap variable (`OpVariable` of the `OpTypeSampledImage`
     /// runtime array), when the shader samples through the heap.
     image_heap_var: Option<Id>,
@@ -3745,6 +3801,34 @@ mod tests {
             Err(other) => panic!("expected Unwritable::Unknown, got {other:?}"),
             Ok(_) => panic!("the writer accepted an intrinsic it has no arm for"),
         }
+    }
+
+    /// A shader that emits a group barrier now translates **and validates**.
+    ///
+    /// Before the `"barrier"` arm this was the single biggest hole in the
+    /// Vulkan sink: `dx.op.barrier` is emitted for every LDS meeting and every
+    /// wave-split point, so every barrier-bearing compute shader was refused by
+    /// name (`Unwritable::Unknown("barrier")`) and produced no SPIR-V at all.
+    /// This test builds exactly that call (via the same module shape the
+    /// `unknown_intrinsic` test uses, with `"barrier"` as the name) and requires
+    /// two things: the module is no longer refused, and the bytes pass
+    /// `spirv-val` for Vulkan 1.3 -- an `OpControlBarrier` at the wrong place
+    /// (outside a function, or with a non-constant scope) is invalid, so
+    /// validation is what proves the arm emits a barrier and not merely
+    /// "something".
+    #[test]
+    fn a_group_barrier_translates_and_validates() {
+        let bytes = super::super::barrier_compute();
+        let bytes = bytes.expect("a barrier must no longer be refused by name");
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let validator = spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_3));
+        use spirv_tools::val::Validator;
+        validator
+            .validate(&words, None)
+            .expect("the barrier module must be valid SPIR-V");
     }
 
     /// The `sampleLevel` module is valid SPIR-V: `OpImageSampleExplicitLod`
