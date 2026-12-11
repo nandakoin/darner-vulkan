@@ -549,7 +549,6 @@ pub(crate) fn write(
     // the block order the structurer chose, so the body reads in id order.
     let mut inst_ids: Vec<Id> = vec![0; module.insts.len()];
     // First pass: structured blocks (in `flow.order`).
-    let mut pass1_count = 0u32;
     for &b in &flow.order {
         let mb = module.block_map.get(b).copied().unwrap_or(b);
         let block = &module.blocks[mb];
@@ -558,7 +557,6 @@ pub(crate) fn write(
             if !module.is_void(inst.ty) && !is_handle_call(module, inst) {
                 if inst_ids[i as usize] == 0 {
                     inst_ids[i as usize] = ids.take();
-                    pass1_count += 1;
                 }
             }
         }
@@ -573,7 +571,6 @@ pub(crate) fn write(
         .iter()
         .map(|&b| module.block_map.get(b).copied().unwrap_or(b))
         .collect();
-    let mut pass2_count = 0u32;
     for b in 0..module.blocks.len() {
         if in_order.contains(&b) {
             continue;
@@ -583,11 +580,9 @@ pub(crate) fn write(
             let inst = &module.insts[i as usize];
             if !module.is_void(inst.ty) && !is_handle_call(module, inst) && inst_ids[i as usize] == 0 {
                 inst_ids[i as usize] = ids.take();
-                pass2_count += 1;
             }
         }
     }
-    eprintln!("spirv: pass1={} pass2={} insts={}", pass1_count, pass2_count, module.insts.len());
 
     // The resource kind of each descriptor-heap handle, keyed by its result id,
     // so `emit_intrinsic` knows whether a `createHandleFromHeap` reads the image
@@ -1001,17 +996,28 @@ pub(crate) fn write(
             TypeDef::Float => w.inst(op::TYPE_FLOAT, &[id, 32]),
             TypeDef::Double => w.inst(op::TYPE_FLOAT, &[id, 64]),
             TypeDef::Ptr(pointee, space) => {
-                // A pointer to a function type is not a value SPIR-V has
-                // (functions are called, not pointed at); the DXIL module
-                // declares one for each `main`, and emitting it is invalid
-                // ("Invalid use of function type"). It is never referenced by a
-                // real instruction, so it is skipped and its id stays unused.
-                if matches!(module.types.get(pointee.0 as usize), Some(TypeDef::Func(..))) {
-                    continue;
-                }
-                // A logical pointer: storage class from the address space.
+                // A pointer to a function type: SPIR-V does not allow
+                // `OpTypePointer` whose pointee is `OpTypeFunction`, so the
+                // pointee type is emitted as `OpTypeVoid` instead. This is
+                // valid: the pointer is never dereferenced (it is a null
+                // constant from the DXIL module's function declarations), and
+                // its type id is only referenced by `OpConstantNull`.
+                let pointee_ty = if matches!(
+                    module.types.get(pointee.0 as usize),
+                    Some(TypeDef::Func(..))
+                ) {
+                    // Use the void type id, or find one.
+                    module
+                        .types
+                        .iter()
+                        .position(|t| matches!(t, TypeDef::Void))
+                        .map(|i| type_ids[i])
+                        .unwrap_or(0)
+                } else {
+                    type_ids[pointee.0 as usize]
+                };
                 let class = storage_class(*space);
-                w.inst(op::TYPE_POINTER, &[id, class, type_ids[pointee.0 as usize]]);
+                w.inst(op::TYPE_POINTER, &[id, class, pointee_ty]);
             }
             TypeDef::Array(n, elem) => {
                 // An array needs a constant length. `n` is a literal count, so
@@ -3572,6 +3578,9 @@ fn is_handle_call(
 ) -> bool {
     if let crate::emit::bitcode::Op::Call(f, _) = &inst.op {
         let name = super::intrinsics::short_name(super::intrinsics::call_name(module, *f));
+        // `createHandleFromBinding` and `annotateHandle` return `Ok(())` in
+        // `emit_op` without emitting a result -- their handles are resolved
+        // through the resource interface, not as SSA values.
         name == "createHandleFromBinding" || name == "annotateHandle"
     } else {
         false
