@@ -78,9 +78,7 @@ pub const PUSH_REPLAYED: &str = "replay::push::replayed";
 /// Root constants whose recorded range does not fit the layout's
 /// declared push range (named skip; the draw still records).
 pub const PUSH_OUT_OF_RANGE: &str = "replay::push::out-of-range";
-/// Root constants seen while the current pipeline has no layout to
-/// push into (pipeline refused or not yet made; named skip).
-pub const PUSH_NO_LAYOUT: &str = "replay::push::no-layout";
+
 
 /// The state a draw needs, accumulated from the state-setting records.
 ///
@@ -1146,38 +1144,51 @@ fn record_draw(
         return;
     }
 
-    // Kill-switch off: the guest's own translated shaders. Reachable only
-    // through `shader_host_words`, which refuses by the emitter's named
-    // reason; a draw whose shaders refuse is counted, never drawn black
-    // in silence. (Until the pipeline-creation rung below exists, this
-    // records the draw with the solid pair's *geometry* only when the
-    // guest pair itself translates â€” see `guest_pipeline`.)
-    match guest_pipeline(runtime, key) {
-        Some(pipe) => {
+    // Kill-switch off: the guest's own translated shaders through the
+    // pso factory (DS2 draft MSG-2157): recorded descriptor + strides
+    // in, created pipeline (or named refusal) out. A refusal is
+    // counted, never drawn black in silence, never a solid fallback.
+    let Some((vs_hash, ps_hash)) = parse_vs_ps(key) else {
+        tracing::error!(
+            pipeline = %key,
+            "vulkan: replay: refusing to build a guest pipeline for a key that is not \
+             exactly one vertex: and one pixel: shader"
+        );
+        coverage::skipped(DRAW_REFUSED_SHADER);
+        rep.refused += 1;
+        return;
+    };
+    let strides: Vec<(u32, u32)> = state
+        .vertex_buffers
+        .iter()
+        .enumerate()
+        .filter_map(|(slot, v)| v.map(|(_, stride, _)| (slot as u32, stride)))
+        .collect();
+    match super::pso::guest_pipeline(
+        runtime,
+        &vs_hash,
+        &ps_hash,
+        state.pipeline_desc.as_ref(),
+        state.topology,
+        &strides,
+        current_present_format(runtime),
+    ) {
+        Ok((pipe, layout, range)) => {
             super::record::bind_pipeline(runtime, cmd, pipe);
-            // Push the accumulated root constants with THIS pipeline's
-            // layout, after the bind, over the full declared range
-            // (zero where the guest never wrote): validation tracks
-            // push state per layout object and per statically-used
-            // byte, so a partial stream-position push satisfies
-            // neither (see the SetRootConstants arm).
-            match guest_layout(runtime, key) {
-                Some((layout, range)) if range > 0 => {
-                    let mut scratch = vec![0u8; range as usize];
-                    let n = (push_scratch.len() * 4).min(scratch.len());
-                    // SAFETY: `push_scratch` is owned by the caller for
-                    // the whole execute; u8 reads of u32 words need no
-                    // alignment.
-                    let src = unsafe {
-                        std::slice::from_raw_parts(push_scratch.as_ptr() as *const u8, n)
-                    };
-                    scratch[..n].copy_from_slice(src);
-                    super::record::push_constants(runtime, cmd, layout, 0, &scratch);
-                    rep.pushes_replayed += 1;
-                    coverage::did(PUSH_REPLAYED);
-                }
-                Some(_) => {}
-                None => coverage::skipped(PUSH_NO_LAYOUT),
+            // Push after bind (per-layout tracking), full declared
+            // range from the accumulated scratch, zero where unwritten.
+            if range > 0 {
+                let mut scratch = vec![0u8; range as usize];
+                let n = (push_scratch.len() * 4).min(scratch.len());
+                // SAFETY: `push_scratch` is owned by the caller for the
+                // whole execute; u8 reads of u32 words need no alignment.
+                let src = unsafe {
+                    std::slice::from_raw_parts(push_scratch.as_ptr() as *const u8, n)
+                };
+                scratch[..n].copy_from_slice(src);
+                super::record::push_constants(runtime, cmd, layout, 0, &scratch);
+                rep.pushes_replayed += 1;
+                coverage::did(PUSH_REPLAYED);
             }
             super::record::set_viewport(
                 runtime,
@@ -1197,7 +1208,8 @@ fn record_draw(
             }
             *recorded_first = true;
         }
-        None => {
+        Err(_) => {
+            // Named refusal already logged once by the factory.
             coverage::skipped(DRAW_REFUSED_SHADER);
             rep.refused += 1;
         }
@@ -1220,265 +1232,6 @@ fn current_present_format(_runtime: &Runtime) -> vk::Format {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .unwrap_or(vk::Format::B8G8R8A8_UNORM)
-}
-
-/// The guest's translated pipeline for a pipeline key, made once per key
-/// and kept. `None` with the refusal counted by the caller: no shader
-/// words (the emitter's reason), a shader the driver refused at capability
-/// check, or a key that is not a VS+PS pair.
-///
-/// The pipeline is made with the translated stages' words through the
-/// same `pipeline::create` the solid pair uses, with no vertex input:
-/// the translated loading shaders read their data through heap
-/// descriptors, not vertex attributes, so the first picture needs none.
-/// The layout is derived (interim, until DS2's `pso.rs` owns it) from
-/// what the two stages declare: root CBV/SRV/UAV slots, immediate
-/// samplers, user-data push size. Typed texture UAVs are not yet
-/// derived (empty list), so a shader storing to one is refused by
-/// `pipeline::create`'s own check, loudly. Binding descriptor sets and
-/// vertex buffers at draw time is the next rung after creation.
-struct GuestPipe {
-    pipeline: super::pipeline::Graphics,
-    layout: super::descriptor::Layout,
-}
-
-static GUEST_PIPES: LazyLock<Mutex<std::collections::HashMap<String, GuestPipe>>> =
-    LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
-
-/// Like [`solid_pipeline`], returns the pipeline **handle** only: the
-/// cache lock is never held across the caller's recording, and a
-/// `HashMap` reference could not escape the guard anyway without an
-/// `unsafe` transmutation (the previous draft's `*mut` cast â€” removed).
-/// The pipeline is never destroyed until process exit.
-fn guest_pipeline(runtime: &Runtime, key: &str) -> Option<vk::Pipeline> {
-    let format = current_present_format(runtime);
-    // Cache key includes the format: the present format is re-read every
-    // frame, and a format-changing rebuild must not serve a pipeline
-    // made for the old format.
-    let cache_key = format!("{key}|{}", format.as_raw());
-    {
-        let held = GUEST_PIPES.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(pipe) = held.get(&cache_key) {
-            return Some(pipe.pipeline.pipeline());
-        }
-    }
-    let (vs_words, ps_words, inputs) = shader_host_words(runtime, key)?;
-    let Some(mut layout) = super::descriptor::Layout::new(
-        runtime,
-        &inputs.root_cbvs,
-        &inputs.root_srvs,
-        &inputs.root_uavs,
-        &[],
-        inputs.samplers,
-        inputs.constants,
-    ) else {
-        // Named, never silent: a refusal the log cannot cite is a bug
-        // report nobody can act on (the purple run's gap).
-        tracing::error!(
-            pipeline = %key,
-            "vulkan: replay: the guest pipeline's layout could not be made; \
-             refusing this pipeline until it can"
-        );
-        return None;
-    };
-    let info = super::pipeline::Info {
-        stages: [
-            super::pipeline::Stage {
-                stage: vk::ShaderStageFlags::VERTEX,
-                words: &vs_words,
-                entry: "main",
-            },
-            super::pipeline::Stage {
-                stage: vk::ShaderStageFlags::FRAGMENT,
-                words: &ps_words,
-                entry: "main",
-            },
-        ],
-        bindings: &[],
-        attributes: &[],
-        colour_formats: &[format],
-        depth_format: vk::Format::UNDEFINED,
-        topology: vk::PrimitiveTopology::TRIANGLE_LIST,
-        cull: vk::CullModeFlags::NONE,
-        front_face: vk::FrontFace::COUNTER_CLOCKWISE,
-        blend: None,
-        depth: None,
-        samples: vk::SampleCountFlags::TYPE_1,
-    };
-    let Some(pipeline) = super::pipeline::create(runtime, &layout, &info) else {
-        tracing::error!(
-            pipeline = %key,
-            "vulkan: replay: the guest pipeline could not be made (refusal logged above)"
-        );
-        // SAFETY: nothing uses the layout.
-        unsafe { layout.destroy(runtime) };
-        return None;
-    };
-    let mut held = GUEST_PIPES.lock().unwrap_or_else(|e| e.into_inner());
-    let pipe = held
-        .entry(cache_key)
-        .or_insert(GuestPipe { pipeline, layout });
-    Some(pipe.pipeline.pipeline())
-}
-
-/// The layout (and declared push range, 0 when there is none) of the
-/// guest pipeline for `key`, making the pipeline first if needed —
-/// push constants are recorded before the draw that binds the pipeline,
-/// and both need the same layout object. `None` when the pipeline
-/// refuses (the refusal is logged by [`guest_pipeline`]).
-fn guest_layout(runtime: &Runtime, key: &str) -> Option<(vk::PipelineLayout, u32)> {
-    guest_pipeline(runtime, key)?;
-    let format = current_present_format(runtime);
-    let cache_key = format!("{key}|{}", format.as_raw());
-    let held = GUEST_PIPES.lock().unwrap_or_else(|e| e.into_inner());
-    let pipe = held.get(&cache_key)?;
-    let range = match pipe.layout.constants {
-        super::descriptor::Constants::Push(n) => n,
-        super::descriptor::Constants::Buffer(_) => 0,
-    };
-    Some((pipe.layout.pipeline_layout(), range))
-}
-
-/// Whether a module declares a `PushConstant` variable (`OpVariable`
-/// opcode 59, storage class 9). The scan is structural only — the
-/// driver remains the judge — and exists to size the layout's push
-/// range from what the shader actually uses.
-fn uses_push_constants(words: &[u32]) -> bool {
-    let mut i = 5; // word 0..4 is the header
-    while i < words.len() {
-        let word = words[i];
-        let wc = (word >> 16) as usize;
-        let op = word & 0xffff;
-        if wc == 0 {
-            break;
-        }
-        if op == 59 && wc >= 4 && words.get(i + 3) == Some(&9) {
-            return true;
-        }
-        i += wc;
-    }
-    false
-}
-
-/// What the two stages declare that a pipeline layout must cover,
-/// derived from their translations (interim derivation until DS2's
-/// `vulkan/pso.rs` owns layout construction).
-#[derive(Debug, Default)]
-struct GuestLayoutInputs {
-    /// Root CBV parameter indices, unioned over both stages.
-    root_cbvs: Vec<u8>,
-    /// Root SRV parameter indices, unioned over both stages.
-    root_srvs: Vec<u8>,
-    /// Root buffer-UAV parameter indices, unioned over both stages.
-    root_uavs: Vec<u8>,
-    /// Immediate (static) sampler count, the larger stage's.
-    samplers: u32,
-    /// User-data push-constant size in bytes, the larger stage's.
-    constants: u32,
-}
-
-/// The translated SPIR-V words for a VS+PS pipeline key: `(vertex,
-/// fragment, layout inputs)`. `None` when either shader refuses (the
-/// reason is logged by the lookup/capability checks), or the key is
-/// not two graphics stages.
-fn shader_host_words(
-    runtime: &Runtime,
-    key: &str,
-) -> Option<(Vec<u32>, Vec<u32>, GuestLayoutInputs)> {
-    let Some((vs_hash, ps_hash)) = parse_vs_ps(key) else {
-        tracing::error!(
-            pipeline = %key,
-            "vulkan: replay: refusing to build a guest pipeline for a key that is not \
-             exactly one vertex: and one pixel: shader"
-        );
-        return None;
-    };
-    let vs = crate::pipeline::translated_words_for_hash(&vs_hash, "vertex")?;
-    let ps = crate::pipeline::translated_words_for_hash(&ps_hash, "pixel")?;
-    // Capability-vs-feature check (Claude 1040): each module's declared
-    // capabilities against the device features actually enabled. A
-    // capability no feature backs refuses the pipeline with its name.
-    for (words, stage) in [(&vs, "vertex"), (&ps, "pixel")] {
-        if let Some(unbacked) = unbacked_capability(runtime, words) {
-            tracing::error!(
-                pipeline = %key,
-                stage,
-                capability = %unbacked,
-                "vulkan: replay: refusing {stage} shader: its SPIR-V declares {unbacked}, which no \
-                 enabled device feature backs (enable shaderInt64/shaderFloat16/... or fix the emitter)"
-            );
-            return None;
-        }
-    }
-    // Layout inputs from the translations just looked up (the words
-    // lookup above already logged any refusal, so a failure here is
-    // unreachable in practice; refuse closed anyway).
-    let mut inputs = GuestLayoutInputs::default();
-    for (hash, stage) in [(&vs_hash, "vertex"), (&ps_hash, "pixel")] {
-        let Ok(t) = crate::pipeline::translated_with_reason(hash, stage) else {
-            return None;
-        };
-        inputs.root_cbvs.extend(&t.host.root_cbvs);
-        inputs.root_srvs.extend(&t.host.root_srvs);
-        inputs.root_uavs.extend(&t.host.root_uavs);
-        inputs.samplers = inputs.samplers.max(t.host.samplers.len() as u32);
-        inputs.constants = inputs.constants.max(t.host.user_data_dwords() * 4);
-    }
-    if uses_push_constants(&vs) || uses_push_constants(&ps) {
-        // The PushConstant block can be far larger than the tracked
-        // user-data dwords (observed: block [0, 256] vs derived 48 —
-        // the emitter's user_data list undercounts its own push usage).
-        // Declare the device-maximum range; exact sizing from the root
-        // signature is the pso/emitter rung.
-        inputs.constants = runtime.features.max_push_constants;
-    }
-    for list in [&mut inputs.root_cbvs, &mut inputs.root_srvs, &mut inputs.root_uavs] {
-        list.sort_unstable();
-        list.dedup();
-    }
-    Some((vs, ps, inputs))
-}
-
-/// Scans a module's `OpCapability` operands (opcode 17, operand 1) and
-/// returns the first capability the device does not back, by name, or
-/// `None` when every declared capability is backed (or none are declared
-/// beyond `Shader`, which needs nothing).
-fn unbacked_capability(runtime: &Runtime, words: &[u32]) -> Option<&'static str> {
-    let f = &runtime.features;
-    // Returns Some(name) when the capability is declared and NOT backed.
-    // Capability numbers are SPIR-V's (`spirv.hpp`): Shader=1, Float16=9,
-    // Float64=10, Int64=11, Int64Atomics=12, Int16=22, Int8=39,
-    // StorageBuffer16BitAccess=4433. `Shader` needs nothing; anything not
-    // listed is not asked about (unknown capabilities are the driver's
-    // business, and for this rung they are not the missing piece).
-    let backed = |cap: u32| -> Option<&'static str> {
-        match cap {
-            9 => (!f.shader_float16).then_some("Float16"),
-            10 => (!f.shader_float64).then_some("Float64"),
-            11 => (!f.shader_int64).then_some("Int64"),
-            12 => (!f.shader_int64_atomics).then_some("Int64Atomics"),
-            22 => (!f.shader_int16).then_some("Int16"),
-            39 => (!f.shader_int8).then_some("Int8"),
-            4433 => (!f.storage_buffer16).then_some("StorageBuffer16BitAccess"),
-            _ => None,
-        }
-    };
-    let mut i = 5; // word 0..4 is the header
-    while i < words.len() {
-        let word = words[i];
-        let wc = (word >> 16) as usize;
-        let op = word & 0xffff;
-        if wc == 0 {
-            break;
-        }
-        if op == 17 && wc >= 3 {
-            if let Some(name) = backed(words[i + 1]) {
-                return Some(name);
-            }
-        }
-        i += wc;
-    }
-    None
 }
 
 /// Parses a `stage:hash` key into its (vertex, pixel) hashes. `None` for
@@ -1922,6 +1675,10 @@ mod tests {
                 rtvs: vec![0x1000],
                 dsv: 0,
             },
+            // Real streams always set topology before drawing (census:
+            // 4 for the indexed block); the factory refuses the
+            // UNDEFINED(0) default by name, so the fixture does too.
+            Record::SetPrimitiveTopology { topology: 4 },
             Record::Draw {
                 vertices: 3,
                 instances: 1,

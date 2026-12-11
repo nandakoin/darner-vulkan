@@ -1,0 +1,626 @@
+//! Guest pipeline factory: recorded pipeline descriptor + translated
+//! shader words -> `VkPipeline` (DS2 draft `MSG-2157`, sign-off
+//! `MSG-1635`).
+//!
+//! The contract in one paragraph: numbering is the emitter's (set 1
+//! root bindings by slot base, set 2 bindless heaps, set 0 immutable
+//! samplers — see `descriptor.rs`); the push block is a fixed 256 B
+//! when either stage declares user data; vertex input comes from the
+//! **recorded** input layout (`RecordedPipeline`, Option A), never
+//! inferred from SPIR-V; blend-enabled pipelines refuse named in v1;
+//! every refusal is a named [`PsoRefusal`], logged once per
+//! (pipeline, reason) and counted by the caller — never a silent
+//! default, never a fallback to the solid pair. Successful pipelines
+//! live for the process; the cache is keyed by the resolved key
+//! (hashes, resolved formats, topology, vertex fingerprint) plus the
+//! creation strides, which the caller re-presents per draw.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{LazyLock, Mutex};
+
+use ash::vk;
+
+use super::descriptor;
+use super::device::Runtime;
+use super::pipeline::{self, Graphics};
+use crate::pipeline::RecordedPipeline;
+
+/// Why a guest pipeline could not be made. Every variant is named in
+/// the log (once per pipeline+reason) and counted by the caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PsoRefusal {
+    ShaderRefused { stage: &'static str, reason: String },
+    VertexInputUnrecorded,
+    VertexBufferUnbound { slot: u32 },
+    VertexStrideMismatch { slot: u32 },
+    VertexInputCountMismatch { recorded: u32, declared: u32 },
+    VertexFormatUnsupported(u32),
+    FormatUnsupported(u32),
+    TopologyUnsupported(u32),
+    BlendUnsupported,
+    LogicOpUnsupported,
+    CullUnsupported(u32),
+    FillUnsupported,
+    SampleCountUnsupported(u32),
+    ColourOutputCountMismatch { written: u32, targets: u32 },
+    PushRangeUnavailable,
+    LayoutFailed(String),
+    CreationRefused,
+}
+
+impl PsoRefusal {
+    /// Stable short name for log-once keys and counters.
+    pub(crate) fn name(&self) -> &'static str {
+        match self {
+            PsoRefusal::ShaderRefused { .. } => "shader-refused",
+            PsoRefusal::VertexInputUnrecorded => "vertex-input-unrecorded",
+            PsoRefusal::VertexBufferUnbound { .. } => "vertex-buffer-unbound",
+            PsoRefusal::VertexStrideMismatch { .. } => "vertex-stride-mismatch",
+            PsoRefusal::VertexInputCountMismatch { .. } => "vertex-input-count-mismatch",
+            PsoRefusal::VertexFormatUnsupported(_) => "vertex-format-unsupported",
+            PsoRefusal::FormatUnsupported(_) => "format-unsupported",
+            PsoRefusal::TopologyUnsupported(_) => "topology-unsupported",
+            PsoRefusal::BlendUnsupported => "blend-unsupported",
+            PsoRefusal::LogicOpUnsupported => "logic-op-unsupported",
+            PsoRefusal::CullUnsupported(_) => "cull-unsupported",
+            PsoRefusal::FillUnsupported => "fill-unsupported",
+            PsoRefusal::SampleCountUnsupported(_) => "sample-count-unsupported",
+            PsoRefusal::ColourOutputCountMismatch { .. } => "colour-output-count-mismatch",
+            PsoRefusal::PushRangeUnavailable => "push-range-unavailable",
+            PsoRefusal::LayoutFailed(_) => "layout-failed",
+            PsoRefusal::CreationRefused => "creation-refused",
+        }
+    }
+}
+
+impl std::fmt::Display for PsoRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PsoRefusal::ShaderRefused { stage, reason } => {
+                write!(f, "the {stage} shader refused: {reason}")
+            }
+            PsoRefusal::VertexInputUnrecorded => {
+                write!(f, "no recorded input layout for this pipeline")
+            }
+            PsoRefusal::VertexBufferUnbound { slot } => {
+                write!(f, "input slot {slot} was never bound to a vertex buffer")
+            }
+            PsoRefusal::VertexStrideMismatch { slot } => {
+                write!(f, "vertex stride for slot {slot} changed since this pipeline was made")
+            }
+            PsoRefusal::VertexInputCountMismatch { recorded, declared } => write!(
+                f,
+                "recorded input layout has {recorded} elements, the VS declares {declared} inputs"
+            ),
+            PsoRefusal::VertexFormatUnsupported(fmt) => {
+                write!(f, "no Vulkan vertex format for DXGI_FORMAT {fmt}")
+            }
+            PsoRefusal::FormatUnsupported(fmt) => {
+                write!(f, "no Vulkan format for DXGI_FORMAT {fmt}")
+            }
+            PsoRefusal::TopologyUnsupported(t) => {
+                write!(f, "guest topology value {t} has no confirmed Vulkan mapping")
+            }
+            PsoRefusal::BlendUnsupported => {
+                write!(f, "blend-enabled pipelines refuse in pso v1 (desc mapping is later work)")
+            }
+            PsoRefusal::LogicOpUnsupported => {
+                write!(f, "logic-op other than NOOP refuses in pso v1")
+            }
+            PsoRefusal::CullUnsupported(m) => write!(f, "guest cull mode {m} is not mapped"),
+            PsoRefusal::FillUnsupported => write!(f, "wireframe fill refuses in pso v1"),
+            PsoRefusal::SampleCountUnsupported(n) => {
+                write!(f, "sample count {n} refuses in pso v1 (1 only)")
+            }
+            PsoRefusal::ColourOutputCountMismatch { written, targets } => write!(
+                f,
+                "PS writes {written} colour outputs to {targets} render targets"
+            ),
+            PsoRefusal::PushRangeUnavailable => {
+                write!(f, "the 256 B push block exceeds this device's push-constant limit")
+            }
+            PsoRefusal::LayoutFailed(why) => write!(f, "pipeline layout could not be made: {why}"),
+            PsoRefusal::CreationRefused => {
+                write!(f, "vkCreateGraphicsPipelines refused (reason logged at creation)")
+            }
+        }
+    }
+}
+
+/// Cache key: everything that changes the created pipeline. Formats
+/// are the **resolved** Vulkan raws; `vertex_fingerprint` hashes the
+/// recorded elements (slot/format/offset/per-instance sequence).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct PsoKey {
+    vs_hash: String,
+    ps_hash: String,
+    colour_formats: Vec<i32>,
+    depth_format: i32,
+    topology: u32,
+    vertex_fingerprint: u64,
+}
+
+struct CachedPipe {
+    pipeline: Graphics,
+    layout: descriptor::Layout,
+    strides: Vec<(u32, u32)>,
+}
+
+static PIPES: LazyLock<Mutex<HashMap<PsoKey, CachedPipe>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Refusals already logged (once per pipeline+reason pair).
+static REFUSED_ONCE: LazyLock<Mutex<HashSet<String>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+fn log_refusal_once(key_label: &str, refusal: &PsoRefusal) {
+    let once_key = format!("{key_label}|{}", refusal.name());
+    let mut held = REFUSED_ONCE.lock().unwrap_or_else(|e| e.into_inner());
+    if held.insert(once_key) {
+        tracing::warn!(
+            pipeline = %key_label,
+            refusal = refusal.name(),
+            "{refusal}"
+        );
+    }
+}
+
+/// The vertex fingerprint of a recorded pipeline descriptor (0 when
+/// unrecorded): a stable hash of the element sequence the factory
+/// derives attributes from.
+pub(crate) fn vertex_fingerprint(desc: Option<&RecordedPipeline>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    if let Some(d) = desc {
+        for e in &d.elements {
+            (e.slot, e.format, e.offset, e.per_instance).hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
+/// Makes (or returns the cached) guest pipeline for a VS+PS key under
+/// the recorded descriptor, the guest topology value currently in
+/// effect, and the caller's bound vertex strides. Returns the
+/// pipeline handle, its layout (for push constants), and the declared
+/// push range in bytes (0 = none). Process-lifetime handles; the
+/// cache lock is never held across creation.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn guest_pipeline(
+    runtime: &Runtime,
+    vs_hash: &str,
+    ps_hash: &str,
+    desc: Option<&RecordedPipeline>,
+    topology: u32,
+    strides: &[(u32, u32)],
+    present_format: vk::Format,
+) -> Result<(vk::Pipeline, vk::PipelineLayout, u32), PsoRefusal> {
+    let key_label = format!("vertex:{vs_hash} pixel:{ps_hash}");
+    match make(
+        runtime,
+        vs_hash,
+        ps_hash,
+        desc,
+        topology,
+        strides,
+        present_format,
+    ) {
+        Ok(out) => Ok(out),
+        Err(refusal) => {
+            log_refusal_once(&key_label, &refusal);
+            Err(refusal)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make(
+    runtime: &Runtime,
+    vs_hash: &str,
+    ps_hash: &str,
+    desc: Option<&RecordedPipeline>,
+    topology: u32,
+    strides: &[(u32, u32)],
+    present_format: vk::Format,
+) -> Result<(vk::Pipeline, vk::PipelineLayout, u32), PsoRefusal> {
+    // ---- topology (guest value -> Vk; Xbox 17 unconfirmed, refused) ----
+    let vk_topology = match topology {
+        1 => vk::PrimitiveTopology::POINT_LIST,
+        2 => vk::PrimitiveTopology::LINE_LIST,
+        3 => vk::PrimitiveTopology::LINE_STRIP,
+        4 => vk::PrimitiveTopology::TRIANGLE_LIST,
+        5 => vk::PrimitiveTopology::TRIANGLE_STRIP,
+        other => return Err(PsoRefusal::TopologyUnsupported(other)),
+    };
+
+    // ---- formats (desc raw DXGI -> resolved Vk; fallback present) ----
+    let (colour_raws, depth_raw): (Vec<i32>, i32) = match desc {
+        Some(d) => (
+            d.rtv_formats.iter().map(|f| *f as i32).collect(),
+            d.dsv_format as i32,
+        ),
+        None => (vec![present_format.as_raw()], 0),
+    };
+    let mut colour_formats: Vec<vk::Format> = Vec::with_capacity(colour_raws.len());
+    for (raw, is_fallback) in colour_raws
+        .iter()
+        .zip(std::iter::repeat(desc.is_none()))
+    {
+        if is_fallback {
+            // Already a resolved Vk raw (present fallback).
+            colour_formats.push(vk::Format::from_raw(*raw));
+            continue;
+        }
+        let f = super::format::vk_format_exact(*raw as i32);
+        if f == vk::Format::UNDEFINED {
+            return Err(PsoRefusal::FormatUnsupported(*raw as u32));
+        }
+        colour_formats.push(f);
+    }
+    let depth_format = if depth_raw == 0 {
+        vk::Format::UNDEFINED
+    } else {
+        let f = super::format::vk_format_exact(depth_raw as i32);
+        if f == vk::Format::UNDEFINED {
+            return Err(PsoRefusal::FormatUnsupported(depth_raw as u32));
+        }
+        f
+    };
+
+    let key = PsoKey {
+        vs_hash: vs_hash.to_string(),
+        ps_hash: ps_hash.to_string(),
+        colour_formats: colour_formats.iter().map(|f| f.as_raw()).collect(),
+        depth_format: depth_format.as_raw(),
+        topology,
+        vertex_fingerprint: vertex_fingerprint(desc),
+    };
+    {
+        let held = PIPES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = held.get(&key) {
+            if cached.strides.as_slice() != strides {
+                let slot = strides
+                    .iter()
+                    .zip(cached.strides.iter())
+                    .find(|(a, b)| a != b)
+                    .map(|(a, _)| a.0)
+                    .unwrap_or(0);
+                return Err(PsoRefusal::VertexStrideMismatch { slot });
+            }
+            let range = push_range_of(&cached.layout);
+            return Ok((
+                cached.pipeline.pipeline(),
+                cached.layout.pipeline_layout(),
+                range,
+            ));
+        }
+    }
+
+    // ---- shaders: lookup, words, capability check (named refusals) ----
+    let vs_t = stage_translated(runtime, vs_hash, "vertex")?;
+    let ps_t = stage_translated(runtime, ps_hash, "pixel")?;
+    let vs_words = stage_words(&vs_t, "vertex", vs_hash)?;
+    let ps_words = stage_words(&ps_t, "pixel", ps_hash)?;
+    for (words, stage) in [(&vs_words, "vertex"), (&ps_words, "pixel")] {
+        if let Some(cap) = unbacked_capability(runtime, words) {
+            return Err(PsoRefusal::ShaderRefused {
+                stage,
+                reason: format!(
+                    "its SPIR-V declares {cap}, which no enabled device feature backs"
+                ),
+            });
+        }
+    }
+    let vs_meta = darner_shader::emit::spirv::shader_meta(&vs_t.host.spirv);
+    let ps_meta = darner_shader::emit::spirv::shader_meta(&ps_t.host.spirv);
+
+    // ---- fixed-function v1 rules (refuse named, never guess) ----
+    if let Some(d) = desc {
+        if d.blend_enable {
+            return Err(PsoRefusal::BlendUnsupported);
+        }
+        if d.logic_op != 0 {
+            return Err(PsoRefusal::LogicOpUnsupported);
+        }
+        if d.sample_count != 1 {
+            return Err(PsoRefusal::SampleCountUnsupported(d.sample_count));
+        }
+        if !d.fill_solid {
+            return Err(PsoRefusal::FillUnsupported);
+        }
+    }
+    if ps_meta.colour_outputs as usize > colour_formats.len() {
+        return Err(PsoRefusal::ColourOutputCountMismatch {
+            written: ps_meta.colour_outputs,
+            targets: colour_formats.len() as u32,
+        });
+    }
+
+    // ---- vertex input from the recorded layout (Option A) ----
+    let (bindings, attributes) = match desc {
+        None => {
+            if vs_meta.vertex_input_count > 0 {
+                return Err(PsoRefusal::VertexInputUnrecorded);
+            }
+            (Vec::new(), Vec::new())
+        }
+        Some(d) => {
+            if d.elements.len() as u32 != vs_meta.vertex_input_count {
+                return Err(PsoRefusal::VertexInputCountMismatch {
+                    recorded: d.elements.len() as u32,
+                    declared: vs_meta.vertex_input_count,
+                });
+            }
+            let mut bindings: Vec<pipeline::Binding> = Vec::new();
+            let mut attributes: Vec<pipeline::Attribute> = Vec::new();
+            for (i, e) in d.elements.iter().enumerate() {
+                let format = super::format::vk_format_exact(e.format as i32);
+                if format == vk::Format::UNDEFINED {
+                    return Err(PsoRefusal::VertexFormatUnsupported(e.format));
+                }
+                attributes.push(pipeline::Attribute {
+                    location: i as u32,
+                    binding: e.slot,
+                    format,
+                    offset: e.offset,
+                });
+                if !bindings.iter().any(|b| b.binding == e.slot) {
+                    let stride = strides
+                        .iter()
+                        .find(|(slot, _)| *slot == e.slot)
+                        .map(|(_, stride)| *stride)
+                        .ok_or(PsoRefusal::VertexBufferUnbound { slot: e.slot })?;
+                    bindings.push(pipeline::Binding {
+                        binding: e.slot,
+                        stride,
+                        instance: e.per_instance,
+                    });
+                }
+            }
+            (bindings, attributes)
+        }
+    };
+
+    // ---- layout inputs, unioned over both stages ----
+    let union = |a: &[u8], b: &[u8]| {
+        let mut v: Vec<u8> = a.iter().chain(b).copied().collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    };
+    let root_cbvs = union(&vs_t.host.root_cbvs, &ps_t.host.root_cbvs);
+    let root_srvs = union(&vs_t.host.root_srvs, &ps_t.host.root_srvs);
+    let root_uavs = union(&vs_t.host.root_uavs, &ps_t.host.root_uavs);
+    let mut root_uav_images: Vec<u8> = Vec::new();
+    for slot in vs_meta
+        .texture_uav_slots
+        .iter()
+        .chain(&ps_meta.texture_uav_slots)
+    {
+        if *slot > u8::MAX as u32 {
+            return Err(PsoRefusal::LayoutFailed(format!(
+                "texture UAV slot {slot} exceeds the root-parameter index range"
+            )));
+        }
+        root_uav_images.push(*slot as u8);
+    }
+    root_uav_images.sort_unstable();
+    root_uav_images.dedup();
+    let samplers = (vs_t.host.samplers.len()).max(ps_t.host.samplers.len()) as u32;
+    // Fixed 256 B block whenever either stage declares user data
+    // (emitter guarantee, draft §2); refused named on <256 B devices.
+    let constants = if vs_t.host.user_data.is_empty() && ps_t.host.user_data.is_empty() {
+        0
+    } else if runtime.features.max_push_constants >= 256 {
+        256
+    } else {
+        return Err(PsoRefusal::PushRangeUnavailable);
+    };
+    let Some(mut layout) = descriptor::Layout::new(
+        runtime,
+        &root_cbvs,
+        &root_srvs,
+        &root_uavs,
+        &root_uav_images,
+        samplers,
+        constants,
+    ) else {
+        return Err(PsoRefusal::LayoutFailed(
+            "descriptor::Layout::new refused (logged at creation)".into(),
+        ));
+    };
+
+    // ---- fixed-function state (mapped, or refused above) ----
+    let (cull, front_face) = match desc {
+        Some(d) => {
+            use windows::Win32::Graphics::Direct3D12::{
+                D3D12_CULL_MODE_BACK, D3D12_CULL_MODE_FRONT, D3D12_CULL_MODE_NONE,
+            };
+            let cull = if d.cull_mode == D3D12_CULL_MODE_NONE.0 as u32 {
+                vk::CullModeFlags::NONE
+            } else if d.cull_mode == D3D12_CULL_MODE_FRONT.0 as u32 {
+                vk::CullModeFlags::FRONT
+            } else if d.cull_mode == D3D12_CULL_MODE_BACK.0 as u32 {
+                vk::CullModeFlags::BACK
+            } else {
+                return Err(PsoRefusal::CullUnsupported(d.cull_mode));
+            };
+            let front = if d.front_ccw {
+                vk::FrontFace::COUNTER_CLOCKWISE
+            } else {
+                vk::FrontFace::CLOCKWISE
+            };
+            (cull, front)
+        }
+        None => (vk::CullModeFlags::NONE, vk::FrontFace::COUNTER_CLOCKWISE),
+    };
+    let depth = if depth_format == vk::Format::UNDEFINED {
+        None
+    } else {
+        match desc {
+            Some(d) => Some(pipeline::Depth {
+                test: d.depth_enable,
+                write: d.depth_write,
+                compare: compare_op(d.depth_func)?,
+            }),
+            None => Some(pipeline::Depth {
+                test: true,
+                write: true,
+                compare: vk::CompareOp::LESS,
+            }),
+        }
+    };
+
+    let info = pipeline::Info {
+        stages: [
+            pipeline::Stage {
+                stage: vk::ShaderStageFlags::VERTEX,
+                words: &vs_words,
+                entry: "main",
+            },
+            pipeline::Stage {
+                stage: vk::ShaderStageFlags::FRAGMENT,
+                words: &ps_words,
+                entry: "main",
+            },
+        ],
+        bindings: &bindings,
+        attributes: &attributes,
+        colour_formats: &colour_formats,
+        depth_format,
+        topology: vk_topology,
+        cull,
+        front_face,
+        blend: None,
+        depth,
+        samples: vk::SampleCountFlags::TYPE_1,
+    };
+    let Some(pipeline) = pipeline::create(runtime, &layout, &info) else {
+        // SAFETY: nothing uses the layout.
+        unsafe { layout.destroy(runtime) };
+        return Err(PsoRefusal::CreationRefused);
+    };
+    let range = push_range_of(&layout);
+    let out = (
+        pipeline.pipeline(),
+        layout.pipeline_layout(),
+        range,
+    );
+    let mut held = PIPES.lock().unwrap_or_else(|e| e.into_inner());
+    held.entry(key)
+        .or_insert(CachedPipe {
+            pipeline,
+            layout,
+            strides: strides.to_vec(),
+        });
+    Ok(out)
+}
+
+fn push_range_of(layout: &descriptor::Layout) -> u32 {
+    match layout.constants {
+        descriptor::Constants::Push(n) => n,
+        descriptor::Constants::Buffer(_) => 0,
+    }
+}
+
+/// The translated shader for a recorded key hash prefix, or the named
+/// refusal (lookup ambiguity / unknown hash / emitter refusal).
+fn stage_translated(
+    _runtime: &Runtime,
+    hash: &str,
+    stage: &'static str,
+) -> Result<&'static crate::pipeline::Translated, PsoRefusal> {
+    crate::pipeline::translated_with_reason(hash, stage).map_err(|reason| {
+        PsoRefusal::ShaderRefused {
+            stage,
+            reason,
+        }
+    })
+}
+
+/// The SPIR-V words of a translated shader, or the named seam refusal
+/// (empty refused, odd length — `shader::words`'s arms, unchanged).
+fn stage_words(
+    t: &crate::pipeline::Translated,
+    stage: &'static str,
+    hash: &str,
+) -> Result<Vec<u32>, PsoRefusal> {
+    crate::vulkan::shader::words(&t.host).map_err(|r| {
+        tracing::error!(
+            hash = %hash,
+            stage,
+            reason = %r.reason(),
+            "vulkan: pso: a translated shader has no SPIR-V words"
+        );
+        PsoRefusal::ShaderRefused {
+            stage,
+            reason: r.reason(),
+        }
+    })
+}
+
+/// D3D12 comparison func (raw value) -> `VkCompareOp`. Unknown values
+/// refuse named via the caller-visible error path: a raw value with
+/// no arm maps to `ALWAYS` only through the explicit match below —
+/// anything else is `TopologyUnsupported`-style misuse, surfaced as
+/// `FormatUnsupported`-free named refusal by the caller mapping.
+/// (Kept total here: unmapped values return Err rendered by caller.)
+fn compare_op(raw: u32) -> Result<vk::CompareOp, PsoRefusal> {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_COMPARISON_FUNC_ALWAYS, D3D12_COMPARISON_FUNC_EQUAL,
+        D3D12_COMPARISON_FUNC_GREATER, D3D12_COMPARISON_FUNC_GREATER_EQUAL,
+        D3D12_COMPARISON_FUNC_LESS, D3D12_COMPARISON_FUNC_LESS_EQUAL,
+        D3D12_COMPARISON_FUNC_NEVER, D3D12_COMPARISON_FUNC_NOT_EQUAL,
+    };
+    let m = |c: windows::Win32::Graphics::Direct3D12::D3D12_COMPARISON_FUNC| c.0 as u32;
+    match raw {
+        x if x == m(D3D12_COMPARISON_FUNC_NEVER) => Ok(vk::CompareOp::NEVER),
+        x if x == m(D3D12_COMPARISON_FUNC_LESS) => Ok(vk::CompareOp::LESS),
+        x if x == m(D3D12_COMPARISON_FUNC_EQUAL) => Ok(vk::CompareOp::EQUAL),
+        x if x == m(D3D12_COMPARISON_FUNC_LESS_EQUAL) => Ok(vk::CompareOp::LESS_OR_EQUAL),
+        x if x == m(D3D12_COMPARISON_FUNC_GREATER) => Ok(vk::CompareOp::GREATER),
+        x if x == m(D3D12_COMPARISON_FUNC_NOT_EQUAL) => Ok(vk::CompareOp::NOT_EQUAL),
+        x if x == m(D3D12_COMPARISON_FUNC_GREATER_EQUAL) => Ok(vk::CompareOp::GREATER_OR_EQUAL),
+        x if x == m(D3D12_COMPARISON_FUNC_ALWAYS) => Ok(vk::CompareOp::ALWAYS),
+        other => Err(PsoRefusal::LayoutFailed(format!(
+            "depth comparison func {other} is not mapped"
+        ))),
+    }
+}
+
+/// Scans a module's `OpCapability` operands (opcode 17, operand 1) and
+/// returns the first capability the device does not back, by name.
+/// (Moved from `replay.rs` with the factory; numbers are SPIR-V's:
+/// Float16=9, Float64=10, Int64=11, Int64Atomics=12, Int16=22,
+/// Int8=39, StorageBuffer16BitAccess=4433.)
+fn unbacked_capability(runtime: &Runtime, words: &[u32]) -> Option<&'static str> {
+    let f = &runtime.features;
+    let backed = |cap: u32| -> Option<&'static str> {
+        match cap {
+            9 => (!f.shader_float16).then_some("Float16"),
+            10 => (!f.shader_float64).then_some("Float64"),
+            11 => (!f.shader_int64).then_some("Int64"),
+            12 => (!f.shader_int64_atomics).then_some("Int64Atomics"),
+            22 => (!f.shader_int16).then_some("Int16"),
+            39 => (!f.shader_int8).then_some("Int8"),
+            4433 => (!f.storage_buffer16).then_some("StorageBuffer16BitAccess"),
+            _ => None,
+        }
+    };
+    let mut i = 5;
+    while i < words.len() {
+        let word = words[i];
+        let wc = (word >> 16) as usize;
+        let op = word & 0xffff;
+        if wc == 0 {
+            break;
+        }
+        if op == 17 && wc >= 3 {
+            if let Some(name) = backed(words[i + 1]) {
+                return Some(name);
+            }
+        }
+        i += wc;
+    }
+    None
+}
