@@ -2925,6 +2925,55 @@ pub(crate) fn unknown_intrinsic_compute(name: &str) -> Result<Vec<u8>, writer::U
     write(&m.view(), &flow, Stage::Compute { threads: [1, 1, 1] }, &[], &[], 0)
 }
 
+/// A compute shader that writes one texel through a heap handle:
+/// `textureStore.f32(heap[0], 0, 0, 0, 0.0, 0.0, 0.0, 0.0, 0xF)` with the
+/// handle annotated kind 7 (`Texture2DArray`).
+///
+/// The store's target is the heap's **storage** array (set 2 binding 3), not
+/// the sampled array the handle points into -- `OpImageWrite` rejects a
+/// `sampled = 1` image, which is why this refused `Intrinsic` before the
+/// storage heap existed. The coordinate carries three components (x, y,
+/// slice), matching the lowering's padded layout.
+#[cfg(test)]
+pub(crate) fn heap_texture_store_compute() -> Result<Vec<u8>, writer::Unwritable> {
+    use crate::emit::bitcode::{Attr, Module, Term};
+    use crate::emit::spirv::writer::{write, Stage};
+    use crate::ir::{Block, Exit, Program};
+
+    let mut s = crate::emit::shader::Shader::new(false);
+    let b = s.entry;
+    let zero = s.m.i32(0);
+    // The 2D-array texture at heap slot 0: resource kind 7.
+    let image = s.heap_handle(b, zero, false, false, (7, 0));
+    let u = s.m.f32(0.0f32.to_bits());
+    let mask = s.m.i8(0xF);
+    s.op(
+        b,
+        "textureStore.f32",
+        Attr::NoUnwind,
+        s.t.void,
+        67,
+        &[image, zero, zero, zero, u, u, u, u, mask],
+    );
+    s.m.terminate(b, Term::Ret);
+
+    let m: Module = s.m;
+    let program = Program {
+        wave64: false,
+        vgprs: 4,
+        blocks: vec![Block {
+            offset: 0,
+            preds: Vec::new(),
+            phis: Vec::new(),
+            insts: Vec::new(),
+            exit: Exit::End,
+        }],
+        inputs: Vec::new(),
+    };
+    let flow = structure::structure(&program);
+    write(&m.view(), &flow, Stage::Compute { threads: [1, 1, 1] }, &[], &[], 0)
+}
+
 /// A compute shader that emits one group barrier, for the writer's test.
 ///
 /// The barrier is a **void** call (`dx.op.barrier`, opcode 80, one operand:

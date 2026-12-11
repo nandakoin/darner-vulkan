@@ -457,6 +457,10 @@ const SET_HEAPS: u32 = 2;
 const HEAP_VIEWS: u32 = 0;
 const HEAP_IMAGES: u32 = 2;
 const HEAP_SAMPLERS: u32 = 1;
+/// The heap's storage images (`STORAGE_IMAGE`), the descriptors a heap
+/// `textureStore` writes. A separate binding from [`HEAP_IMAGES`] because
+/// the descriptor type differs (one binding, one type).
+const HEAP_UAV_IMAGES: u32 = 3;
 
 /// The guaranteed push-constant budget in bytes (`maxPushConstantsSize` is at
 /// least 128, and 256 on the RTX 5070 Ti). The user-data block is sized to it;
@@ -783,6 +787,19 @@ pub(crate) fn write(
             && !image_dims.contains(&dim)
         {
             image_dims.push(dim);
+        }
+    }
+    // The dims a heap `textureStore` writes: these need a **storage** array
+    // at set 2 binding `HEAP_UAV_IMAGES`, beside the sampled array at binding
+    // `HEAP_IMAGES` above. Keyed by the `createHandleFromHeap` instruction,
+    // with its annotated kind (`intrinsics::heap_store_kinds`).
+    let heap_store_kinds = super::intrinsics::heap_store_kinds(module);
+    let mut store_dims: Vec<(u32, bool)> = Vec::new();
+    for &kind in heap_store_kinds.values() {
+        if let Some(dim) = super::intrinsics::image_dim(kind)
+            && !store_dims.contains(&dim)
+        {
+            store_dims.push(dim);
         }
     }
     // Whether any heap sample is a depth comparison. If so the heap's image type
@@ -1224,7 +1241,10 @@ pub(crate) fn write(
             if name.starts_with("legacyF16ToF32") {
                 want_f16_widen = true;
             }
-            if name.starts_with("getDimensions") || name.starts_with("calculateLOD") {
+            if name.starts_with("getDimensions")
+        || name.starts_with("calculateLOD")
+        || name.starts_with("textureStore")
+    {
                 want_image_query = true;
             }
             if name.starts_with("isHelperLane") && matches!(stage, Stage::Fragment) {
@@ -1497,10 +1517,10 @@ pub(crate) fn write(
     }
     // A typed texture UAV is a storage image with an `Unknown` format, so a
     // `textureStore` writing it needs this capability.
-    if !texture_uavs.is_empty() {
+    if !texture_uavs.is_empty() || !store_dims.is_empty() {
         w.inst(op::CAPABILITY, &[CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT]);
     }
-    if !image_dims.is_empty() || has_buffer_heap {
+    if !image_dims.is_empty() || !store_dims.is_empty() || has_buffer_heap {
         let ext = string_words("SPV_EXT_descriptor_indexing");
         let count = (1 + ext.len()) as u32;
         w.word((count << 16) | op::EXTENSION);
@@ -1945,7 +1965,11 @@ pub(crate) fn write(
     }
     // A shader that samples through the heap needs the same i32 scaffolding a
     // resource shader does, so the block below runs for either.
-    if !bindings.variables.is_empty() || !image_dims.is_empty() || has_buffer_heap {
+    if !bindings.variables.is_empty()
+        || !image_dims.is_empty()
+        || !store_dims.is_empty()
+        || has_buffer_heap
+    {
         // The `i32` type: `module.types` almost always has one, but a shader
         // that touches no integer could not, so it is made if missing.
         let i32_id = match module
@@ -2314,6 +2338,59 @@ pub(crate) fn write(
             res.sampler_heap_var = Some(samp_var);
             res.sampler_elem_ptr = Some(samp_elem_ptr);
             res.sampler_ty = Some(samp_ty);
+        }
+
+        // The **storage-image heap** (`ResourceDescriptorHeap[]` as storage
+        // images, set 2 binding `HEAP_UAV_IMAGES`). A `textureStore` through
+        // a heap handle writes one of these: `OpImageWrite` accepts only a
+        // `sampled = 2` image, and a binding carries one descriptor type, so
+        // the storage heap is declared beside the sampled one, one bare
+        // runtime array per `(Dim, arrayed)` a store targets. Declared only
+        // when a store does. The texel/coordinate scaffolding is shared with
+        // the sampled heap above and with the root texture-UAV arm, so a
+        // store-only shader (no samples) declares it here.
+        if !store_dims.is_empty() {
+            let f32_ty = res.f32_ty.ok_or(Unwritable::Unsupported("no f32 for the storage-image heap"))?;
+            if res.f32_vec4.is_none() {
+                let v4 = ids.take();
+                w.inst(op::TYPE_VECTOR, &[v4, f32_ty, 4]);
+                res.f32_vec4 = Some(v4);
+            }
+            if res.i32_vec2.is_none() {
+                let i2 = ids.take();
+                w.inst(op::TYPE_VECTOR, &[i2, res.i32, 2]);
+                res.i32_vec2 = Some(i2);
+            }
+            if res.i32_vec3.is_none() {
+                let i3 = ids.take();
+                w.inst(op::TYPE_VECTOR, &[i3, res.i32, 3]);
+                res.i32_vec3 = Some(i3);
+            }
+            for &(dim, arrayed) in &store_dims {
+                let img = ids.take();
+                w.inst(
+                    op::TYPE_IMAGE,
+                    &[img, f32_ty, dim, 0 /* not depth */, arrayed as u32, 0 /* not ms */, 2 /* storage */, 0 /* Unknown format */],
+                );
+                let arr = ids.take();
+                w.inst(op::TYPE_RUNTIME_ARRAY, &[arr, img]);
+                let ptr = ids.take();
+                w.inst(op::TYPE_POINTER, &[ptr, SC_UNIFORM_CONSTANT, arr]);
+                let var = ids.take();
+                w.inst(op::VARIABLE, &[ptr, var, SC_UNIFORM_CONSTANT]);
+                decos.inst(op::DECORATE, &[var, dec::DESCRIPTOR_SET, SET_HEAPS]);
+                decos.inst(op::DECORATE, &[var, dec::BINDING, HEAP_UAV_IMAGES]);
+                // The pointer type an access chain into this array yields.
+                let ep = ids.take();
+                w.inst(op::TYPE_POINTER, &[ep, SC_UNIFORM_CONSTANT, img]);
+                res.store_heaps.push(HeapStoreDim {
+                    dim,
+                    arrayed,
+                    var,
+                    elem_ptr: ep,
+                    image_ty: img,
+                });
+            }
         }
 
         // The **buffer heap** (`ResourceDescriptorHeap[]` as buffers, set 2
@@ -3376,6 +3453,61 @@ fn heap_for(res: &Res, handle: V, operand: &impl Fn(V) -> Id) -> Result<HeapImag
         return Ok(res.image_heaps[0]);
     }
     Err(Unwritable::Intrinsic)
+}
+
+/// The heap index and annotated kind of the `createHandleFromHeap` at bitcode
+/// instruction `inst`, unwrapping one `annotateHandle` layer -- the walk a
+/// heap `textureStore` needs to re-derive the index its handle was built with
+/// (the store arm chains into the storage heap with it; see the arm). `None`
+/// when the instruction is not a heap handle (a root handle, a phi, a load):
+/// the caller refuses by name rather than guess an index.
+fn heap_store_index(
+    module: &crate::emit::bitcode::View<'_>,
+    inst: u32,
+) -> Option<(crate::emit::bitcode::V, u32)> {
+    use crate::emit::bitcode::{Op, V};
+    let kinds = super::intrinsics::heap_kinds(module);
+    let target = match module.insts.get(inst as usize) {
+        Some(crate::emit::bitcode::Inst { op: Op::Call(f, args), .. })
+            if super::intrinsics::short_name(super::intrinsics::call_name(module, *f))
+                == "annotateHandle" =>
+        {
+            match args.get(1) {
+                Some(&V::Inst(inner)) => inner,
+                _ => return None,
+            }
+        }
+        _ => inst,
+    };
+    let kind = *kinds.get(&target)?;
+    let crate::emit::bitcode::Inst { op: Op::Call(f, args), .. } =
+        module.insts.get(target as usize)?
+    else {
+        return None;
+    };
+    if super::intrinsics::short_name(super::intrinsics::call_name(module, *f))
+        != "createHandleFromHeap"
+    {
+        return None;
+    }
+    // args[0] is the opcode; args[1] is the heap index.
+    args.get(1).copied().map(|index| (index, kind))
+}
+
+/// The integer-coordinate arity of a storage image of dimension `dim`,
+/// arrayed or not: the array index rides as the last component.
+fn coord_arity(dim: u32, arrayed: bool) -> usize {
+    let base = match dim {
+        0 => 1, // 1D
+        1 => 2, // 2D
+        _ => 3, // 3D (and anything wider the lowering pads to three)
+    };
+    if arrayed {
+        base + 1
+    } else {
+        base
+    }
+    .min(3)
 }
 
 /// Build the `OpSampledImage` value a sample reads: the bare image loaded from
@@ -4480,32 +4612,104 @@ fn emit_intrinsic(
             Ok(())
         }
 
-        // A typed texture store: `textureStore.f32(h, x, y, z, v0, v1, v2, v3,
-        // mask)` writes one texel of a 2D storage image. The handle resolves to
-        // the image variable (declared at `ROOT_UAV_IMAGE_BASE + slot`); the
-        // store is `OpImageWrite` with an integer coordinate and an f32 vec4.
+        // A typed texture store: `textureStore.f32(h, c0, c1, c2, v0, v1, v2,
+        // v3, mask)` writes one texel of a storage image (the lowering pads
+        // the coordinate to three slots -- `lower.rs` image_store -- so the
+        // first `arity` after the handle are the coordinate: 1 for 1D, 2 for
+        // 2D, 3 for 3D or an arrayed form, whose last component is the slice).
+        // The store is `OpImageWrite` with an integer coordinate and an f32
+        // vec4. Two handle shapes reach here:
+        //
+        // * a root texture UAV (`u<i>`, `RootUav`): the handle id *is* the
+        //   storage-image variable; load it out and write.
+        // * a descriptor-heap handle (`createHandleFromHeap`, kind in
+        //   `heap_store_kinds`): the handle id is an access chain into the
+        //   *sampled* heap, which `OpImageWrite` rejects. Re-derive the heap
+        //   index from the handle's own instruction and access-chain into
+        //   the storage heap (set 2 binding `HEAP_UAV_IMAGES`) instead.
         name if name.starts_with("textureStore") => {
             let h = ops.first().copied().ok_or(Unwritable::Intrinsic)?;
-            let x = ops.get(1).copied().ok_or(Unwritable::Intrinsic)?;
-            let y = ops.get(2).copied().ok_or(Unwritable::Intrinsic)?;
             let v = |k: usize| -> Result<Id, Unwritable> {
                 ops.get(k).map(|&v| operand(v)).ok_or(Unwritable::Intrinsic)
             };
-            let i2 = res.i32_vec2.ok_or(Unwritable::Intrinsic)?;
             let v4 = res.f32_vec4.ok_or(Unwritable::Intrinsic)?;
-            let img_ty = res.uav_image_ty.ok_or(Unwritable::Intrinsic)?;
-            // The handle names the image *variable*; `OpImageWrite` needs the
-            // image itself, so load it out first.
-            let image = ids.take();
-            w.result(op::LOAD, img_ty, image, &[operand(h)]);
+            let (image, arity) = match res
+                .uav_image_var
+                .iter()
+                .find(|&&(slot, var)| var == operand(h))
+                .map(|&(slot, _)| slot)
+            {
+                Some(_) => {
+                    let img_ty = res.uav_image_ty.ok_or(Unwritable::Intrinsic)?;
+                    // The handle names the image *variable*; `OpImageWrite`
+                    // needs the image itself, so load it out first.
+                    let image = ids.take();
+                    w.result(op::LOAD, img_ty, image, &[operand(h)]);
+                    (image, 2usize)
+                }
+                None => {
+                    // A heap store: recover the heap index from the handle's
+                    // own `createHandleFromHeap` instruction (through its
+                    // `annotateHandle`), then chain into the storage heap.
+                    let c = match h {
+                        crate::emit::bitcode::V::Inst(i) => i,
+                        _ => {
+                            return Err(Unwritable::Unsupported(
+                                "a heap textureStore whose handle is not a heap instruction",
+                            ))
+                        }
+                    };
+                    let (index, kind) = heap_store_index(module, c).ok_or(
+                        Unwritable::Unsupported(
+                            "a heap textureStore whose handle index cannot be recovered",
+                        ),
+                    )?;
+                    let (dim, arrayed) = super::intrinsics::image_dim(kind)
+                        .ok_or(Unwritable::Intrinsic)?;
+                    let heap = res
+                        .store_heaps
+                        .iter()
+                        .find(|s| s.dim == dim && s.arrayed == arrayed)
+                        .ok_or(Unwritable::Intrinsic)?;
+                    let chain = ids.take();
+                    w.result(
+                        op::ACCESS_CHAIN,
+                        heap.elem_ptr,
+                        chain,
+                        &[heap.var, operand(index)],
+                    );
+                    let image = ids.take();
+                    w.result(op::LOAD, heap.image_ty, image, &[chain]);
+                    (image, coord_arity(dim, arrayed))
+                }
+            };
+            let (coord_ty, coord_ops): (Id, Vec<Id>) = match arity {
+                1 => (
+                    res.i32_vec2.ok_or(Unwritable::Intrinsic)?,
+                    vec![v(1)?],
+                ),
+                2 => (
+                    res.i32_vec2.ok_or(Unwritable::Intrinsic)?,
+                    vec![v(1)?, v(2)?],
+                ),
+                _ => (
+                    res.i32_vec3.ok_or(Unwritable::Intrinsic)?,
+                    vec![v(1)?, v(2)?, v(3)?],
+                ),
+            };
             let coord = ids.take();
-            w.result(op::COMPOSITE_CONSTRUCT, i2, coord, &[operand(x), operand(y)]);
+            w.result(op::COMPOSITE_CONSTRUCT, coord_ty, coord, &coord_ops);
+            // The lowering always pushes all three padded coordinate slots
+            // (`lower.rs` image_store: `cs = vec![iu; 3]`), whatever the
+            // arity it actually consumed, so the texel channels follow the
+            // handle at ops[4..8] -- never `1 + arity`.
+            let base = 4;
             let texel = ids.take();
             w.result(
                 op::COMPOSITE_CONSTRUCT,
                 v4,
                 texel,
-                &[v(4)?, v(5)?, v(6)?, v(7)?],
+                &[v(base)?, v(base + 1)?, v(base + 2)?, v(base + 3)?],
             );
             w.inst(op::IMAGE_WRITE, &[image, coord, texel]);
             Ok(())
@@ -4877,6 +5081,18 @@ struct HeapImageDim {
     sampled_ty: Id,
 }
 
+/// One heap storage-image dimension's array (set 2 binding `HEAP_UAV_IMAGES`):
+/// the variable, its element pointer type, and the `sampled = 2` image type
+/// an access chain into it yields.
+#[derive(Clone, Copy)]
+struct HeapStoreDim {
+    dim: u32,
+    arrayed: bool,
+    var: Id,
+    elem_ptr: Id,
+    image_ty: Id,
+}
+
 /// The type ids and helper constants an intrinsic needs, gathered once by the
 /// resource pass and threaded to every `emit_intrinsic` call.
 #[derive(Default, Clone)]
@@ -4940,6 +5156,10 @@ struct Res {
     /// bare `OpTypeImage` elements). Several arrays alias the one binding;
     /// a handle picks its array by its annotated kind.
     image_heaps: Vec<HeapImageDim>,
+    /// One per-`(Dim, arrayed)` heap **storage** image array (set 2 binding
+    /// `HEAP_UAV_IMAGES`, `sampled = 2` elements), declared only for the dims
+    /// a heap `textureStore` targets.
+    store_heaps: Vec<HeapStoreDim>,
     /// The buffer-heap variable (`OpVariable` of the `BufferBlock` runtime
     /// array at set 2 binding `HEAP_VIEWS`), when the shader reads a buffer
     /// through the descriptor heap.
@@ -7247,6 +7467,26 @@ mod tests {
         match validator.validate(&words, None) {
             Ok(()) => println!("spirv-val: the getDimensions module is valid"),
             Err(e) => panic!("spirv-val rejected the getDimensions module: {e}"),
+        }
+    }
+
+    /// A `textureStore` through a descriptor-heap handle lowers to an
+    /// `OpImageWrite` on the storage-image heap (set 2 binding 3) and the
+    /// module validates. Before the storage heap existed this refused with
+    /// `Intrinsic` (no root texture UAV declared an image type).
+    #[test]
+    fn the_heap_texture_store_module_is_valid_spirv() {
+        let bytes = super::super::heap_texture_store_compute()
+            .expect("a heap textureStore compute shader always writes");
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let validator = spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_3));
+        use spirv_tools::val::Validator;
+        match validator.validate(&words, None) {
+            Ok(()) => println!("spirv-val: the heap textureStore module is valid"),
+            Err(e) => panic!("spirv-val rejected the heap textureStore module: {e}"),
         }
     }
 

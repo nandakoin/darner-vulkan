@@ -339,6 +339,49 @@ pub(crate) fn texture_uav_slots(
     slots
 }
 
+/// The `(Dim, arrayed)` pair of each descriptor-heap handle a
+/// `textureStore` writes, keyed by the instruction index of its
+/// `createHandleFromHeap`.
+///
+/// A heap texture store's target is a **storage** image (`sampled = 2`) at
+/// set 2 binding 3, not the sampled-image heap the same handle points into at
+/// binding 2 -- one binding carries one descriptor type, and `OpImageWrite`
+/// rejects a `sampled = 1` image. Which dims the writer must declare a
+/// storage array for is knowable only by following each store's handle
+/// operand back through its `annotateHandle` to the heap handle it names --
+/// the same walk [`texture_uav_slots`] does for root UAVs -- and reading that
+/// handle's annotated kind ([`heap_kinds`]).
+pub(crate) fn heap_store_kinds(
+    view: &crate::emit::bitcode::View<'_>,
+) -> std::collections::BTreeMap<u32, u32> {
+    let kinds = heap_kinds(view);
+    let mut stores: std::collections::BTreeMap<u32, u32> = std::collections::BTreeMap::new();
+    for inst in view.insts.iter() {
+        let Op::Call(f, args) = &inst.op else { continue };
+        if !short_name(call_name(view, *f)).starts_with("textureStore") {
+            continue;
+        }
+        // args[1] is the store's handle, usually wrapped in an `annotateHandle`.
+        let Some(V::Inst(h)) = args.get(1) else { continue };
+        let Some(handle_inst) = view.insts.get(*h as usize) else {
+            continue;
+        };
+        let Op::Call(hf, hargs) = &handle_inst.op else {
+            continue;
+        };
+        let wrapped = if short_name(call_name(view, *hf)) == "annotateHandle" {
+            hargs.get(1).copied()
+        } else {
+            Some(V::Inst(*h))
+        };
+        let Some(V::Inst(inner)) = wrapped else { continue };
+        if let Some(&kind) = kinds.get(&inner) {
+            stores.insert(inner, kind);
+        }
+    }
+    stores
+}
+
 /// The element stride, in dwords, of a **typed** buffer handle, or `None` if the
 /// handle is not a typed buffer.
 ///
