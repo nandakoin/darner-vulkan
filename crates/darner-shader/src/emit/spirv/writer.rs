@@ -3449,6 +3449,15 @@ fn heap_for(res: &Res, handle: V, operand: &impl Fn(V) -> Id) -> Result<HeapImag
             .copied()
             .ok_or(Unwritable::Intrinsic);
     }
+    // A handle annotated as a buffer/sampler kind (10/11/14) is not an image
+    // at all: name it, so a buffer `getDimensions` reads as the capability
+    // gap it is (SPIR-V has no buffer-length query), not a missing id. Only
+    // an *unannotated* handle falls back to the single declared heap.
+    if kind.is_some() {
+        return Err(Unwritable::Unsupported(
+            "getDimensions on a heap buffer handle (no SPIR-V buffer-length query)",
+        ));
+    }
     if res.image_heaps.len() == 1 {
         return Ok(res.image_heaps[0]);
     }
@@ -5404,10 +5413,15 @@ fn min_max(dxil: i64, float: bool) -> Option<(u32, bool)> {
         // DXIL FMax 35 / FMin 36 (`binary.f32`): ordered compare + select.
         (35, true) => (op::F_ORD_GREATER_THAN, false),
         (36, true) => (op::F_ORD_LESS_THAN, true),
-        (40, false) => (op::S_LESS_THAN, true),
-        (41, false) => (op::S_GREATER_THAN, false),
-        (42, false) => (op::U_LESS_THAN, true),
-        (43, false) => (op::U_GREATER_THAN, false),
+        // DXIL IMax 37 / IMin 38, UMax 39 / UMin 40 (`binary.i32`). The
+        // numbering is the one the lowering and the pair pass both use
+        // (`lower.rs:3325`, `bitcode/pairs.rs:787`); 39's lowering use
+        // (`lower.rs:8396`) names the result `most` and subtracts the
+        // view shift from it -- an unsigned max.
+        (37, false) => (op::S_GREATER_THAN, false),
+        (38, false) => (op::S_LESS_THAN, true),
+        (39, false) => (op::U_GREATER_THAN, false),
+        (40, false) => (op::U_LESS_THAN, true),
         _ => return None,
     })
 }
@@ -7487,6 +7501,25 @@ mod tests {
         match validator.validate(&words, None) {
             Ok(()) => println!("spirv-val: the heap textureStore module is valid"),
             Err(e) => panic!("spirv-val rejected the heap textureStore module: {e}"),
+        }
+    }
+
+    /// DXIL `binary.i32` 39 (UMax) lowers to an unsigned compare + select
+    /// and the module validates. Before the mapping it refused `Intrinsic`,
+    /// taking every shifted-raw-view measurement (`lower.rs:8396`) with it.
+    #[test]
+    fn the_umax_module_is_valid_spirv() {
+        let bytes = super::super::umax_compute()
+            .expect("a UMax compute shader always writes");
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let validator = spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_3));
+        use spirv_tools::val::Validator;
+        match validator.validate(&words, None) {
+            Ok(()) => println!("spirv-val: the UMax module is valid"),
+            Err(e) => panic!("spirv-val rejected the UMax module: {e}"),
         }
     }
 

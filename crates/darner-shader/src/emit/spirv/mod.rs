@@ -2974,6 +2974,56 @@ pub(crate) fn heap_texture_store_compute() -> Result<Vec<u8>, writer::Unwritable
     write(&m.view(), &flow, Stage::Compute { threads: [1, 1, 1] }, &[], &[], 0)
 }
 
+/// A compute shader whose only arithmetic is an unsigned max
+/// (`binary.i32` DXIL 39, `u0[0] = max(7, 5)`).
+///
+/// The shape is the lowering's own use (`lower.rs:8396`): it names the
+/// result `most` and subtracts a view shift from it. Before the mapping,
+/// 39 refused `Intrinsic` -- every module that measured a shifted raw view
+/// had no SPIR-V.
+#[cfg(test)]
+pub(crate) fn umax_compute() -> Result<Vec<u8>, writer::Unwritable> {
+    use crate::emit::bitcode::{Attr, Module, Term};
+    use crate::emit::spirv::writer::{write, Stage};
+    use crate::ir::{Block, Exit, Program};
+
+    let mut s = crate::emit::shader::Shader::new(false);
+    let b = s.entry;
+    let zero = s.m.i32(0);
+    let seven = s.m.i32(7);
+    let five = s.m.i32(5);
+    let most = s.op(b, "binary.i32", Attr::ReadNone, s.t.i32, 39, &[seven, five]);
+    let uav = s.root_uav_handle(0);
+    let undef = s.m.undef(s.t.i32);
+    let all = s.m.i8(3);
+    let align = s.m.i32(4);
+    s.op(
+        b,
+        "rawBufferStore.i32",
+        Attr::NoUnwind,
+        s.t.void,
+        140,
+        &[uav, zero, undef, most, most, most, most, all, align],
+    );
+    s.m.terminate(b, Term::Ret);
+
+    let m: Module = s.m;
+    let program = Program {
+        wave64: false,
+        vgprs: 4,
+        blocks: vec![Block {
+            offset: 0,
+            preds: Vec::new(),
+            phis: Vec::new(),
+            insts: Vec::new(),
+            exit: Exit::End,
+        }],
+        inputs: Vec::new(),
+    };
+    let flow = structure::structure(&program);
+    write(&m.view(), &flow, Stage::Compute { threads: [1, 1, 1] }, &[], &[], 0)
+}
+
 /// A compute shader that emits one group barrier, for the writer's test.
 ///
 /// The barrier is a **void** call (`dx.op.barrier`, opcode 80, one operand:
