@@ -254,6 +254,56 @@ fn main() {
                 }
                 return;
             }
+            "--find" => {
+                i += 1;
+                let needle = args.get(i).cloned().unwrap_or_else(|| {
+                    eprintln!("--find needs a hash prefix");
+                    std::process::exit(2);
+                });
+                let data = std::fs::read(&path.unwrap_or_else(|| {
+                    eprintln!("--find needs a file");
+                    std::process::exit(2);
+                }))
+                .unwrap_or_else(|e| {
+                    eprintln!("cannot read: {e}");
+                    std::process::exit(2);
+                });
+                let mut off = 8; // skip VICPSHD1 tag
+                let mut idx = 0u32;
+                let needle_lower = needle.to_lowercase();
+                while off + 4 <= data.len() {
+                    let len = u32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]]) as usize;
+                    off += 4;
+                    if off + len > data.len() {
+                        break;
+                    }
+                    let container = &data[off..off + len];
+                    let hash = blake3::hash(container);
+                    let hex = hash.to_hex().to_string();
+                    if hex.starts_with(&needle_lower) {
+                        eprintln!("FOUND: idx={} byte={} hash={} len={}", idx, off, hex, len);
+                        match translate(container) {
+                            Ok(shader) => {
+                                let out = std::env::temp_dir().join("found.spirv");
+                                std::fs::write(&out, &shader.spirv).unwrap();
+                                eprintln!(
+                                    "stage {:?}, {} spirv bytes, spirv_error: {:?}\nwrote {}",
+                                    shader.stage,
+                                    shader.spirv.len(),
+                                    shader.spirv_error,
+                                    out.display()
+                                );
+                            }
+                            Err(e) => eprintln!("translate error: {e}"),
+                        }
+                        return;
+                    }
+                    off += len;
+                    idx += 1;
+                }
+                eprintln!("hash {} not found in {} containers", needle_lower, idx);
+                return;
+            }
             other => path = Some(PathBuf::from(other)),
         }
         i += 1;

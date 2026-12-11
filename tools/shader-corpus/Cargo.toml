@@ -13,3 +13,4 @@ description = "Run every shader the title created through the SPIR-V emitter and
 [dependencies]
 darner-shader = { path = "../../crates/darner-shader", features = ["vulkan"] }
 spirv-tools = { version = "0.13", default-features = false, features = ["use-compiled-tools"] }
+blake3 = "1.8.7"
