@@ -110,6 +110,7 @@ pub use vulkan::{bringup_buffer, count_abort, count_skipped, aborts, record_gues
 pub mod regions;
 pub mod resource;
 pub mod root;
+pub mod root_blob;
 pub mod rootsize;
 mod rt;
 mod sampler;
