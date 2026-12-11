@@ -257,8 +257,21 @@ impl Layout {
                     .descriptor_count(1),
             );
         }
-        let root_flags = vec![vk::DescriptorBindingFlags::empty(); root_bindings.len()];
-        let set1 = make_set(device, &root_bindings, &root_flags, &[])?;
+        // Set 1 is shadow-written per draw AFTER the previous draw in
+        // the same recording command buffer already bound it (roots
+        // change per draw) — without UPDATE_AFTER_BIND that update
+        // invalidates the whole command buffer (1fe253c run: one
+        // cascade at purple entry frame 161, every later command in
+        // the buffer silently dropped). PARTIALLY_BOUND because not
+        // every declared root is present on every draw; the coverage
+        // counter still names the unwritten ones.
+        let root_flags = vec![
+            vk::DescriptorBindingFlags::PARTIALLY_BOUND
+                | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND;
+            root_bindings.len()
+        ];
+        let set1_flags = [vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL];
+        let set1 = make_set(device, &root_bindings, &root_flags, &set1_flags)?;
         // ---- set 2: the bindless heaps -------------------------------------
         // `PARTIALLY_BOUND` lets the host leave the tail of the array
         // unwritten: the title's heap is sparse (a slot is filled when the
