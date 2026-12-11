@@ -329,7 +329,11 @@ fn make(
         _ => None,
     };
     if let Some(d) = desc {
-        if d.logic_op != 0 {
+        // D3D12_LOGIC_OP_NOOP is the only pass-through value; anything
+        // else refuses named (no Info field for logic ops in v1).
+        if d.logic_op
+            != windows::Win32::Graphics::Direct3D12::D3D12_LOGIC_OP_NOOP.0 as u32
+        {
             return Err(PsoRefusal::LogicOpUnsupported);
         }
         if d.sample_count != 1 {
@@ -614,22 +618,17 @@ fn stage_translated(
 
 /// The SPIR-V words of a translated shader, or the named seam refusal
 /// (empty refused, odd length — `shader::words`'s arms, unchanged).
+/// No per-call log here: the factory logs each refusal once per
+/// pipeline+reason (`log_refusal_once`); a per-draw ERROR here was
+/// part of the input-test refusal loop (106 lines in ~2 s).
 fn stage_words(
     t: &crate::pipeline::Translated,
     stage: &'static str,
-    hash: &str,
+    _hash: &str,
 ) -> Result<Vec<u32>, PsoRefusal> {
-    crate::vulkan::shader::words(&t.host).map_err(|r| {
-        tracing::error!(
-            hash = %hash,
-            stage,
-            reason = %r.reason(),
-            "vulkan: pso: a translated shader has no SPIR-V words"
-        );
-        PsoRefusal::ShaderRefused {
-            stage,
-            reason: r.reason(),
-        }
+    crate::vulkan::shader::words(&t.host).map_err(|r| PsoRefusal::ShaderRefused {
+        stage,
+        reason: r.reason(),
     })
 }
 
