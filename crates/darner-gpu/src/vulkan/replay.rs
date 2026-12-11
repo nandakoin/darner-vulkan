@@ -1000,6 +1000,21 @@ struct GuestBuf {
 static GUEST_BUFFERS: LazyLock<Mutex<std::collections::HashMap<(u64, u32), Option<GuestBuf>>>> =
     LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
 
+/// A view's buffer range: the host's `buffer_range` (view window into
+/// the resource), falling back to the whole resource for views with
+/// no description (`buffer_range` answers None for those, which used
+/// to misclassify every descriptor-less buffer view as a texture).
+fn view_buffer_range(view: &crate::descriptor::View) -> Option<(u64, u64)> {
+    crate::descriptor::host::buffer_range(view).or_else(|| match view {
+        crate::descriptor::View::Shader(r, _)
+        | crate::descriptor::View::Unordered(r, _, _) => {
+            crate::resource::buffer_bytes(*r as crate::object::This)
+                .map(|(p, l)| (p as u64, l))
+        }
+        _ => None,
+    })
+}
+
 /// The mirrored buffer for guest range `[addr, addr+size)`, refreshed
 /// from guest memory now. `None` (named upstream) when the guest
 /// address is unreadable or creation fails.
@@ -1214,7 +1229,7 @@ fn fill_heap_buffers(runtime: &Runtime, set: vk::DescriptorSet, heap: u64) -> Ve
     for i in 0..8192u32 {
         let resolved = guest_desc_words(heap + i as u64 * 32)
             .and_then(crate::descriptor::view_from)
-            .and_then(|v| crate::descriptor::host::buffer_range(&v))
+            .and_then(|v| view_buffer_range(&v))
             .filter(|(_, len)| *len > 0 && *len <= u32::MAX as u64)
             .and_then(|(addr, len)| guest_buffer(runtime, addr, len as u32).map(|b| (b, len)));
         match resolved {
@@ -2629,15 +2644,13 @@ fn record_draw(
                                 // (the b1e3635 purple-transition hang).
                                 let emit: Option<u32> = {
                                     use crate::descriptor::View;
-                                    #[derive(Clone, Copy, PartialEq)]
+                                    #[derive(Clone, Copy, Debug, PartialEq)]
                                     enum Kind {
                                         Buffer,
                                         Sampled,
                                         Storage,
                                     }
-                                    let kind = if crate::descriptor::host::buffer_range(&view)
-                                        .is_some()
-                                    {
+                                    let kind = if view.is_buffer() {
                                         Some(Kind::Buffer)
                                     } else {
                                         match &view {
@@ -2695,7 +2708,7 @@ fn record_draw(
                                                 } else {
                                                     let ensured = match k {
                                                         Kind::Buffer => {
-                                                            crate::descriptor::host::buffer_range(&view)
+                                                            view_buffer_range(&view)
                                                                 .filter(|(_, len)| {
                                                                     *len > 0
                                                                         && *len <= u32::MAX as u64
@@ -2771,6 +2784,11 @@ fn record_draw(
                                                         }
                                                         Some(host)
                                                     } else {
+                                                        if trace_images_on() {
+                                                            tracing::info!(
+                                                                "vulkan: list ensure failed guest_slot={guest_slot} host={host} kind={k:?} view={view:?}"
+                                                            );
+                                                        }
                                                         None
                                                     }
                                                 }
