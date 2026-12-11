@@ -848,6 +848,40 @@ fn solid_pipeline(runtime: &Runtime, format: vk::Format) -> Option<vk::Pipeline>
 /// guest memory on every bind — the guest may rewrite between
 /// frames, and option-(b) replay reads at Present by design.
 /// Process-lifetime like the pipelines; never destroyed.
+/// B3 bisect toggles (device-lost discriminator, ff89702): the list
+/// buffer and the push synthesis each gate independently via
+/// `DARNER_VULKAN_B3_LIST` / `DARNER_VULKAN_B3_PUSH` (0/false/off/no
+/// disables). Default both on (production behaviour unchanged).
+fn b3_list_on() -> bool {
+    static INIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+    if !INIT.load(Ordering::Relaxed) {
+        if matches!(
+            std::env::var("DARNER_VULKAN_B3_LIST").as_deref(),
+            Ok("0" | "false" | "off" | "no")
+        ) {
+            ON.store(false, Ordering::Relaxed);
+        }
+        INIT.store(true, Ordering::Relaxed);
+    }
+    ON.load(Ordering::Relaxed)
+}
+
+fn b3_push_on() -> bool {
+    static INIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+    if !INIT.load(Ordering::Relaxed) {
+        if matches!(
+            std::env::var("DARNER_VULKAN_B3_PUSH").as_deref(),
+            Ok("0" | "false" | "off" | "no")
+        ) {
+            ON.store(false, Ordering::Relaxed);
+        }
+        INIT.store(true, Ordering::Relaxed);
+    }
+    ON.load(Ordering::Relaxed)
+}
+
 /// Reads one 32-byte guest descriptor record (the host's view records
 /// in guest heap slots, 8 dwords) at `at`. `None` when unreadable.
 fn guest_desc_words(at: u64) -> Option<[u32; 8]> {
@@ -1436,7 +1470,7 @@ fn record_draw(
     indexed: bool,
     solid_on: bool,
     cap_first_only: bool,
-    _push_scratch: &[u32; 64],
+    push_scratch: &[u32; 64],
     heap_done: &mut Vec<(String, u64)>,
     recorded_first: &mut bool,
     rep: &mut ExecReport,
@@ -1652,8 +1686,12 @@ fn record_draw(
             // counted unwritten. Sampler/texture ranges likewise.
             let mut list_bases: std::collections::HashMap<u8, u32> =
                 std::collections::HashMap::new();
-            if roots.srvs.contains(&252) && !tables.is_empty() {
-                let mut list: Vec<u32> = Vec::new();
+            if b3_list_on() && roots.srvs.contains(&252) && !tables.is_empty() {
+                // Fixed-size zeroed list buffer: shader reads past the
+                // filled span land on zeros (null slot), never past the
+                // allocation (device-lost suspect at ff89702 was the
+                // span-sized buffer; see b3_toggle bisect).
+                let mut list: Vec<u32> = vec![0; 65536];
                 let mut bases: Vec<(u8, u32)> = Vec::new();
                 for (slot, ranges) in &tables {
                     let mut span_dwords = 1u32;
@@ -1663,7 +1701,10 @@ fn record_draw(
                         span_dwords = span_dwords.max(end);
                     }
                     let base_dwords = ((list.len() + 63) / 64 * 64) as u32;
-                    list.resize(base_dwords as usize + span_dwords as usize, 0);
+                    let need = base_dwords as usize + span_dwords as usize;
+                    if list.len() < need {
+                        list.resize(need, 0);
+                    }
                     bases.push((*slot, base_dwords * 4));
                     let bound = state
                         .root_tables
@@ -1729,36 +1770,49 @@ fn record_draw(
             // Push after bind (per-layout tracking), full declared
             // range from the accumulated scratch, zero where unwritten.
             if range > 0 {
-                // Synthesize the push block from user-data metadata:
-                // Constants params from recorded root constants, Table
-                // params as list_base*8 (SLOT_TABLES semantics), rest 0.
-                let mut synth = [0u32; 64];
-                for e in &user_data {
-                    if (e.index as usize) >= 64 {
-                        continue;
-                    }
-                    synth[e.index as usize] = match e.root {
-                        darner_shader::native::RootType::Constants => state
-                            .root_constants
-                            .iter()
-                            .find(|(c, s, _, _)| !*c && *s == e.slot as u32)
-                            .and_then(|(_, _, vals, off)| {
-                                vals.get(e.dword.saturating_sub(*off) as usize).copied()
-                            })
-                            .unwrap_or(0),
-                        darner_shader::native::RootType::Table => {
-                            list_bases.get(&e.slot).copied().map(|b| b * 8).unwrap_or(0)
-                        }
-                        _ => 0,
-                    };
-                }
                 let mut scratch = vec![0u8; range as usize];
-                let n = (synth.len() * 4).min(scratch.len());
-                // SAFETY: `synth` is a local [u32; 64] alive for the call.
-                let src = unsafe {
-                    std::slice::from_raw_parts(synth.as_ptr() as *const u8, n)
-                };
-                scratch[..n].copy_from_slice(src);
+                if b3_push_on() {
+                    // Synthesized push block (user-data metadata):
+                    // Constants from recorded state, Table params as
+                    // list_base*8, rest zero.
+                    let mut synth = [0u32; 64];
+                    for e in &user_data {
+                        if (e.index as usize) >= 64 {
+                            continue;
+                        }
+                        synth[e.index as usize] = match e.root {
+                            darner_shader::native::RootType::Constants => state
+                                .root_constants
+                                .iter()
+                                .find(|(c, s, _, _)| !*c && *s == e.slot as u32)
+                                .and_then(|(_, _, vals, off)| {
+                                    vals.get(e.dword.saturating_sub(*off) as usize).copied()
+                                })
+                                .unwrap_or(0),
+                            darner_shader::native::RootType::Table => {
+                                list_bases.get(&e.slot).copied().map(|b| b * 8).unwrap_or(0)
+                            }
+                            _ => 0,
+                        };
+                    }
+                    let n = (synth.len() * 4).min(scratch.len());
+                    // SAFETY: `synth` is a local [u32; 64] alive for the call.
+                    let src = unsafe {
+                        std::slice::from_raw_parts(synth.as_ptr() as *const u8, n)
+                    };
+                    scratch[..n].copy_from_slice(src);
+                } else {
+                    // Bisect fallback (DARNER_VULKAN_B3_PUSH=0): legacy
+                    // accumulated recorded-constants scratch.
+                    let n = (push_scratch.len() * 4).min(scratch.len());
+                    // SAFETY: `push_scratch` is owned by the caller for
+                    // the whole execute; u8 reads of u32 words need no
+                    // alignment.
+                    let src = unsafe {
+                        std::slice::from_raw_parts(push_scratch.as_ptr() as *const u8, n)
+                    };
+                    scratch[..n].copy_from_slice(src);
+                }
                 super::record::push_constants(runtime, cmd, layout, 0, &scratch);
                 rep.pushes_replayed += 1;
                 coverage::did(PUSH_REPLAYED);
