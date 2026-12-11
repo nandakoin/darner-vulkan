@@ -1021,6 +1021,48 @@ pub(crate) fn write(
             }
         }
     }
+    // Integrity gate: every phi in every block -- including module-only
+    // blocks that never passed through `lower`'s phi repair -- must name
+    // exactly the block's module-space predecessors. A missing incoming
+    // entry means control reaches the block from a predecessor the phi
+    // does not account for, which would emit an OpPhi whose pair count
+    // disagrees with the block's predecessor count (INVALID SPIR-V).
+    // Refuse by name instead. (Measured corpus: Ps modules whose phi
+    // incoming lists `[242, 122]` while `mod_preds` is `[122, 242, 243]`.)
+    for (bi, blk) in module.blocks.iter().enumerate() {
+        if blk.phis.is_empty() {
+            continue;
+        }
+        let mut phi_preds: Vec<usize> = Vec::new();
+        for &pi in &blk.phis {
+            if let Op::Phi(incoming) = &module.insts[pi as usize].op {
+                for &(_, p) in incoming.iter() {
+                    if !phi_preds.contains(&p) {
+                        phi_preds.push(p);
+                    }
+                }
+            }
+        }
+        let mut covered = phi_preds.clone();
+        for &p in &mod_preds[bi] {
+            if !covered.contains(&p) {
+                // An edge (p -> bi) selected for redirect joins `bi`
+                // through a synthetic join; the join block becomes the
+                // phi's predecessor instead, so `p` itself is accounted
+                // for by the join's pair. Only a pred that is neither a
+                // phi incoming nor a redirected source is unaccounted.
+                let redirected = edge_to_join
+                    .iter()
+                    .any(|&(s, m, _)| s == p && m == bi);
+                if !redirected {
+                    return Err(Unwritable::Unsupported(
+                        "a phi missing an incoming entry for a predecessor block",
+                    ));
+                }
+            }
+        }
+        let _ = &mut covered;
+    }
     // The branch target a terminator must use: a redirected join when this
     // exact source->real-merge edge was selected, else the target itself.
     // Keying by (source, target) is essential: a header index alone would
@@ -5286,11 +5328,7 @@ fn cmp_opcode(p: u8) -> Option<u32> {
         pred::OEQ => op::F_ORD_EQUAL,
         pred::UEQ => op::F_UNORD_EQUAL,
         pred::ONE => op::F_ORD_NOT_EQUAL,
-        // `pred::UNE` deliberately absent: mapping it unblocked 44 corpus
-        // modules whose phis then emitted 2 incoming pairs into 3-pred
-        // blocks (INVALID) -- a latent writer phi-emission bug at the
-        // module-only-block path (`join_seen` dedup). Clean refusal until
-        // that bug is fixed; see the corpus run at this commit.
+        pred::UNE => op::F_UNORD_NOT_EQUAL,
         pred::OLT => op::F_ORD_LESS_THAN,
         pred::ULT => op::F_UNORD_LESS_THAN,
         pred::OGT => op::F_ORD_GREATER_THAN,
@@ -6522,6 +6560,20 @@ mod tests {
     /// logical ops for ORD (neither NaN) and UNO (either NaN). Corpus:
     /// 264 modules refused `Unsupported("compare predicate")`.
     #[test]
+    /// A phi missing an incoming entry for a real predecessor refuses by
+    /// name at the writer's integrity gate instead of emitting INVALID
+    /// SPIR-V (corpus: 44 Ps modules, `OpPhi` 2 pairs into 3-pred blocks).
+    #[test]
+    fn a_phi_missing_a_predecessor_refuses_by_name() {
+        let err = super::super::phi_missing_pred_compute()
+            .expect_err("a phi missing a predecessor must not write");
+        let text = format!("{err:?}");
+        assert!(
+            text.contains("a phi missing an incoming entry"),
+            "refusal names its cause, got: {text}"
+        );
+    }
+
     fn the_nan_compare_predicates_are_valid_spirv() {
         use crate::emit::bitcode::pred;
         for &(p, op) in &[(pred::ONE, 182u32), (pred::ORD, 156), (pred::UNO, 156)] {

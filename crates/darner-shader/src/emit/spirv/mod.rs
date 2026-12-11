@@ -2678,6 +2678,61 @@ pub(crate) fn compare_predicate_compute(pred: u8) -> Result<Vec<u8>, writer::Unw
     write(&m.view(), &flow, Stage::Compute { threads: [1, 1, 1] }, &[], &[], 0)
 }
 
+/// A module whose merge block has a phi with one incoming entry but two
+/// module-space predecessors (a branch from the second pred never got a
+/// phi incoming). The writer's integrity gate must refuse by name
+/// instead of emitting an OpPhi with fewer pairs than predecessors
+/// (corpus: 44 Ps modules emitted INVALID SPIR-V this way, masked for
+/// months behind the missing `pred::UNE` compare mapping).
+pub(crate) fn phi_missing_pred_compute() -> Result<Vec<u8>, writer::Unwritable> {
+    use crate::emit::bitcode::{Module, Term};
+    use crate::emit::spirv::writer::{write, Stage};
+    use crate::ir::{Block, Exit, Program};
+
+    let mut m = Module::default();
+    let entry = m.new_block();
+    let arm = m.new_block();
+    let merge = m.new_block();
+    let zero = m.i32(0);
+    let phi = m.phi(merge, m.type_of(zero));
+    // Only `entry` is named; `arm` branches to the merge unaccounted.
+    m.set_phi(phi, vec![(zero, entry)]);
+    m.terminate(entry, Term::Br(merge));
+    m.terminate(arm, Term::Br(merge));
+    m.terminate(merge, Term::Ret);
+
+    let program = Program {
+        wave64: false,
+        vgprs: 4,
+        blocks: vec![
+            Block {
+                offset: 0,
+                preds: Vec::new(),
+                phis: Vec::new(),
+                insts: Vec::new(),
+                exit: Exit::End,
+            },
+            Block {
+                offset: 4,
+                preds: Vec::new(),
+                phis: Vec::new(),
+                insts: Vec::new(),
+                exit: Exit::End,
+            },
+            Block {
+                offset: 8,
+                preds: Vec::new(),
+                phis: Vec::new(),
+                insts: Vec::new(),
+                exit: Exit::End,
+            },
+        ],
+        inputs: Vec::new(),
+    };
+    let flow = structure::structure(&program);
+    write(&m.view(), &flow, Stage::Compute { threads: [1, 1, 1] }, &[], &[], 0)
+}
+
 /// The same LOD query in a compute stage: `OpImageQueryLod` is fragment
 /// only, so the writer must refuse by name rather than emit INVALID.
 pub(crate) fn calculate_lod_compute() -> Result<Vec<u8>, writer::Unwritable> {
