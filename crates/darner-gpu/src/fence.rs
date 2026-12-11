@@ -3,11 +3,60 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::c_void;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::object::{self, E_NOTIMPL, FENCE, HRESULT, Iid, Object, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
+
+/// Advancement probe (env `DARNER_ADVANCE_PROBE=1`): at most 1 Hz,
+/// logs guest-visible fence completed values (`completed()`) and
+/// mapped-buffer head bytes (`resource::unmap`), to discriminate why
+/// the guest advances past purple on D3D12 but not on the Vulkan
+/// bring-up path (Qwen4 diagnostic, MSG-1810: cadence identical,
+/// timing ruled out; Map-content vs fence-value candidates). Off by
+/// default; read once. One implementation serves both backends (the
+/// guest entry points are shared); the log line tags the backend
+/// from `DARNER_BACKEND` so D3D12/Vulkan runs diff cleanly.
+static PROBE_ON: AtomicBool = AtomicBool::new(false);
+static PROBE_INIT: AtomicBool = AtomicBool::new(false);
+static PROBE_START: OnceLock<std::time::Instant> = OnceLock::new();
+/// Per-kind last-log ms (0 = fence values, 1 = mapped-buffer heads),
+/// so the two series never starve each other.
+static PROBE_LAST_MS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+pub(crate) fn advance_probe_on() -> bool {
+    if !PROBE_INIT.load(Ordering::Relaxed) {
+        if matches!(
+            std::env::var("DARNER_ADVANCE_PROBE").as_deref(),
+            Ok("1" | "true" | "on" | "yes")
+        ) {
+            PROBE_ON.store(true, Ordering::Relaxed);
+        }
+        PROBE_INIT.store(true, Ordering::Relaxed);
+    }
+    PROBE_ON.load(Ordering::Relaxed)
+}
+
+/// True at most once per second per kind (0 = fence, 1 = mapped
+/// buffer) process-wide when the probe is on.
+pub(crate) fn advance_probe_due(kind: usize) -> bool {
+    if !advance_probe_on() {
+        return false;
+    }
+    let start = PROBE_START.get_or_init(std::time::Instant::now);
+    let now_ms = start.elapsed().as_millis() as u64;
+    let last = PROBE_LAST_MS[kind].load(Ordering::Relaxed);
+    now_ms.saturating_sub(last) >= 1000
+        && PROBE_LAST_MS[kind]
+            .compare_exchange(last, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+}
+
+/// The backend tag for probe lines (operator-set per run).
+pub(crate) fn advance_probe_backend() -> String {
+    std::env::var("DARNER_BACKEND").unwrap_or_default()
+}
 
 pub(crate) const FENCE_IIDS: [Iid; 4] = [
     guid(
@@ -76,7 +125,16 @@ extern "system" fn release(this: This) -> u32 {
 /// The title's call: the value.
 extern "system" fn completed(this: This) -> u64 {
     let _zone = darner_tracy::zone_fine!("fence: completed value");
-    fence(this).value.load(Ordering::Acquire)
+    let value = fence(this).value.load(Ordering::Acquire);
+    if advance_probe_due(0) {
+        tracing::info!(
+            fence = this as usize,
+            value,
+            backend = %advance_probe_backend(),
+            "advance-probe: fence completed value"
+        );
+    }
+    value
 }
 /// The value, for the layer's own looks.
 pub(crate) fn value(this: This) -> u64 {

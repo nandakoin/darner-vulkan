@@ -3390,6 +3390,27 @@ extern "system" fn map(this: This, _sub: u32, read: *const c_void, out: *mut *mu
 extern "system" fn unmap(this: This, _sub: u32, _written: *const c_void) {
     #[cfg(feature = "vulkan")]
     crate::vulkan::coverage::did("Unmap");
+    // Advancement probe (DARNER_ADVANCE_PROBE=1, fence.rs): head bytes
+    // of the mapped buffer the guest just read — discriminates
+    // Map-content vs fence-value advancement candidates (MSG-1810).
+    if crate::fence::advance_probe_due(1)
+        && resource(this).desc.dimension == BUFFER
+        && !matches!(resource(this).backing, Backing::Handle(_))
+    {
+        let data = resource(this).data();
+        if !data.is_null() {
+            // SAFETY: `data` is the pointer Map returned for this buffer
+            // (its system copy); reading 8 bytes there is what the guest
+            // itself does between Map and Unmap.
+            let head = unsafe { data.cast::<u64>().read_unaligned() };
+            tracing::info!(
+                buffer = this as usize,
+                head = format!("{head:#018x}"),
+                backend = %crate::fence::advance_probe_backend(),
+                "advance-probe: mapped buffer head at Unmap"
+            );
+        }
+    }
     if resource(this).desc.dimension != BUFFER && !matches!(resource(this).backing, Backing::Handle(_)) {
         crate::texevents::object_unmapped(this);
     }
