@@ -21,10 +21,20 @@
 //!   any shader that rounds with `v_cvt_rpi_i32_f32`, which is a common way to turn a
 //!   float coordinate into a texel or tile index.
 //!
-//!   The `abs`/`neg` half of #2095 (sign-bit moves on `v_mov_b32`/`v_cndmask_b32`) is
-//!   **not** here yet: it needs `src_bits`, a helper that carries the SDWA source
-//!   plumbing, and dragging that in would be a much larger change than the first lever
-//!   should be. It is the next item, on purpose.
+//!   The `abs`/`neg` half of #2095: `abs`/`neg` on `v_mov_b32`/`v_cndmask_b32` are
+//!   **sign-bit moves** (`AND 0x7FFF_FFFF`, `XOR 0x8000_0000`) instead of `fabs` and
+//!   `0.0 - f`. The `src_bits` helper carries the SDWA source plumbing (it needed
+//!   `operand`, `sdwa_src` and `select_bits`, all of which already existed). `clamp`
+//!   and `omod` stay on the float path because they really are float work.
+//!
+//!   **Test gap (flagged by Qwen4, `MSG-...-0350`):** the lever tests prove the Rust
+//!   *definition*, not the *emitted DXIL*. No test runs `Lower` over
+//!   `v_cvt_rpi_i32_f32` and inspects the bitcode, because no end-to-end
+//!   `ir::build -> lower -> DXIL` harness exists in `emit/mod.rs` yet. The wiring
+//!   reads correct by inspection (Qwen4 verified sequence-for-sequence), but the on
+//!   half is not proven by anything a test runs. This must be closed before
+//!   `DARNER_ISA_EXACT=1` is trusted for a real picture — either by a minimal
+//!   lowering test once a harness exists, or by the 19k corpus with the switch on.
 
 /// `DARNER_ISA_EXACT=1`: see the module comment.
 pub(super) fn isa_exact() -> bool {

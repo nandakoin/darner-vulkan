@@ -188,6 +188,7 @@ mod op {
     pub const CONSTANT_FALSE: u32 = 42;
     pub const CONSTANT: u32 = 43;
     pub const CONSTANT_COMPOSITE: u32 = 44;
+    pub const CONSTANT_NULL: u32 = 46;
     pub const FUNCTION: u32 = 54;
     pub const FUNCTION_PARAMETER: u32 = 55;
     pub const FUNCTION_END: u32 = 56;
@@ -528,6 +529,13 @@ pub(crate) fn write(
     let mut const_ids: Vec<Id> = Vec::with_capacity(module.consts.len());
     for _ in module.consts {
         const_ids.push(ids.take());
+    }
+    // Global variables (group-shared memory / LDS) take an id each: they are
+    // `OpVariable`s with `Workgroup` storage. Without this, a `V::Global`
+    // operand in the body resolves to 0, which `spirv-val` rejects ("Id is 0").
+    let mut global_ids: Vec<Id> = Vec::with_capacity(module.globals.len());
+    for _ in module.globals {
+        global_ids.push(ids.take());
     }
 
     // Function declarations take an id too (they are `OpFunction` with a body
@@ -990,6 +998,16 @@ pub(crate) fn write(
     for (i, (ty, c)) in module.consts.iter().enumerate() {
         let id = const_ids[i];
         let ty_id = type_ids[ty.0 as usize];
+        // A pointer-typed constant is a null pointer in the DXIL module (a zero
+        // or `undef` stored where a pointer is expected). `OpConstant` and
+        // `OpConstantComposite` with a pointer type id are invalid -- `spirv-val`:
+        // "Type Id N is not a scalar numeric type" -- and an NVIDIA driver may
+        // crash on it. `OpConstantNull` is the SPIR-V form for any constant
+        // whose type is a pointer, regardless of which `Const` variant it is.
+        if matches!(module.types.get(ty.0 as usize), Some(TypeDef::Ptr(..))) {
+            w.result(op::CONSTANT_NULL, ty_id, id, &[]);
+            continue;
+        }
         match c {
             Const::Int(v) => {
                 // A 1-bit integer is a boolean constant: `OpConstantTrue` /
@@ -1567,6 +1585,17 @@ pub(crate) fn write(
         w.out[at..at + deco_words.len()].copy_from_slice(&deco_words);
     }
 
+    // Global variables: group-shared memory (LDS). Each is an `OpVariable` with
+    // `Workgroup` storage, placed here (after the resource interface, before the
+    // function body) because SPIR-V requires all module-scope `OpVariable`s to
+    // precede the first function. The variable's type is the pointer type from
+    // the global's `ptr` field, which was declared in the type section.
+    for (i, g) in module.globals.iter().enumerate() {
+        let var_id = global_ids[i];
+        let ptr_ty = type_ids[g.ptr.0 as usize];
+        w.result(op::VARIABLE, ptr_ty, var_id, &[storage_class(g.space)]);
+    }
+
     // ---- the function body ------------------------------------------------
     //
     // One `main`. `OpFunction` names the result type (void) and the function
@@ -1605,7 +1634,7 @@ pub(crate) fn write(
             };
             let mut r = vec![inst_ids[i as usize]];
             for &(v, pred) in incoming {
-                r.push(value_id(module, v, &inst_ids, &const_ids, &type_ids));
+                r.push(value_id(module, v, &inst_ids, &const_ids, &global_ids, &type_ids));
                 r.push(block_ids[pred]);
             }
             w.result(op::PHI, type_ids[inst.ty.0 as usize], inst_ids[i as usize], &r[1..]);
@@ -1625,7 +1654,7 @@ pub(crate) fn write(
             let inst = &module.insts[i as usize];
             let ty = type_ids[inst.ty.0 as usize];
             let id = inst_ids[i as usize];
-            let operand = |v: V| value_id(module, v, &inst_ids, &const_ids, &type_ids);
+            let operand = |v: V| value_id(module, v, &inst_ids, &const_ids, &global_ids, &type_ids);
             emit_op(&mut w, module, &mut ids, &res, inst, ty, id, &operand)?;
         }
 
@@ -1641,7 +1670,7 @@ pub(crate) fn write(
             Term::Ret => w.inst(op::RETURN, &[]),
             Term::Br(t) => w.inst(op::BRANCH, &[block_ids[t]]),
             Term::CondBr(c, t, f) => {
-                let cond = value_id(module, c, &inst_ids, &const_ids, &type_ids);
+                let cond = value_id(module, c, &inst_ids, &const_ids, &global_ids, &type_ids);
                 w.inst(op::BRANCH_CONDITIONAL, &[cond, block_ids[t], block_ids[f]]);
             }
         }
@@ -3371,15 +3400,18 @@ fn value_id(
     v: V,
     inst_ids: &[Id],
     const_ids: &[Id],
+    global_ids: &[Id],
     type_ids: &[Id],
 ) -> Id {
     match v {
         V::Inst(i) => inst_ids[i as usize],
         V::Const(i) => const_ids[i as usize],
-        // A global or function reference is not emitted as a value yet: this
-        // writer has no variables. It is only reachable through a `dx.op`
-        // call, which is refused before here.
-        V::Global(_) | V::Func(_) => {
+        // A global variable is a `V::Global(i)`: its `OpVariable` was declared
+        // in the module-scope section, and its id is `global_ids[i]`. A function
+        // reference is not emitted as a value yet: this writer has no call
+        // target other than `dx.op` intrinsics, which are refused before here.
+        V::Global(i) => global_ids[i as usize],
+        V::Func(_) => {
             let _ = (module, type_ids);
             0
         }
