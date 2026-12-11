@@ -171,6 +171,21 @@ fn shader_slot<'a>(handle: u64) -> Option<(&'a Heap, u32)> {
     Some((heap, heap.index(handle)?))
 }
 
+/// The first-descriptor address of the heap object at `this`, if it is
+/// a live registered heap. The Vulkan replay records heap OBJECT
+/// pointers (list.rs `state::heaps`) but its fills scan heap MEMORY;
+/// this resolves object → start under the registry's liveness proof,
+/// so a recorded handle that was never a heap (or already dropped)
+/// answers `None` instead of dereferencing garbage.
+pub(crate) fn start_of(this: u64) -> Option<u64> {
+    // SAFETY: null, or a list published for the run.
+    let heaps = unsafe { SHADER_HEAPS_READ.load(std::sync::atomic::Ordering::Acquire).as_ref()? };
+    heaps
+        .iter()
+        .any(|&(_, _, at)| at == this as usize)
+        .then(|| heap(this as This).start)
+}
+
 /// Makes the host descriptor for what the title wrote at `handle`, if it
 /// is in a shader-visible heap.
 fn mirror(handle: u64, by: host::By) {

@@ -1154,6 +1154,10 @@ fn expand_rects_guest(runtime: &Runtime, state: &ReplayState) -> Option<vk::Buff
 /// [`fill_sampler_heap`] (both stage 3b). Stops after 64
 /// consecutive non-buffer records or 8192 slots.
 fn fill_heap_buffers(runtime: &Runtime, set: vk::DescriptorSet, heap: u64) {
+    // Recorded heaps are heap OBJECT pointers; fills scan memory.
+    let Some(heap) = crate::descriptor::start_of(heap) else {
+        return;
+    };
     fn flush(runtime: &Runtime, set: vk::DescriptorSet, start: u32, run: &[(vk::Buffer, u64, u64)]) {
         if !run.is_empty() {
             super::descriptor::write_buffers(
@@ -1303,6 +1307,9 @@ fn vk_sampler_for(
 /// (B3 stage 3b): records resolve via view_from to Sampler /
 /// ConsoleSampler views, each becomes a cached VkSampler.
 fn fill_sampler_heap(runtime: &Runtime, set: vk::DescriptorSet, heap: u64) {
+    let Some(heap) = crate::descriptor::start_of(heap) else {
+        return;
+    };
     use windows::Win32::Graphics::Direct3D12::D3D12_SAMPLER_DESC;
     let mut consecutive_none = 0u32;
     for i in 0..8192u32 {
@@ -1732,6 +1739,9 @@ fn mirrored_image(
 /// stage 3b, textures): records resolve via `texture_use` to guest
 /// textures, each mirrored once (mip 0, see [`GuestImage`]).
 fn fill_heap_images(runtime: &Runtime, set: vk::DescriptorSet, heap: u64) {
+    let Some(heap) = crate::descriptor::start_of(heap) else {
+        return;
+    };
     let mut consecutive_none = 0u32;
     let mut written = 0u32;
     let mut skipped = 0u32;
@@ -2411,7 +2421,12 @@ fn record_draw(
                         list.resize(need, 0);
                     }
                     bases.push((*slot, base_dwords * 4));
-                    let heap_base = state.heaps.first().copied().unwrap_or(0);
+                    let heap_base = state
+                        .heaps
+                        .first()
+                        .copied()
+                        .and_then(crate::descriptor::start_of)
+                        .unwrap_or(0);
                     let bound = state
                         .root_tables
                         .iter()
