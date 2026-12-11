@@ -254,6 +254,7 @@ pub(crate) fn show() -> Option<bool> {
             not_recorded = rep.not_recorded,
             clears_replayed = rep.clears_replayed,
             pushes_replayed = rep.pushes_replayed,
+            roots_written = rep.roots_written,
             suppressed = rep.suppressed,
             skipped_refused_dispatches = rep.skipped_refused_dispatches,
             approximate = rep.approximate,

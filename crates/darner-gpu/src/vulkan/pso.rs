@@ -122,6 +122,30 @@ impl std::fmt::Display for PsoRefusal {
     }
 }
 
+/// The set-1 root bindings this pipeline's layout declares, by kind
+/// (root-parameter indices). Returned with every created pipeline so
+/// the replay consumer can shadow-write direct roots (B3) without
+/// re-deriving the union.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct RootBindings {
+    pub cbvs: Vec<u8>,
+    pub srvs: Vec<u8>,
+    pub uavs: Vec<u8>,
+    pub uav_images: Vec<u8>,
+}
+
+impl RootBindings {
+    pub(crate) fn any(&self) -> bool {
+        !self.cbvs.is_empty()
+            || !self.srvs.is_empty()
+            || !self.uavs.is_empty()
+            || !self.uav_images.is_empty()
+    }
+    pub(crate) fn count(&self) -> u32 {
+        (self.cbvs.len() + self.srvs.len() + self.uavs.len() + self.uav_images.len()) as u32
+    }
+}
+
 /// Cache key: everything that changes the created pipeline. Formats
 /// are the **resolved** Vulkan raws; `vertex_fingerprint` hashes the
 /// recorded elements (slot/format/offset/per-instance sequence).
@@ -154,6 +178,8 @@ struct CachedPipe {
     /// layout declares immutable samplers), bit2 = heap set 2.
     /// Set 1 joins when shadow writes land (binding rung B3).
     bind_mask: u32,
+    /// Declared set-1 root bindings (for shadow writes at draw time).
+    roots: RootBindings,
 }
 
 static PIPES: LazyLock<Mutex<HashMap<PsoKey, CachedPipe>>> =
@@ -204,7 +230,7 @@ pub(crate) fn guest_pipeline(
     topology: u32,
     strides: &[(u32, u32)],
     present_format: vk::Format,
-) -> Result<(vk::Pipeline, vk::PipelineLayout, u32, [vk::DescriptorSet; 3], u32, Option<(u32, vk::Buffer)>), PsoRefusal> {
+) -> Result<(vk::Pipeline, vk::PipelineLayout, u32, [vk::DescriptorSet; 3], u32, Option<(u32, vk::Buffer)>, RootBindings), PsoRefusal> {
     let key_label = format!("vertex:{vs_hash} pixel:{ps_hash}");
     match make(
         runtime,
@@ -232,7 +258,7 @@ fn make(
     topology: u32,
     strides: &[(u32, u32)],
     present_format: vk::Format,
-) -> Result<(vk::Pipeline, vk::PipelineLayout, u32, [vk::DescriptorSet; 3], u32, Option<(u32, vk::Buffer)>), PsoRefusal> {
+) -> Result<(vk::Pipeline, vk::PipelineLayout, u32, [vk::DescriptorSet; 3], u32, Option<(u32, vk::Buffer)>, RootBindings), PsoRefusal> {
     // 4 = TRIANGLE_LIST (purple census). 17 refuses named: guest 17 is
     // Xbox RECTANGLES (draw.rs RECTANGLES=17; the D3D12 host completes
     // rects CPU-side via primitive.rs expand_rects before host topology
@@ -311,6 +337,7 @@ fn make(
                 cached.sets,
                 cached.bind_mask,
                 cached.synth,
+                cached.roots.clone(),
             ));
         }
     }
@@ -491,6 +518,12 @@ fn make(
     }
     root_uav_images.sort_unstable();
     root_uav_images.dedup();
+    let roots = RootBindings {
+        cbvs: root_cbvs.clone(),
+        srvs: root_srvs.clone(),
+        uavs: root_uavs.clone(),
+        uav_images: root_uav_images.clone(),
+    };
     let samplers = (vs_t.host.samplers.len()).max(ps_t.host.samplers.len()) as u32;
     // Fixed 256 B block whenever either stage declares user data
     // (emitter guarantee, draft §2); refused named on <256 B devices.
@@ -618,6 +651,7 @@ fn make(
         sets,
         bind_mask,
         synth,
+        roots.clone(),
     );
     let mut held = PIPES.lock().unwrap_or_else(|e| e.into_inner());
     held.entry(key).or_insert(CachedPipe {
@@ -627,6 +661,7 @@ fn make(
         pool,
         sets,
         bind_mask,
+        roots,
     });
     Ok(out)
 }

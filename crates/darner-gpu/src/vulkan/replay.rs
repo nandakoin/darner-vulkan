@@ -927,6 +927,9 @@ pub struct ExecReport {
     pub clears_replayed: u32,
     /// Root constants replayed as push constants in stream order.
     pub pushes_replayed: u32,
+    /// Set-1 root descriptors shadow-written at draw time (B3 stage 1:
+    /// direct roots with engine-known sizes).
+    pub roots_written: u32,
     /// Dispatches of the refused compute, counted [`DISPATCH_SKIPPED_REFUSED`].
     /// Non-zero makes the picture approximate.
     pub skipped_refused_dispatches: u32,
@@ -1015,14 +1018,55 @@ pub fn execute(
             Record::SetViewports { viewports } => state.viewports = viewports.clone(),
             Record::SetScissors { rects } => state.scissors = rects.clone(),
             Record::SetDescriptorHeaps { heaps } => state.heaps = heaps.clone(),
-            Record::SetRootTable { .. }
-            | Record::SetRootCBV { .. }
-            | Record::SetRootSRV { .. }
-            | Record::SetRootUAV { .. } => {
-                // Carried by the walker state (`walk` keeps them for the
-                // dump); the executor records none of them yet â€” the solid
-                // pair reads nothing, and a translated shader's root
-                // parameters are the next rung.
+            // Root state carried like the walker's (B3): direct views and
+            // tables are draw state for shadow writes in record_draw.
+            // Root tables parse at draw time (stage 2); direct roots
+            // write now when the engine stored a size (rootsize).
+            Record::SetRootTable {
+                computer,
+                slot,
+                handle,
+            } => {
+                state.root_tables.retain(|(c, s, _)| c != computer || s != slot);
+                state.root_tables.push((*computer, *slot, *handle));
+            }
+            Record::SetRootCBV {
+                computer,
+                slot,
+                address,
+            } => {
+                state.root_views.retain(|(c, s, k, _)| {
+                    c != computer || *s != *slot || *k != "CBV"
+                });
+                state
+                    .root_views
+                    .push((*computer, *slot, "CBV", *address));
+            }
+            Record::SetRootSRV {
+                computer,
+                slot,
+                address,
+                ..
+            } => {
+                state.root_views.retain(|(c, s, k, _)| {
+                    c != computer || *s != *slot || *k != "SRV"
+                });
+                state
+                    .root_views
+                    .push((*computer, *slot, "SRV", *address));
+            }
+            Record::SetRootUAV {
+                computer,
+                slot,
+                address,
+                ..
+            } => {
+                state.root_views.retain(|(c, s, k, _)| {
+                    c != computer || *s != *slot || *k != "UAV"
+                });
+                state
+                    .root_views
+                    .push((*computer, *slot, "UAV", *address));
             }
             Record::SetRootConstants {
                 computer,
@@ -1267,7 +1311,7 @@ fn record_draw(
         &strides,
         current_present_format(runtime),
     ) {
-        Ok((pipe, layout, range, sets, bind_mask, synth)) => {
+        Ok((pipe, layout, range, sets, bind_mask, synth, roots)) => {
             super::record::bind_pipeline(runtime, cmd, pipe);
             // Factory-allocated sets: immutable samplers (set 0, only
             // when declared) + heaps (set 2). Set 1 binds with shadow
@@ -1278,7 +1322,87 @@ fn record_draw(
             if bind_mask & 4 != 0 {
                 super::record::bind_descriptor_set(runtime, cmd, layout, 2, &sets[2..3]);
             }
-            coverage::skipped(BIND_SET1_NOT_WRITTEN);
+            // Set-1 shadow writes (B3 stage 1): direct roots whose size
+            // the engine stored (`rootsize::bound` consumes it per bind,
+            // so a view written here may not rewrite next draw — counted
+            // honestly). Root tables parse in stage 2; typed texture
+            // UAVs count as unwritten until image writes land.
+            if roots.any() {
+                let mut written = 0u32;
+                for &slot in &roots.cbvs {
+                    if let Some((_, _, _, addr)) = state
+                        .root_views
+                        .iter()
+                        .find(|(c, s, k, _)| !*c && *s == slot as u32 && *k == "CBV")
+                        && let Some(size) = crate::rootsize::bound(false, false, slot as u32, *addr)
+                            .filter(|s| *s > 0 && *s <= u32::MAX as u64)
+                        && let Some(buf) = guest_buffer(runtime, *addr, size as u32)
+                    {
+                        super::descriptor::write_buffer(
+                            runtime,
+                            sets[1],
+                            slot as u32,
+                            0,
+                            vk::DescriptorType::STORAGE_BUFFER,
+                            buf,
+                            0,
+                            size,
+                        );
+                        written += 1;
+                    }
+                }
+                for &slot in &roots.srvs {
+                    if let Some((_, _, _, addr)) = state
+                        .root_views
+                        .iter()
+                        .find(|(c, s, k, _)| !*c && *s == slot as u32 && *k == "SRV")
+                        && let Some(size) = crate::rootsize::bound(false, false, slot as u32, *addr)
+                            .filter(|s| *s > 0 && *s <= u32::MAX as u64)
+                        && let Some(buf) = guest_buffer(runtime, *addr, size as u32)
+                    {
+                        super::descriptor::write_buffer(
+                            runtime,
+                            sets[1],
+                            super::descriptor::ROOT_SRV_BASE + slot as u32,
+                            0,
+                            vk::DescriptorType::STORAGE_BUFFER,
+                            buf,
+                            0,
+                            size,
+                        );
+                        written += 1;
+                    }
+                }
+                for &slot in &roots.uavs {
+                    if let Some((_, _, _, addr)) = state
+                        .root_views
+                        .iter()
+                        .find(|(c, s, k, _)| !*c && *s == slot as u32 && *k == "UAV")
+                        && let Some(size) = crate::rootsize::bound(false, true, slot as u32, *addr)
+                            .filter(|s| *s > 0 && *s <= u32::MAX as u64)
+                        && let Some(buf) = guest_buffer(runtime, *addr, size as u32)
+                    {
+                        super::descriptor::write_buffer(
+                            runtime,
+                            sets[1],
+                            super::descriptor::ROOT_UAV_BASE + slot as u32,
+                            0,
+                            vk::DescriptorType::STORAGE_BUFFER,
+                            buf,
+                            0,
+                            size,
+                        );
+                        written += 1;
+                    }
+                }
+                if written > 0 {
+                    super::record::bind_descriptor_set(runtime, cmd, layout, 1, &sets[1..2]);
+                    rep.roots_written += written;
+                }
+                if written < roots.count() {
+                    coverage::skipped(BIND_SET1_NOT_WRITTEN);
+                }
+            }
             // Push after bind (per-layout tracking), full declared
             // range from the accumulated scratch, zero where unwritten.
             if range > 0 {
