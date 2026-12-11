@@ -1190,8 +1190,10 @@ fn expand_rects_guest(runtime: &Runtime, state: &ReplayState) -> Option<vk::Buff
 /// (B3 stage 3a): buffer-view records become mirrored storage-buffer
 /// descriptors in contiguous runs via one batched write each.
 /// Texture views go through [`fill_heap_images`], samplers through
-/// [`fill_sampler_heap`] (both stage 3b). Stops after 64
-/// consecutive non-buffer records or 8192 slots.
+/// [`fill_sampler_heap`] (both stage 3b). Scans rotate 8192-slot
+/// windows over the descriptor array cap across calls (tables and
+/// direct heap indexing reference slots far past any prefix), and
+/// stop after 1024 consecutive misses within a window.
 /// Slots one execute's heap fills actually wrote, per set-2 binding
 /// kind. The list fill gates on these: a guest slot whose descriptor
 /// was never written must read as the null slot, never as a wild
@@ -1207,6 +1209,18 @@ struct HeapWritten {
     /// Host slot 0 stays the null slot; remaps start at 1.
     remap: std::collections::HashMap<u32, u32>,
     next_host: u32,
+}
+
+/// Rotating scan window for the prefix fills: successive calls
+/// sweep successive 8192-slot windows over `[0, cap)`, so every
+/// guest-indexed slot is visited every `cap/8192` fill calls
+/// instead of only the heap prefix.
+static FILL_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn fill_window(cap: u32) -> (u32, u32) {
+    let cap = cap.max(1);
+    let base = ((FILL_SEQ.fetch_add(1, Ordering::Relaxed) * 8192) % u64::from(cap)) as u32;
+    (base, (base + 8192).min(cap))
 }
 
 fn fill_heap_buffers(runtime: &Runtime, set: vk::DescriptorSet, heap: u64) -> Vec<u32> {
@@ -1232,7 +1246,8 @@ fn fill_heap_buffers(runtime: &Runtime, set: vk::DescriptorSet, heap: u64) -> Ve
     let mut written = 0u32;
     let mut skipped = 0u32;
     let mut slots: Vec<u32> = Vec::new();
-    for i in 0..8192u32 {
+    let (lo, hi) = fill_window(runtime.features.max_sampled_images.max(1));
+    for i in lo..hi {
         let resolved = guest_desc_words(heap + i as u64 * 32)
             .and_then(crate::descriptor::view_from)
             .and_then(|v| view_buffer_range(&v))
@@ -1945,7 +1960,9 @@ fn fill_heap_images(
     // what the first slots of a guest heap actually are.
     let (mut k_const, mut k_shader, mut k_unord, mut k_placed, mut k_sampler, mut k_none) =
         (0u32, 0u32, 0u32, 0u32, 0u32, 0u32);
-    for i in 0..8192u32 {
+    let (lo, hi) = fill_window(runtime.features.max_sampled_images.max(1));
+    let storage_cap = runtime.features.max_storage_images.max(1);
+    for i in lo..hi {
         let view = guest_desc_words(heap + i as u64 * 32).and_then(crate::descriptor::view_from);
         match &view {
             Some(crate::descriptor::View::Constant(..)) => k_const += 1,
@@ -1974,10 +1991,10 @@ fn fill_heap_images(
                         );
                     }
                     crate::descriptor::View::Unordered(..) => {
-                        if storage.is_some() {
+                        if storage.is_some() && i < storage_cap {
                             storage_slots.push(i);
                         }
-                        if let Some(storage) = storage {
+                        if let Some(storage) = storage.filter(|_| i < storage_cap) {
                             super::descriptor::write_image(
                                 runtime,
                                 set,
