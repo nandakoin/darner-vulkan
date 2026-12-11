@@ -1825,6 +1825,18 @@ fn mirrored_placed(
     if addr == 0 {
         return None;
     }
+    // Mip-streamed textures carry a HANDLE in desc[10..11] where a
+    // placed view has its address (crate::mips view_of): the
+    // 0x4000… population in every tally since b1e3635. Their
+    // texels live in mips transient buffers / D3D12 host copies,
+    // neither readable from here yet — named skip, not an
+    // uncommitted address.
+    if crate::mips::is_handle(addr) {
+        if trace_images_on() {
+            tracing::info!("vulkan: image skip handle-backed addr={addr:#x}");
+        }
+        return None;
+    }
     // SAFETY: 14 words = the 56-byte ResourceDesc layout.
     let rdesc: crate::resource::ResourceDesc = unsafe {
         std::ptr::read_unaligned(res_words.as_ptr() as *const crate::resource::ResourceDesc)
