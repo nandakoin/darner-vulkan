@@ -1070,6 +1070,15 @@ pub(crate) fn write(
     // The spine/splice/trailing guards below consult this table directly.
     let mut exit_join_ids: Vec<(usize, Id)> = Vec::new();
     let mut exit_retarget: Vec<(usize, usize)> = Vec::new();
+    // Shared-edge headers: `prune()` can leave a header whose two arms
+    // overlap only at a real module join (the shared edge block) that the
+    // program-space structurer could not see, so it recorded no merge.
+    // The header names that real join directly (`real_join_ids`: module
+    // header -> join block id). Distinct from the falsified overlap
+    // exception (`MSG-0145`): that one named a synthetic Ret-join while
+    // arm edges still entered the real join's phis unstructured; here the
+    // named merge *is* the real join every arm path passes through.
+    let mut real_join_ids: Vec<(usize, Id)> = Vec::new();
     for mb in 0..module.blocks.len() {
         // Skip loop headers (they carry `OpLoopMerge`, not a selection) and
         // any block the structurer already structured as a selection whose
@@ -1116,9 +1125,96 @@ pub(crate) fn write(
         let not_taken_reach = fwd_reach(not_taken_mb);
         // Both-arms-exit iff no block is reachable from both arms
         // (disjoint reachable sets: the arms meet only at the virtual
-        // exit). Any overlap means a real join exists and the header
-        // belongs to the structurer, not here.
-        if (0..module.blocks.len()).any(|x| taken_reach[x] && not_taken_reach[x]) {
+        // exit). Overlap means a real join may exist in module space;
+        // the structurer owns the header when it recorded a merge, so
+        // only claim it here when it recorded none.
+        let arms_overlap =
+            (0..module.blocks.len()).any(|x| taken_reach[x] && not_taken_reach[x]);
+        if arms_overlap {
+            // Shared-edge shape: find the nearest common post-dominator
+            // of the two targets in module space. J qualifies iff every
+            // path from either target to a Ret/unterminated block passes
+            // through J (BFS avoiding J reaches no exit). Among
+            // qualifiers take the minimal one under post-domination (no
+            // other qualifier strictly post-dominates it); several
+            // incomparable minimals -> no claim, keep the refusal.
+            let structurer_named = program_of_mod[mb]
+                .is_some_and(|p| flow.nodes[p].merge.is_some());
+            if structurer_named {
+                continue;
+            }
+            // `reaches_exit_avoiding(start, avoid)`: some Ret/None block
+            // is reachable from `start` without passing through `avoid`
+            // (start == avoid counts as blocked, i.e. no exit).
+            let reaches_exit_avoiding = |start: usize, avoid: usize| -> bool {
+                if start == avoid {
+                    return false;
+                }
+                let mut seen = vec![false; module.blocks.len()];
+                let mut stack = vec![start];
+                seen[start] = true;
+                while let Some(x) = stack.pop() {
+                    match &module.blocks[x].term {
+                        Some(Term::Ret) | None => return true,
+                        Some(Term::Br(t)) => {
+                            if *t != avoid && !seen[*t] {
+                                seen[*t] = true;
+                                stack.push(*t);
+                            }
+                        }
+                        Some(Term::CondBr(_, t, f)) => {
+                            for s in [*t, *f] {
+                                if s != avoid && !seen[s] {
+                                    seen[s] = true;
+                                    stack.push(s);
+                                }
+                            }
+                        }
+                    }
+                }
+                false
+            };
+            let qualifies = |j: usize| -> bool {
+                j != mb
+                    && taken_reach[j]
+                    && not_taken_reach[j]
+                    && !reaches_exit_avoiding(taken_mb, j)
+                    && !reaches_exit_avoiding(not_taken_mb, j)
+            };
+            let candidates: Vec<usize> =
+                (0..module.blocks.len()).filter(|&j| qualifies(j)).collect();
+            // Minimal under post-domination: J is not minimal if another
+            // candidate J' strictly post-dominates it (every exit path
+            // from J'... from J passes J' — tested as: no exit reachable
+            // from J avoiding J').
+            let minimals: Vec<usize> = candidates
+                .iter()
+                .copied()
+                .filter(|&j| {
+                    !candidates
+                        .iter()
+                        .any(|&jp| jp != j && !reaches_exit_avoiding(j, jp))
+                })
+                .collect();
+            if minimals.len() == 1 {
+                let j = minimals[0];
+                // One header per merge block: J must not already be named
+                // by the structurer (any program node's merge, or a
+                // redirect's real merge) or by an earlier real-join claim.
+                let j_program = program_of_mod[j];
+                let already_named = flow.nodes.iter().any(|node| {
+                    node.merge.is_some()
+                        && j_program.is_some()
+                        && node.merge == j_program
+                }) || flow
+                    .redirect
+                    .iter()
+                    .any(|r| pmap(r.merge) == j)
+                    || real_join_ids.iter().any(|&(_, id)| id == block_ids[j]);
+                if !already_named {
+                    real_join_ids.push((mb, block_ids[j]));
+                }
+            }
             continue;
         }
         let in_arms = |x: usize| taken_reach[x] || not_taken_reach[x];
@@ -3273,6 +3369,14 @@ pub(crate) fn write(
         {
             exit_join_ids.iter().find(|&&(hmb, _)| hmb == mb).map(|&(_, id)| id)
         } else if matches!(block.term, Some(Term::CondBr(..)))
+            && node.continue_at.is_none()
+            && real_join_ids.iter().any(|&(hmb, _)| hmb == mb)
+        {
+            // Shared-edge header: the structurer recorded no merge, but
+            // module space has a real common join (precomputed above).
+            // Name it directly; arm edges already enter it normally.
+            real_join_ids.iter().find(|&&(hmb, _)| hmb == mb).map(|&(_, id)| id)
+        } else if matches!(block.term, Some(Term::CondBr(..)))
             && node.merge.is_none()
             && node.continue_at.is_none()
         {
@@ -3440,6 +3544,10 @@ pub(crate) fn write(
                         && exit_join_ids.iter().any(|&(hmb, _)| hmb == eb)
                     {
                         exit_join_ids.iter().find(|&&(hmb, _)| hmb == eb).map(|&(_, id)| id)
+                    } else if matches!(eblock.term, Some(Term::CondBr(..)))
+                        && real_join_ids.iter().any(|&(hmb, _)| hmb == eb)
+                    {
+                        real_join_ids.iter().find(|&&(hmb, _)| hmb == eb).map(|&(_, id)| id)
                     } else if matches!(eblock.term, Some(Term::CondBr(..))) {
                         // No local merge on this path: the structurer merge
                         // (if any) is emitted on the spine, not here, so this
@@ -3562,7 +3670,13 @@ pub(crate) fn write(
                 let trailing_join = exit_join_ids
                     .iter()
                     .find(|&&(hmb, _)| hmb == b)
-                    .map(|&(_, id)| id);
+                    .map(|&(_, id)| id)
+                    .or_else(|| {
+                        real_join_ids
+                            .iter()
+                            .find(|&&(hmb, _)| hmb == b)
+                            .map(|&(_, id)| id)
+                    });
                 if let Some(id) = trailing_join {
                     w.inst(op::SELECTION_MERGE, &[id, 0]);
                 } else {
