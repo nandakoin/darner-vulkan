@@ -1044,6 +1044,119 @@ pub(crate) fn write(
             ));
         }
     }
+    // Both-arms-exit selections (`OpBranchConditional` with no merge):
+    // SPIR-V requires an `OpSelectionMerge`, so each such header gets a
+    // synthetic return-merge join (no module block; label id allocated
+    // here, emitted after the structured loop). The header names it; every
+    // reached block forward-reachable from either arm that ends `Ret` (or
+    // has no terminator) branches to it instead of returning. A block that
+    // can reach a real continuation (a block outside both arms' reachable
+    // sets, or either arm's own start via a loop back-edge) is never
+    // retargeted, and a header with any such exit is not structured here:
+    // it keeps the named refusal at emission ("a conditional branch with
+    // no merge block"). Retargeting only `Ret` terminators preserves
+    // every `Br`/`CondBr` edge, phi predecessor set and region shape;
+    // the join block itself ends `OpReturn` and has no phis. Keyed by
+    // program header; `exit_retarget` holds module blocks whose `Ret`
+    // becomes a branch to the join.
+    // Keyed by MODULE block (not program): a spliced/module-only header can
+    // end in `CondBr` whose module arms disjointly exit even when the
+    // structurer recorded a (program-space) merge for its program block.
+    // The spine/splice/trailing guards below consult this table directly.
+    let mut exit_join_ids: Vec<(usize, Id)> = Vec::new();
+    let mut exit_retarget: Vec<(usize, usize)> = Vec::new();
+    for mb in 0..module.blocks.len() {
+        // Skip loop headers (they carry `OpLoopMerge`, not a selection) and
+        // any block the structurer already structured as a selection whose
+        // module arms converge (checked below by disjointness).
+        if let Some(program) = program_of_mod[mb] {
+            let node = flow.nodes[program];
+            if node.continue_at.is_some() {
+                continue;
+            }
+        }
+        let Some(Term::CondBr(_, taken_mb, not_taken_mb)) = module.blocks[mb].term else {
+            continue;
+        };
+        // Program-space reachability (the structurer's own CFG): the two
+        // arms converge iff some block is reachable from both. The
+        // structurer already proved none is (it recorded no merge), but
+        // the module-space check below is the one the writer trusts.
+        let fwd_reach = |start: usize| -> Vec<bool> {
+            let mut seen = vec![false; module.blocks.len()];
+            let mut stack = vec![start];
+            seen[start] = true;
+            while let Some(x) = stack.pop() {
+                let mut succs: Vec<usize> = Vec::with_capacity(2);
+                match &module.blocks[x].term {
+                    Some(Term::Br(t)) => succs.push(*t),
+                    Some(Term::CondBr(_, t, f)) => {
+                        succs.push(*t);
+                        if f != t {
+                            succs.push(*f);
+                        }
+                    }
+                    _ => {}
+                }
+                for s in succs {
+                    if !seen[s] {
+                        seen[s] = true;
+                        stack.push(s);
+                    }
+                }
+            }
+            seen
+        };
+        let taken_reach = fwd_reach(taken_mb);
+        let not_taken_reach = fwd_reach(not_taken_mb);
+        // Both-arms-exit iff no block is reachable from both arms
+        // (disjoint reachable sets: the arms meet only at the virtual
+        // exit). Any overlap means a real join exists and the header
+        // belongs to the structurer, not here.
+        if (0..module.blocks.len()).any(|x| taken_reach[x] && not_taken_reach[x]) {
+            continue;
+        }
+        let in_arms = |x: usize| taken_reach[x] || not_taken_reach[x];
+        // Every reached arm block must end `Ret`/unterminated, or branch
+        // only inside the arms (a `Br`/`CondBr` leaving the arms would be
+        // a real continuation the join cannot capture).
+        let mut arm_rets: Vec<usize> = Vec::new();
+        let mut structurable = true;
+        for x in 0..module.blocks.len() {
+            if !reached[x] || !in_arms(x) {
+                continue;
+            }
+            match &module.blocks[x].term {
+                Some(Term::Ret) | None => arm_rets.push(x),
+                Some(Term::Br(t)) => {
+                    if !in_arms(*t) {
+                        structurable = false;
+                        break;
+                    }
+                }
+                Some(Term::CondBr(_, t, f)) => {
+                    if !in_arms(*t) || !in_arms(*f) {
+                        structurable = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if !structurable || arm_rets.is_empty() {
+            continue;
+        }
+        let id = ids.take();
+        exit_join_ids.push((mb, id));
+        for x in arm_rets {
+            exit_retarget.push((x, mb));
+        }
+    }
+    let exit_join_for = |module_block: usize, exit_retarget: &[(usize, usize)], exit_join_ids: &[(usize, Id)]| -> Option<Id> {
+        exit_retarget
+            .iter()
+            .find(|&&(b, _)| b == module_block)
+            .and_then(|&(_, header_mb)| exit_join_ids.iter().find(|&&(m, _)| m == header_mb).map(|&(_, id)| id))
+    };
     // Attribute a module block to its program source: walk back through
     // single-predecessor pass-through blocks (the edge blocks the lowering
     // splits a conditional edge through) to the structured block.
@@ -1579,12 +1692,11 @@ pub(crate) fn write(
             .any(|el| el.kind == 28 && el.row.is_none() && matches!(el.interp, 2 | 4));
     if want_barycentric {
         w.inst(op::CAPABILITY, &[CAP_FRAGMENT_BARYCENTRIC]);
-        let ext = string_words("SPV_KHR_fragment_shader_barycentric");
-        let count = (1 + ext.len()) as u32;
-        w.word((count << 16) | op::EXTENSION);
-        for word in ext {
-            w.word(word);
-        }
+        // The extension naming it is emitted after ALL capabilities below:
+        // SPIR-V's logical layout is capabilities, then extensions, then
+        // imports. Interleaving an `OpExtension` between capabilities puts
+        // the later `OpCapability` in an invalid layout section
+        // (spirv-val: "Capability is in an invalid layout section").
     }
     // A descriptor-heap access chain is decorated `NonUniform` (see the
     // decoration block below), and that decoration requires this capability.
@@ -1602,6 +1714,16 @@ pub(crate) fn write(
     // `textureStore` writing it needs this capability.
     if !texture_uavs.is_empty() || !store_dims.is_empty() {
         w.inst(op::CAPABILITY, &[CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT]);
+    }
+    // Extensions section: after every capability, before the imports
+    // section (SPIR-V logical layout). Both extension namings live here.
+    if want_barycentric {
+        let ext = string_words("SPV_KHR_fragment_shader_barycentric");
+        let count = (1 + ext.len()) as u32;
+        w.word((count << 16) | op::EXTENSION);
+        for word in ext {
+            w.word(word);
+        }
     }
     if !image_dims.is_empty() || !store_dims.is_empty() || has_buffer_heap {
         let ext = string_words("SPV_EXT_descriptor_indexing");
@@ -2558,9 +2680,18 @@ pub(crate) fn write(
     // decoration joins the annotation splice below.
     if want_group_id || want_local_id {
         // One `uvec3` type, shared by both variables (a duplicate vector type is
-        // forbidden).
-        let uvec3 = ids.take();
-        w.inst(op::TYPE_VECTOR, &[uvec3, i32_ty, 3]);
+        // forbidden). The image/sample scaffolding may already have declared
+        // this exact `OpTypeVector i32 3` (`res.i32_vec3`, same element type),
+        // in which case reuse it rather than emitting a second declaration.
+        let uvec3 = match res.i32_vec3 {
+            Some(existing) => existing,
+            None => {
+                let fresh = ids.take();
+                w.inst(op::TYPE_VECTOR, &[fresh, i32_ty, 3]);
+                res.i32_vec3 = Some(fresh);
+                fresh
+            }
+        };
         res.compute_id_ty = Some(uvec3);
         if want_group_id {
             let ptr = ids.take();
@@ -2664,15 +2795,19 @@ pub(crate) fn write(
                 Some((_, &id)) => id,
                 None => continue,
             };
-            let v3 = match bary_vec3 {
+            // Reuse the image scaffolding's `vec3<f32>` when present: a second
+            // `OpTypeVector f32 3` is a duplicate type declaration (spirv-val:
+            // "Duplicate non-aggregate type declarations are not allowed").
+            let v3 = match bary_vec3.or(res.f32_vec3) {
                 Some(v3) => v3,
                 None => {
                     let v3 = ids.take();
                     w.inst(op::TYPE_VECTOR, &[v3, f32_ty, 3]);
-                    bary_vec3 = Some(v3);
+                    res.f32_vec3 = Some(v3);
                     v3
                 }
             };
+            bary_vec3 = Some(v3);
             let ptr = ids.take();
             w.inst(op::TYPE_POINTER, &[ptr, SC_INPUT, v3]);
             w.inst(op::VARIABLE, &[ptr, var_id, SC_INPUT]);
@@ -3057,6 +3192,7 @@ pub(crate) fn write(
 
         // A selection's merge comes before its terminator. A redirected
         // header names its synthetic join, so the real merge has one header.
+        let mut emitted_merge_here = false;
         if node.continue_at.is_none()
             && let Some(merge) = node.merge
         {
@@ -3067,6 +3203,7 @@ pub(crate) fn write(
                 block_ids[merge_mb]
             };
             w.inst(op::SELECTION_MERGE, &[merge_id, 0]);
+            emitted_merge_here = true;
         }
 
         // The terminator. Only the exact selected source->merge edges go to
@@ -3076,12 +3213,54 @@ pub(crate) fn write(
         // ("Selection must be structured" — measured: header -> two Ret
         // arms, no OpSelectionMerge; corpus: 413 Ps + 11 Cs). The structurer
         // records no merge when both arms leave the function (they meet only
-        // at the virtual exit), so refuse cleanly here rather than emit the
-        // bare conditional. These modules were clean refusals before the
-        // splice stopped masking the spine path; refusing restores that.
-        if matches!(block.term, Some(Term::CondBr(..)))
+        // at the virtual exit). SPIR-V still requires one: an
+        // `OpBranchConditional` must be preceded by `OpSelectionMerge`/
+        // `OpLoopMerge` in its block, and the named merge must
+        // post-dominate both targets and be structurally dominated by the
+        // header. The legal form for this shape is a synthetic merge both
+        // arms branch into and that immediately returns: every arm block
+        // that currently ends `Ret` falls through to it (`OpBranch`), and
+        // blocks that end `Br` to a same-arm successor keep their edge.
+        // The join carries no phis and dominates nothing but itself, so it
+        // post-dominates both arms (it is the only continuation) and sits in
+        // the header's selection region. `exit_retarget` (precomputed in
+        // module space) names exactly those terminators.
+        //
+        // The header names the join here; if this header's arms were
+        // spliced before this point they may already have branched to the
+        // (forward-referenced) join id -- ids are allocated up front, so
+        // that is legal. The join block itself is emitted after the
+        // structured loop, once every arm block is emitted.
+        let exit_join_id = if matches!(block.term, Some(Term::CondBr(..)))
+            && node.continue_at.is_none()
+            && exit_join_ids.iter().any(|&(hmb, _)| hmb == mb)
+        {
+            exit_join_ids.iter().find(|&&(hmb, _)| hmb == mb).map(|&(_, id)| id)
+        } else if matches!(block.term, Some(Term::CondBr(..)))
             && node.merge.is_none()
             && node.continue_at.is_none()
+        {
+            // Program-space no-merge header with no precomputed join: not a
+            // both-arms-exit shape this pass can structure. Refuse by name
+            // rather than emit the bare conditional.
+            return Err(Unwritable::Unsupported(
+                "a conditional branch with no merge block (both arms exit the function)",
+            ));
+        } else {
+            None
+        };
+        if let Some(id) = exit_join_id {
+            w.inst(op::SELECTION_MERGE, &[id, 0]);
+            emitted_merge_here = true;
+        }
+        // A spine `CondBr` block that emitted no merge instruction in its
+        // own block (structurer merge absent, or the shared merge was named
+        // by an outer keeper header) would emit a bare conditional --
+        // INVALID ("Selection must be structured"). Refuse by name; the
+        // structurer-side redirect for this nested shape is follow-up work.
+        if matches!(block.term, Some(Term::CondBr(..)))
+            && node.continue_at.is_none()
+            && !emitted_merge_here
         {
             return Err(Unwritable::Unsupported(
                 "a conditional branch with no merge block (both arms exit the function)",
@@ -3101,7 +3280,15 @@ pub(crate) fn write(
             ));
         }
         match block.term.expect("unterminated block") {
-            Term::Ret => w.inst(op::RETURN, &[]),
+            Term::Ret => {
+                // Both-arms-exit arm: fall through to the header's
+                // synthetic return-merge join instead of returning here.
+                if let Some(id) = exit_join_for(mb, &exit_retarget, &exit_join_ids) {
+                    w.inst(op::BRANCH, &[id]);
+                } else {
+                    w.inst(op::RETURN, &[]);
+                }
+            }
             Term::Br(t) => w.inst(op::BRANCH, &[branch_target(mb, t, &join_ids)]),
             Term::CondBr(c, t, f) => {
                 let cond = value_id(module, c, &inst_ids, &const_ids, &global_ids, &type_ids);
@@ -3217,19 +3404,39 @@ pub(crate) fn write(
                     // A spliced program block ending in a conditional branch
                     // carries no merge either (the guard above only admits
                     // plain blocks): emitting it bare is the same INVALID
-                    // selection as on the spine. Refuse.
-                    if matches!(eblock.term, Some(Term::CondBr(..)))
-                        && let Some(program) = program_of_mod[eb]
+                    // selection as on the spine. A precomputed both-arms-exit
+                    // join names its merge here; anything else refuses by name.
+                    let splice_exit_join = if matches!(eblock.term, Some(Term::CondBr(..)))
+                        && exit_join_ids.iter().any(|&(hmb, _)| hmb == eb)
                     {
-                        let pnode = flow.nodes[program];
-                        if pnode.merge.is_none() && pnode.continue_at.is_none() {
+                        exit_join_ids.iter().find(|&&(hmb, _)| hmb == eb).map(|&(_, id)| id)
+                    } else if matches!(eblock.term, Some(Term::CondBr(..))) {
+                        // No local merge on this path: the structurer merge
+                        // (if any) is emitted on the spine, not here, so this
+                        // block would emit a bare conditional. Refuse by name
+                        // unless it heads a loop (OpLoopMerge on the spine).
+                        let is_loop = program_of_mod[eb]
+                            .is_some_and(|program| flow.nodes[program].continue_at.is_some());
+                        if !is_loop {
                             return Err(Unwritable::Unsupported(
                                 "a conditional branch with no merge block (both arms exit the function)",
                             ));
                         }
+                        None
+                    } else {
+                        None
+                    };
+                    if let Some(id) = splice_exit_join {
+                        w.inst(op::SELECTION_MERGE, &[id, 0]);
                     }
                     match &eblock.term {
-                        Some(Term::Ret) => w.inst(op::RETURN, &[]),
+                        Some(Term::Ret) => {
+                            if let Some(id) = exit_join_for(eb, &exit_retarget, &exit_join_ids) {
+                                w.inst(op::BRANCH, &[id]);
+                            } else {
+                                w.inst(op::RETURN, &[]);
+                            }
+                        }
                         Some(Term::Br(t)) => w.inst(op::BRANCH, &[branch_target(eb, *t, &join_ids)]),
                         Some(Term::CondBr(c, t, f)) => {
                             let cond = value_id(module, *c, &inst_ids, &const_ids, &global_ids, &type_ids);
@@ -3309,17 +3516,62 @@ pub(crate) fn write(
         }
         // Terminator: the block's own, or `OpReturn` if it has none.
         match &block.term {
-            Some(Term::Ret) => w.inst(op::RETURN, &[]),
+            Some(Term::Ret) => {
+                if let Some(id) = exit_join_for(b, &exit_retarget, &exit_join_ids) {
+                    w.inst(op::BRANCH, &[id]);
+                } else {
+                    w.inst(op::RETURN, &[]);
+                }
+            }
             Some(Term::Br(t)) => w.inst(op::BRANCH, &[branch_target(b, *t, &join_ids)]),
             Some(Term::CondBr(c, t, f)) => {
+                // A trailing module-only header with no merge names its
+                // both-arms-exit join (its arm `Ret`s were retargeted
+                // above); with no join precomputed this stays a named
+                // refusal rather than a bare conditional.
+                let trailing_join = exit_join_ids
+                    .iter()
+                    .find(|&&(hmb, _)| hmb == b)
+                    .map(|&(_, id)| id);
+                if let Some(id) = trailing_join {
+                    w.inst(op::SELECTION_MERGE, &[id, 0]);
+                } else {
+                    // No local merge emitted on this path: refuse by name
+                    // rather than emit a bare conditional, unless this block
+                    // heads a loop (its OpLoopMerge is on the spine).
+                    let is_loop = program_of_mod[b]
+                        .is_some_and(|prog| flow.nodes[prog].continue_at.is_some());
+                    if !is_loop {
+                        return Err(Unwritable::Unsupported(
+                            "a conditional branch with no merge block (both arms exit the function)",
+                        ));
+                    }
+                }
                 let cond = value_id(module, *c, &inst_ids, &const_ids, &global_ids, &type_ids);
                 w.inst(
                     op::BRANCH_CONDITIONAL,
                     &[cond, branch_target(b, *t, &join_ids), branch_target(b, *f, &join_ids)],
                 );
             }
-            None => w.inst(op::RETURN, &[]),
+            None => {
+                if let Some(id) = exit_join_for(b, &exit_retarget, &exit_join_ids) {
+                    w.inst(op::BRANCH, &[id]);
+                } else {
+                    w.inst(op::RETURN, &[]);
+                }
+            }
         }
+    }
+
+    // Both-arms-exit return-merge joins: one `OpLabel` + `OpReturn` block
+    // per structured header. Emitted after every arm block (the structured
+    // loop and both trailing passes above), so it post-dominates both arms
+    // structurally and sits inside the header's selection region. No phis:
+    // nothing flows out of the function.
+    for &(prog, id) in &exit_join_ids {
+        let _ = prog;
+        w.inst(op::LABEL, &[id]);
+        w.inst(op::RETURN, &[]);
     }
 
     // Any synthetic join not carried in `flow.order` (its real merge was
@@ -4079,13 +4331,13 @@ fn emit_intrinsic(
             let v3 = res.f32_vec3.ok_or(Unwritable::Intrinsic)?;
             let f32_ty = res.f32_ty.ok_or(Unwritable::Intrinsic)?;
             let zero_i32 = res.zero.ok_or(Unwritable::Intrinsic)?;
-            // The coordinate arity by image dimension: 1D 1, 2D/Cube 2 (a cube
-            // takes a 3-vector, but DXIL passes it as two, so this only fixes
-            // 1D/2D), 3D 3; an arrayed image adds a layer coordinate.
+            // The coordinate arity by SPIR-V `Dim`: 1D 1, 2D 2, 3D/Cube 3;
+            // an arrayed image adds a layer coordinate. (Dim values:
+            // 1D 0, 2D 1, 3D 2, Cube 3 — see `intrinsics::image_dim`.)
             let base = match dim {
-                0 => 1, // 1D
-                2 => 3, // 3D
-                _ => 2, // 2D and Cube
+                0 => 1,       // 1D
+                2 | 3 => 3,   // 3D and Cube
+                _ => 2,       // 2D
             };
             let ncoord = base + usize::from(arrayed);
             let coord_ty = match ncoord {
@@ -4552,9 +4804,21 @@ fn emit_intrinsic(
             Ok(())
         }
         "waveReadLaneAt.i32" => {
+            // SPIR-V before 1.5 requires `OpGroupNonUniformBroadcast`'s lane
+            // operand to be a constant instruction (spirv-val: "Before
+            // SPIR-V 1.5, Id must be a constant instruction"). The lowering
+            // calls this with a runtime lane (`waveGetLaneIndex`-derived), so
+            // only a literal-constant lane can be emitted legally; a runtime
+            // lane refuses by name instead of emitting INVALID words.
+            let lane = ops.get(1).copied().ok_or(Unwritable::Intrinsic)?;
+            let Some(lane_const) = super::intrinsics::const_int(module, lane) else {
+                return Err(Unwritable::Unsupported(
+                    "waveReadLaneAt with a non-constant lane (OpGroupNonUniformBroadcast needs a constant lane before SPIR-V 1.5)",
+                ));
+            };
+            let _ = lane_const;
             let scope = res.wave_scope.ok_or(Unwritable::Intrinsic)?;
             let value = ops.first().copied().ok_or(Unwritable::Intrinsic)?;
-            let lane = ops.get(1).copied().ok_or(Unwritable::Intrinsic)?;
             w.result(
                 op::GROUP_NON_UNIFORM_BROADCAST,
                 _ty,
@@ -6295,10 +6559,13 @@ mod tests {
     /// 413 Ps INVALID "Selection must be structured" on
     /// `OpBranchConditional`, e.g. byte 83606308 — a 3-block module: header
     /// -> two Ret arms, no `OpSelectionMerge`). The structurer records no
-    /// merge for such a branch (the arms meet only at the virtual exit), so
-    /// the writer emits the bare conditional. spirv-val still requires a
-    /// structured selection there; the writer must refuse or structure it,
-    /// never emit it bare.
+    /// merge for such a branch (the arms meet only at the virtual exit),
+    /// but SPIR-V still requires one. The writer structures it: the header
+    /// names a synthetic return-merge join, both arm `Ret`s branch to it,
+    /// and the join returns — proven valid for Vulkan 1.3 here. (This
+    /// shape was a named refusal before commit <this change>; the refusal
+    /// text remains the fallback for headers the precompute cannot prove
+    /// both-arms-exit.)
     #[test]
     fn a_branch_whose_arms_both_exit_the_function_validates() {
         use crate::emit::bitcode::pred;
@@ -6346,21 +6613,29 @@ mod tests {
         };
         let flow = structure(&program);
         assert!(flow.refused.is_none(), "the branch structures: {:?}", flow.refused);
-        match write(
+        let bytes = write(
             &m.view(),
             &flow,
             Stage::Compute { threads: [1, 1, 1] },
             &[],
             &[],
             0,
-        ) {
-            Err(e) => assert_eq!(
-                e,
-                Unwritable::Unsupported(
-                    "a conditional branch with no merge block (both arms exit the function)"
-                )
-            ),
-            Ok(_) => panic!("a bare conditional whose arms both exit must refuse, not emit INVALID SPIR-V"),
+        )
+        .expect("both-arms-exit now structures via a return-merge join");
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        // OpSelectionMerge (opcode 247) naming the synthetic join.
+        assert!(
+            words.windows(3).any(|w| (w[0] & 0xffff) == 247),
+            "OpSelectionMerge before the conditional"
+        );
+        let validator = spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_3));
+        use spirv_tools::val::Validator;
+        match validator.validate(&words, None) {
+            Ok(()) => println!("spirv-val: the both-arms-exit module is valid"),
+            Err(e) => panic!("spirv-val rejected the both-arms-exit module: {e}"),
         }
     }
 
