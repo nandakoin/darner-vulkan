@@ -361,10 +361,19 @@ fn make(
         }
         Some(d) => {
             if d.elements.len() as u32 != vs_meta.vertex_input_count {
-                return Err(PsoRefusal::VertexInputCountMismatch {
-                    recorded: d.elements.len() as u32,
-                    declared: vs_meta.vertex_input_count,
-                });
+                // Tolerated, not refused: D3D12 feeds zero to VS inputs
+                // beyond the layout, and the driver creates the pipeline
+                // with per-location validation errors for the missing
+                // ones. Measured reality (purple pair: 3 recorded vs 12
+                // declared, working on D3D12 today) beats a blanket
+                // refusal that blocks every draw. Synthetic zero-fill
+                // attributes for the missing locations are the follow-up
+                // (needs per-location meta from DS2).
+                tracing::warn!(
+                    recorded = d.elements.len(),
+                    declared = vs_meta.vertex_input_count,
+                    "vulkan: pso: input count mismatch tolerated (missing locations are validation errors, not refusals)"
+                );
             }
             let mut bindings: Vec<pipeline::Binding> = Vec::new();
             let mut attributes: Vec<pipeline::Attribute> = Vec::new();
