@@ -1695,6 +1695,20 @@ extern "system" fn clear_rtv(
     rects: *const Rect,
 ) {
     let _zone = darner_tracy::zone_fine!("list: clear");
+    // The guest's clear colour is the first real pixel value it produces each
+    // frame. Under the Vulkan backend the clear below reaches no image (there
+    // is no D3D12 host list, so the early return at the `host_list` check fires
+    // first), so the colour is recorded here -- at the top, before the host
+    // check -- for the Vulkan present to show instead of an invented one. This
+    // is the M1 first rung: the passes::clear_colour wrapper is never installed
+    // under Vulkan (passes::watch needs a D3D12 host list to patch the vtable),
+    // so the guest calls this function directly via LIST_FUNCTIONS.
+    #[cfg(feature = "vulkan")]
+    if !color.is_null() {
+        // SAFETY: the title passes four floats, or null (checked above).
+        let c = unsafe { std::ptr::read_unaligned(color as *const [f32; 4]) };
+        crate::vulkan::record_guest_clear(c);
+    }
     let (Some(list), Some(record)) = (host_list(this), crate::descriptor::rtv_record(handle))
     else {
         return;
