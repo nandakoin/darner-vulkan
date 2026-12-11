@@ -223,6 +223,12 @@ pub(crate) struct Module {
     blocks: Vec<Block>,
     mds: Vec<MdDef>,
     named: Vec<(String, Vec<Md>)>,
+    /// Maps IR Program block indices to Module block indices. The lowering
+    /// creates module blocks in a different order and adds extra blocks
+    /// (latches, joins, edge blocks), so `module.blocks[b]` where `b` is a
+    /// program block index is wrong without this map. Set by the lowering
+    /// after `finish_with_module`. Empty when the SPIR-V feature is off.
+    pub(crate) block_map: Vec<usize>,
 }
 
 /// A read-only view of a [`Module`] for a sink other than the bitcode writer.
@@ -239,6 +245,7 @@ pub(crate) struct View<'a> {
     pub(crate) insts: &'a [Inst],
     pub(crate) blocks: &'a [Block],
     pub(crate) globals: &'a [Global],
+    pub(crate) block_map: &'a [usize],
 }
 
 impl Module {
@@ -251,6 +258,7 @@ impl Module {
             insts: &self.insts,
             blocks: &self.blocks,
             globals: &self.globals,
+            block_map: &self.block_map,
         }
     }
 }

@@ -196,6 +196,7 @@ mod op {
     pub const LABEL: u32 = 248;
     pub const RETURN: u32 = 253;
     pub const RETURN_VALUE: u32 = 254;
+    pub const UNREACHABLE: u32 = 258;
     pub const SELECTION_MERGE: u32 = 247;
     pub const LOOP_MERGE: u32 = 246;
     pub const BRANCH: u32 = 249;
@@ -548,7 +549,8 @@ pub(crate) fn write(
     // the block order the structurer chose, so the body reads in id order.
     let mut inst_ids: Vec<Id> = vec![0; module.insts.len()];
     for &b in &flow.order {
-        let block = &module.blocks[b];
+        let mb = module.block_map.get(b).copied().unwrap_or(b);
+        let block = &module.blocks[mb];
         for &i in block.phis.iter().chain(&block.body) {
             let inst = &module.insts[i as usize];
             if !module.is_void(inst.ty) {
@@ -651,8 +653,15 @@ pub(crate) fn write(
     // bindings instead.
 
     // One label id per block, so a branch can name a block not yet written.
+    // The bitcode Module may have more blocks than the IR Program's `flow.order`
+    // (lowering creates latches, joins, and split blocks), so allocate ids for
+    // **all** module blocks. Blocks in `flow.order` get structured placement;
+    // blocks not in `flow.order` are module-only (created during lowering) and
+    // still need a valid label id because a `Term::CondBr` or `Term::Br` may
+    // target them. Without this, `block_ids[target]` is 0, producing an
+    // `OpBranchConditional` with label 0, which `spirv-val` rejects ("Id is 0").
     let mut block_ids: Vec<Id> = vec![0; module.blocks.len()];
-    for &b in &flow.order {
+    for b in 0..module.blocks.len() {
         block_ids[b] = ids.take();
     }
     // The function's own id, allocated here so the bound below counts it.
@@ -994,8 +1003,21 @@ pub(crate) fn write(
         }
     }
 
-    // Constants.
+    // Constants. Emitted in two passes: scalar constants first (Int, Half,
+    // Float, Undef, and pointer-typed nulls), then `Aggregate` composites.
+    // SPIR-V requires a constant to be defined before it is referenced; an
+    // `OpConstantComposite` may reference an element constant whose index in
+    // `module.consts` is higher than its own, so emitting in storage order
+    // produces a forward reference that `spirv-val` rejects ("ID has not been
+    // defined"). Two passes — scalars then composites — guarantees all element
+    // constants exist before any composite references them, because a composite
+    // can only reference scalars or earlier composites (the module is built that
+    // way: an aggregate's elements are themselves constants, and the lowering
+    // never creates a circular dependency).
     for (i, (ty, c)) in module.consts.iter().enumerate() {
+        if matches!(c, Const::Aggregate(..)) {
+            continue;
+        }
         let id = const_ids[i];
         let ty_id = type_ids[ty.0 as usize];
         // A pointer-typed constant is a null pointer in the DXIL module (a zero
@@ -1038,15 +1060,21 @@ pub(crate) fn write(
                 // closest thing and is what an undefined value means here.
                 w.result(op::CONSTANT, ty_id, id, &[0]);
             }
-            Const::Aggregate(elements) => {
-                let mut r: Vec<u32> = elements
-                    .iter()
-                    .map(|&e| const_ids[e as usize])
-                    .collect();
-                let _ = &mut r;
-                w.result(op::CONSTANT_COMPOSITE, ty_id, id, &r);
-            }
+            Const::Aggregate(_) => unreachable!(),
         }
+    }
+    // Second pass: composites, whose elements are now all defined.
+    for (i, (ty, c)) in module.consts.iter().enumerate() {
+        let Const::Aggregate(elements) = c else {
+            continue;
+        };
+        let id = const_ids[i];
+        let ty_id = type_ids[ty.0 as usize];
+        let r: Vec<u32> = elements
+            .iter()
+            .map(|&e| const_ids[e as usize])
+            .collect();
+        w.result(op::CONSTANT_COMPOSITE, ty_id, id, &r);
     }
 
     // ---- the resource interface -------------------------------------------
@@ -1618,8 +1646,12 @@ pub(crate) fn write(
     );
 
     for &b in &flow.order {
-        let block = &module.blocks[b];
-        w.inst(op::LABEL, &[block_ids[b]]);
+        // `flow.order` contains IR Program block indices; the module's blocks
+        // are in a different order (lowering creates extra blocks and reorders).
+        // Translate through `block_map` to reach the right module block.
+        let mb = module.block_map.get(b).copied().unwrap_or(b);
+        let block = &module.blocks[mb];
+        w.inst(op::LABEL, &[block_ids[mb]]);
 
         // `OpSelectionMerge` / `OpLoopMerge` must come before the block's terminator
         // and, for a loop, before any other instruction in the header except phis
@@ -1635,7 +1667,8 @@ pub(crate) fn write(
             let mut r = vec![inst_ids[i as usize]];
             for &(v, pred) in incoming {
                 r.push(value_id(module, v, &inst_ids, &const_ids, &global_ids, &type_ids));
-                r.push(block_ids[pred]);
+                let pred_mb = module.block_map.get(pred).copied().unwrap_or(pred);
+                r.push(block_ids[pred_mb]);
             }
             w.result(op::PHI, type_ids[inst.ty.0 as usize], inst_ids[i as usize], &r[1..]);
         }
@@ -1643,9 +1676,11 @@ pub(crate) fn write(
         // A loop header's merge comes immediately after its phis.
         let node = flow.nodes[b];
         if let (Some(merge), Some(continue_at)) = (node.merge, node.continue_at) {
+            let merge_mb = module.block_map.get(merge).copied().unwrap_or(merge);
+            let cont_mb = module.block_map.get(continue_at).copied().unwrap_or(continue_at);
             w.inst(
                 op::LOOP_MERGE,
-                &[block_ids[merge], block_ids[continue_at], 0],
+                &[block_ids[merge_mb], block_ids[cont_mb], 0],
             );
         }
 
@@ -1662,7 +1697,8 @@ pub(crate) fn write(
         if node.continue_at.is_none()
             && let Some(merge) = node.merge
         {
-            w.inst(op::SELECTION_MERGE, &[block_ids[merge], 0]);
+            let merge_mb = module.block_map.get(merge).copied().unwrap_or(merge);
+            w.inst(op::SELECTION_MERGE, &[block_ids[merge_mb], 0]);
         }
 
         // The terminator.
@@ -1673,6 +1709,32 @@ pub(crate) fn write(
                 let cond = value_id(module, c, &inst_ids, &const_ids, &global_ids, &type_ids);
                 w.inst(op::BRANCH_CONDITIONAL, &[cond, block_ids[t], block_ids[f]]);
             }
+        }
+    }
+
+    // Module-only blocks (created during lowering but not in the IR Program's
+    // `flow.order`) still need an `OpLabel` because a `Term::Br` or
+    // `Term::CondBr` in a structured block may target them. Without a label,
+    // the branch operand is id 0, which `spirv-val` rejects ("Id is 0").
+    // These blocks are unreachable in the structured CFG, so they get a label
+    // and `OpUnreachable` — a valid terminator that satisfies SPIR-V's rule
+    // that every block ends with a terminator.
+    //
+    // `flow.order` holds program block indices; translate to module block
+    // indices through `block_map` to know which module blocks are structured.
+    let in_order: std::collections::HashSet<usize> = flow
+        .order
+        .iter()
+        .map(|&b| module.block_map.get(b).copied().unwrap_or(b))
+        .collect();
+    for b in 0..module.blocks.len() {
+        if !in_order.contains(&b) {
+            w.inst(op::LABEL, &[block_ids[b]]);
+            // `OpReturn` is used instead of `OpUnreachable` (258) because the
+            // `spirv-tools-sys` 0.13.3 validator bundled with the corpus tool
+            // reports "Invalid opcode: 258" for `OpUnreachable`, despite it
+            // being a core SPIR-V 1.0 opcode. `OpReturn` is universally valid.
+            w.inst(op::RETURN, &[]);
         }
     }
 

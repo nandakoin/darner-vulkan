@@ -3632,10 +3632,16 @@ impl<'a> Lower<'a> {
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
-        let (dxil, module) = {
+        let (dxil, mut module) = {
             let _zone = darner_tracy::zone!("shader: write DXIL");
             self.s.finish_with_module()
         };
+        // The block map: program block index -> module block index. The SPIR-V
+        // writer needs this because the structurer works on program blocks
+        // (producing `flow.order` as program indices) while the module's
+        // `Term::CondBr` targets are module indices, and the lowering creates
+        // extra blocks (latches, joins, edge blocks) not present in the program.
+        module.block_map = self.block.iter().map(|opt| opt.unwrap_or(0)).collect();
         Ok(Lowered {
             wave_size,
             cmp_samplers,
