@@ -1427,7 +1427,7 @@ fn transition_general(
 /// Builds (or fetches) the mirrored image for one guest texture view.
 /// `None` — the slot stays unwritten, counted by the caller's
 /// unwritten accounting — for buffers, non-1D/2D-single-layer shapes,
-/// block-compressed formats, mip-tail views, unreadable guest memory,
+/// mip-tail views, unreadable guest memory,
 /// and every creation failure (each logged at its step upstream).
 /// v1 limits, all deliberate: mip 0 only, one layer, no MSAA.
 #[allow(clippy::too_many_arguments)]
@@ -1474,16 +1474,26 @@ fn make_mirrored_image(
         }
         return None;
     };
-    if texels_per != 1 || texel_bytes == 0 {
-        if trace_images_on() {
-            tracing::info!(
-                "vulkan: image skip block-compressed dxgi={view_format} texel={texel_bytes} per={texels_per} {width}x{height}"
-            );
-        }
-        return None; // block-compressed: packed pitch differs (v1 skip)
+    if texel_bytes == 0 {
+        return None;
     }
-    let rows = if dimension == TEX1D { 1 } else { height.max(1) };
-    let pitch = (width as usize).checked_mul(texel_bytes as usize)?;
+    // Block-compressed formats (`texels_per` == 4): the element is a
+    // 4x4 block, so the packed pitch/rows count blocks, not texels —
+    // the same arithmetic the console layout library detiles in and
+    // the host path's footprints describe. Uncompressed: plain texels.
+    let block_compressed = texels_per == 4;
+    let rows = if dimension == TEX1D {
+        1
+    } else if block_compressed {
+        height.max(1).div_ceil(4)
+    } else {
+        height.max(1)
+    };
+    let pitch = if block_compressed {
+        (width as usize).div_ceil(4).checked_mul(texel_bytes as usize)?
+    } else {
+        (width as usize).checked_mul(texel_bytes as usize)?
+    };
     let linear_len = pitch.checked_mul(rows as usize)?;
     // Detile mip 0 from the title's console layout into packed rows.
     let Some(layout) = crate::resource::texture_layout(rdesc) else {
@@ -1563,16 +1573,30 @@ fn make_mirrored_image(
     };
     // SAFETY: fresh image with TRANSFER_DST|SAMPLED (create over-declares),
     // no other submission using it; `linear` is the packed mip 0.
+    // Block-compressed formats go through the packed upload (their
+    // packed size is blocks, not texels × texel size).
+    let upload_height = if dimension == TEX1D { 1 } else { height.max(1) };
     let uploaded = unsafe {
-        super::resource::upload_image(
-            runtime,
-            &allocator,
-            image,
-            width as u32,
-            rows,
-            texel_bytes,
-            &linear,
-        )
+        if block_compressed {
+            super::resource::upload_image_packed(
+                runtime,
+                &allocator,
+                image,
+                width as u32,
+                upload_height,
+                &linear,
+            )
+        } else {
+            super::resource::upload_image(
+                runtime,
+                &allocator,
+                image,
+                width as u32,
+                upload_height,
+                texel_bytes,
+                &linear,
+            )
+        }
     };
     if trace_images_on() {
         tracing::info!(

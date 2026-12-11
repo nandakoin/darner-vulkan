@@ -504,25 +504,62 @@ pub(crate) unsafe fn upload_image(
     texel_bytes: u64,
     bytes: &[u8],
 ) -> bool {
-    let device = runtime.device();
     let need = u64::from(width) * u64::from(height) * texel_bytes;
-    if bytes.len() as u64 > need || need == 0 {
-        // Longer than the image is fine (row padding); shorter is not.
-        if (bytes.len() as u64) < need {
-            tracing::error!(
-                "vulkan: upload_image has {} bytes for a {width}x{height} image needing {need}",
-                bytes.len()
-            );
-            return false;
-        }
-    }
-    if (bytes.len() as u64) < need {
+    if (bytes.len() as u64) < need || need == 0 {
         tracing::error!(
             "vulkan: upload_image has {} bytes for a {width}x{height} image needing {need}",
             bytes.len()
         );
         return false;
     }
+    // SAFETY: the caller checked `bytes` covers the tight texel size.
+    unsafe { upload_image_inner(runtime, allocator, image, width, height, bytes) }
+}
+
+/// Uploads tightly packed `bytes` (exactly the image's block-texel
+/// size — block-compressed formats, where `width * height *
+/// texel_bytes` is not the packed size) into mip 0 slice 0 of
+/// `image`, transitioning it from `UNDEFINED` to
+/// `SHADER_READ_ONLY_OPTIMAL`. Same contract as [`upload_image`]
+/// except the caller vouches `bytes` is the exact packed mip.
+///
+/// # Safety
+///
+/// Same as [`upload_image`].
+pub(crate) unsafe fn upload_image_packed(
+    runtime: &Runtime,
+    allocator: &Allocator,
+    image: vk::Image,
+    width: u32,
+    height: u32,
+    bytes: &[u8],
+) -> bool {
+    if bytes.is_empty() {
+        tracing::error!("vulkan: upload_image_packed called with no bytes");
+        return false;
+    }
+    // SAFETY: the caller vouches for the packed size.
+    unsafe { upload_image_inner(runtime, allocator, image, width, height, bytes) }
+}
+
+/// The shared upload body: staging buffer of exactly `bytes.len()`
+/// (the caller checked coverage), one copy, transitions to
+/// `SHADER_READ_ONLY_OPTIMAL` for mip 0 slice 0.
+///
+/// # Safety
+///
+/// `image` must be live with `TRANSFER_DST` usage and idle; `bytes`
+/// must hold the full tightly packed mip 0 of `width`×`height`.
+unsafe fn upload_image_inner(
+    runtime: &Runtime,
+    allocator: &Allocator,
+    image: vk::Image,
+    width: u32,
+    height: u32,
+    bytes: &[u8],
+) -> bool {
+    let device = runtime.device();
+    let need = bytes.len() as u64;
 
     // A staging buffer the CPU writes and the card reads.
     let staging_desc = Desc {
