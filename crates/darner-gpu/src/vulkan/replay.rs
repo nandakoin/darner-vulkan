@@ -1597,13 +1597,25 @@ fn make_mirrored_image(
     // Placed textures may carry guest GPU VAs (0x4000… space):
     // translate through the piece map to the host-readable system
     // copy (identity for host pointers). NOTE: host::read_title
-    // was tried here (3910e03) and regressed host-VA successes
-    // (246 -> 3): it is a host-pointer reader, not a guest-VA
-    // resolver. Guest-VA ranges with no registered piece stay
-    // uncommitted skips until their translation lands.
-    let ptr = crate::pieces::readable(ptr as u64, tiled_len as u64, crate::pieces::Reader::Map)
+    // alone regressed host-VA successes (3910e03: 246 -> 3
+    // trace-class), so it is only the fallback for ranges the
+    // raw committed read cannot see.
+    let translated = crate::pieces::readable(ptr as u64, tiled_len as u64, crate::pieces::Reader::Map)
         as *const u8;
-    if tiled_len == 0 || !crate::texture::committed(ptr, tiled_len) {
+    if tiled_len == 0 {
+        return None;
+    }
+    let mut tiled = vec![0u8; tiled_len];
+    let read_ok = if crate::texture::committed(translated, tiled_len) {
+        // SAFETY: `committed` said this range is readable title memory.
+        unsafe {
+            std::ptr::copy_nonoverlapping(translated, tiled.as_mut_ptr(), tiled_len);
+        }
+        true
+    } else {
+        crate::host::read_title(ptr, &mut tiled)
+    };
+    if !read_ok {
         if trace_images_on() {
             tracing::info!(
                 "vulkan: image skip uncommitted ptr={ptr:p} len={tiled_len} dxgi={view_format}"
@@ -1611,8 +1623,6 @@ fn make_mirrored_image(
         }
         return None;
     }
-    // SAFETY: `committed` said this range is readable title memory.
-    let tiled: Vec<u8> = unsafe { std::slice::from_raw_parts(ptr, tiled_len) }.to_vec();
     let mut linear = vec![0u8; linear_len];
     let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
     footprint.Offset = 0;
