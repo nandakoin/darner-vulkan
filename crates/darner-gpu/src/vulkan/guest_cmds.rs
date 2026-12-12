@@ -121,6 +121,12 @@ pub enum Record {
     SetViewports { viewports: Vec<(f32, f32, f32, f32)> },
     /// `RSSetScissors`: (x, y, width, height) per scissor, from the RECT.
     SetScissors { rects: Vec<(i32, i32, u32, u32)> },
+    /// `OMSetBlendFactor`: the factor values (null pointer records
+    /// zeros, D3D12's default). The consumer sets them as blend
+    /// constants when the pipeline uses CONSTANT_COLOR factors —
+    /// previously recorded as a bare `Other`, so the values were
+    /// lost and such pipelines blended against (0,0,0,0).
+    SetBlendFactor { factor: [f32; 4] },
     /// `ExecuteCommandLists` — the queue-level entry point, recorded when the
     /// queue submits lists. The global stream is drained at this point (or at
     /// Present for the clears-only step).
@@ -152,6 +158,7 @@ impl Record {
             Record::SetPrimitiveTopology { .. } => "SetPrimitiveTopology",
             Record::SetViewports { .. } => "SetViewports",
             Record::SetScissors { .. } => "SetScissors",
+            Record::SetBlendFactor { .. } => "SetBlendFactor",
             Record::SetDescriptorHeaps { .. } => "SetDescriptorHeaps",
             Record::SetRootTable { .. } => "SetRootTable",
             Record::SetRootConstants { .. } => "SetRootConstants",

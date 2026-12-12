@@ -2146,7 +2146,13 @@ mod state {
     }
     pub(super) extern "system" fn blend_factor(this: This, factor: *const [f32; 4]) {
         #[cfg(feature = "vulkan")]
-        crate::vulkan::record_cmd(this as usize, crate::vulkan::guest_cmds::Record::Other("SetBlendFactor"));
+        crate::vulkan::record_cmd(
+            this as usize,
+            crate::vulkan::guest_cmds::Record::SetBlendFactor {
+                // SAFETY: the title passes four floats or null.
+                factor: unsafe { factor.as_ref() }.copied().unwrap_or([0.0; 4]),
+            },
+        );
         with_state(this, |list, s| {
             // SAFETY: the title passes four floats or null.
             s.set_blend_factor(list, unsafe { factor.as_ref() })

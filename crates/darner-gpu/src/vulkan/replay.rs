@@ -121,6 +121,9 @@ pub struct ReplayState {
     pub topology: u32,
     pub viewports: Vec<(f32, f32, f32, f32)>,
     pub scissors: Vec<(i32, i32, u32, u32)>,
+    /// `OMSetBlendFactor` values (D3D12 default all-zero); applied
+    /// per draw as blend constants.
+    pub blend_factor: [f32; 4],
     /// The descriptor heap handles from the last `SetDescriptorHeaps`, in
     /// argument order. The loading draw (`edc1`) reads a buffer through a
     /// heap handle, so this is draw state, not decoration; the consumer
@@ -285,6 +288,7 @@ pub fn walk(frame: u64, stream: &[Record]) -> WalkReport {
             Record::SetPrimitiveTopology { topology } => state.topology = *topology,
             Record::SetViewports { viewports } => state.viewports = viewports.clone(),
             Record::SetScissors { rects } => state.scissors = rects.clone(),
+            Record::SetBlendFactor { factor } => state.blend_factor = *factor,
             Record::SetDescriptorHeaps { heaps } => state.heaps = heaps.clone(),
             Record::SetRootTable {
                 computer,
@@ -595,6 +599,7 @@ pub fn dump_record(r: &Record) -> String {
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
+        Record::SetBlendFactor { factor } => format!("SetBlendFactor {factor:?}"),
         Record::SetDescriptorHeaps { heaps } => format!(
             "SetDescriptorHeaps [{}]",
             heaps
@@ -1075,6 +1080,48 @@ fn guest_buffer(runtime: &Runtime, addr: u64, size: u32) -> Option<vk::Buffer> {
     // SAFETY: the mapping above is live.
     unsafe { device.unmap_memory(buf.memory) };
     Some(buf.buffer)
+}
+
+/// Vertex-position trace switch (`DARNER_VULKAN_TRACE_VB=1`): logs
+/// slot 0's first vertices from guest memory on the first draw of
+/// each execute — the VS-input sanity probe for the output-path
+/// bisect (positions zero vs sane separates VB/CBV data from
+/// fragment data).
+fn trace_vb_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        matches!(
+            std::env::var("DARNER_VULKAN_TRACE_VB").as_deref(),
+            Ok(v) if !v.is_empty() && v != "0"
+        )
+    })
+}
+
+fn trace_first_vertices(state: &ReplayState) {
+    let Some((addr, size, stride)) = state.vertex_buffers.first().and_then(|v| *v) else {
+        tracing::info!("vulkan: vb-trace slot0 none");
+        return;
+    };
+    if stride == 0 || size == 0 {
+        tracing::info!("vulkan: vb-trace slot0 addr={addr:#x} size={size} stride={stride} (empty)");
+        return;
+    }
+    let n = (size as usize).min(stride as usize * 3);
+    let ptr = crate::pieces::readable(addr, n as u64, crate::pieces::Reader::Map);
+    if ptr == 0 {
+        tracing::info!("vulkan: vb-trace slot0 addr={addr:#x} unreadable");
+        return;
+    }
+    // SAFETY: `readable` returned the host-readable copy for this range.
+    let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, n) };
+    let floats: Vec<f32> = bytes
+        .chunks_exact(4)
+        .take(12)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    tracing::info!(
+        "vulkan: vb-trace slot0 addr={addr:#x} size={size} stride={stride} first_floats={floats:?}"
+    );
 }
 
 /// Rect-expansion scratch: one grow-only host-visible buffer holding
@@ -2188,6 +2235,7 @@ pub fn execute(
             Record::SetPrimitiveTopology { topology } => state.topology = *topology,
             Record::SetViewports { viewports } => state.viewports = viewports.clone(),
             Record::SetScissors { rects } => state.scissors = rects.clone(),
+            Record::SetBlendFactor { factor } => state.blend_factor = *factor,
             Record::SetDescriptorHeaps { heaps } => state.heaps = heaps.clone(),
             // Root state carried like the walker's (B3): direct views and
             // tables are draw state for shadow writes in record_draw.
@@ -3100,6 +3148,12 @@ fn record_draw(
             }
             if let Some(buf) = rect_scratch {
                 super::record::bind_vertex_buffer(runtime, cmd, 0, buf, 0);
+            }
+            // Blend constants from OMSetBlendFactor state (dynamic
+            // state the factory declares; D3D12 default zeros).
+            super::record::set_blend_constants(runtime, cmd, state.blend_factor);
+            if trace_vb_on() && rep.drawn == 0 {
+                trace_first_vertices(state);
             }
             let draw_vertices = if rect_scratch.is_some() {
                 (vertices / 3).max(1) * 6
