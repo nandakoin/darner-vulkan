@@ -1124,6 +1124,38 @@ fn trace_first_vertices(state: &ReplayState) {
     );
 }
 
+/// First direct-root CBV's opening floats from guest memory (the
+/// VS transform suspect: sane VB positions × zero/wrong matrix =
+/// degenerate clip positions). Same env gate as the VB trace.
+fn trace_first_cbv(state: &ReplayState) {
+    let Some((_, slot, _, addr)) = state
+        .root_views
+        .iter()
+        .find(|(c, s, k, _)| !*c && *k == "CBV" && *s == 0)
+        .or_else(|| state.root_views.iter().find(|(c, _, k, _)| !*c && *k == "CBV"))
+    else {
+        tracing::info!("vulkan: cbv-trace no direct CBV bound");
+        return;
+    };
+    let size = crate::rootsize::bound(false, false, *slot, *addr).unwrap_or(64);
+    let n = (size as usize).min(64);
+    let ptr = crate::pieces::readable(*addr, n as u64, crate::pieces::Reader::Map);
+    if ptr == 0 {
+        tracing::info!("vulkan: cbv-trace addr={addr:#x} unreadable");
+        return;
+    }
+    // SAFETY: `readable` returned the host-readable copy for this range.
+    let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, n) };
+    let floats: Vec<f32> = bytes
+        .chunks_exact(4)
+        .take(16)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    tracing::info!(
+        "vulkan: cbv-trace slot={slot} addr={addr:#x} size={size} first_floats={floats:?}"
+    );
+}
+
 /// Rect-expansion scratch: one grow-only host-visible buffer holding
 /// the latest expanded rects (previous contents leaked process-wide
 /// on growth — destroying one a prior submit may still read is UB,
@@ -3154,6 +3186,7 @@ fn record_draw(
             super::record::set_blend_constants(runtime, cmd, state.blend_factor);
             if trace_vb_on() && rep.drawn == 0 {
                 trace_first_vertices(state);
+                trace_first_cbv(state);
             }
             let draw_vertices = if rect_scratch.is_some() {
                 (vertices / 3).max(1) * 6
