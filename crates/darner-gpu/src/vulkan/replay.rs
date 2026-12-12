@@ -2852,6 +2852,32 @@ fn record_draw(
                                 } else {
                                     (byte_off / 32) as u32
                                 };
+                                if trace_vb_on()
+                                    && let Some((caddr, clen)) = view_buffer_range(&view)
+                                {
+                                    let cn = (clen as usize).min(64);
+                                    let cptr = crate::pieces::readable(
+                                        caddr,
+                                        cn as u64,
+                                        crate::pieces::Reader::Map,
+                                    );
+                                    if cptr != 0 {
+                                        // SAFETY: readable-range copy from guest memory.
+                                        let cbytes = unsafe {
+                                            std::slice::from_raw_parts(cptr as *const u8, cn)
+                                        };
+                                        let cfloats: Vec<f32> = cbytes
+                                            .chunks_exact(4)
+                                            .take(16)
+                                            .map(|c| {
+                                                f32::from_le_bytes(c.try_into().unwrap())
+                                            })
+                                            .collect();
+                                        tracing::info!(
+                                            "vulkan: cbv-trace list guest_slot={guest_slot} addr={caddr:#x} len={clen} first_floats={cfloats:?}"
+                                        );
+                                    }
+                                }
                                 // Emit decision: direct guest slot when
                                 // the prefix fills wrote it (low slots),
                                 // else a dense host remap (guest slots
