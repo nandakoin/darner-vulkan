@@ -50,7 +50,7 @@
 //! well as back (`OpPhi` names a value in a block not yet written, and a type
 //! names a type declared later). The bound in the header is the next free id.
 
-use crate::emit::bitcode::{Bin, Cast, Const, Op, Term, Ty, TypeDef, V};
+use crate::emit::bitcode::{Bin, Cast, Const, Op, Rmw, Term, Ty, TypeDef, V};
 use super::structure::{Flow, Node, Refusal};
 
 // ---- SPIR-V words --------------------------------------------------------
@@ -288,6 +288,9 @@ pub const IMAGE_SAMPLE_IMPLICIT_LOD: u32 = 98;
     pub const ATOMIC_EXCHANGE: u32 = 229;
     pub const ATOMIC_COMPARE_EXCHANGE: u32 = 230;
     pub const ATOMIC_I_ADD: u32 = 234;
+    /// `OpAtomicISub` (spirv.core.grammar.json `opcode` 235): the signed
+    /// subtract form of an `atomicrmw sub`, from `ds_sub_u32`.
+    pub const ATOMIC_I_SUB: u32 = 235;
     pub const ATOMIC_S_MIN: u32 = 236;
     pub const ATOMIC_U_MIN: u32 = 237;
     pub const ATOMIC_S_MAX: u32 = 238;
@@ -1471,6 +1474,19 @@ pub(crate) fn write(
     let mut f64_result = false;
     // A 64-bit atomic needs `Int64Atomics` and an i64 storage-buffer pointer.
     let mut i64_atomic = false;
+    // An LDS atomic (the lowering's group-shared `ds_*` ops, lowered to
+    // `Op::AtomicRmw`/`Op::CmpXchg` on a Workgroup pointer) needs the i32
+    // scaffolding (the scope/semantics constants) a resource shader gets, but
+    // an LDS-only compute shader has no descriptor bindings to trip that gate.
+    // Scanned here so the scaffolding block runs for either. No capability
+    // comes with it: `AtomicStorage` (21) is an OpenCL-legacy capability the
+    // Vulkan environments do not allow (spirv-tools `validate_capability.cpp`
+    // lists it in neither the guaranteed nor the optional set for any Vulkan
+    // version), and spirv-tools intentionally does not require it for an
+    // atomic on Workgroup/StorageBuffer memory
+    // (`validate_memory_semantics.cpp`, citing glslang#1618) -- the same as
+    // the buffer-atomic path, which declares none either.
+    let mut lds_atomic = false;
     // `legacyF16ToF32` widens the low half of an i32 (an f16) to f32. Done by
     // bit manipulation, not `OpFConvert`, so no `Float16` capability and no
     // `shaderFloat16` device feature are needed; the constant pool it needs is
@@ -1520,6 +1536,9 @@ pub(crate) fn write(
             if name.starts_with("isHelperLane") && matches!(stage, Stage::Fragment) {
                 want_helper = true;
             }
+        }
+        if matches!(inst.op, Op::AtomicRmw(..) | Op::CmpXchg(..)) {
+            lds_atomic = true;
         }
     }
 
@@ -2297,11 +2316,16 @@ pub(crate) fn write(
         }
     }
     // A shader that samples through the heap needs the same i32 scaffolding a
-    // resource shader does, so the block below runs for either.
+    // resource shader does, so the block below runs for either. An LDS-atomic
+    // shader needs it too: the scope/semantics constants an `OpAtomic*` on
+    // group-shared memory carries are made here, and a compute shader with
+    // only shared memory and atomics has no descriptor bindings to trip the
+    // first condition.
     if !bindings.variables.is_empty()
         || !image_dims.is_empty()
         || !store_dims.is_empty()
         || has_buffer_heap
+        || lds_atomic
     {
         // The `i32` type: `module.types` almost always has one, but a shader
         // that touches no integer could not, so it is made if missing.
@@ -3994,8 +4018,29 @@ fn emit_op(
         Op::Store(p, v) => {
             w.inst(op::STORE, &[operand(*p), operand(*v)]);
         }
-        Op::AtomicRmw(_, _, _) => {
-            return Err(Unwritable::Unsupported("atomic read-modify-write"));
+        // An LDS atomic (the lowering's group-shared `ds_*` ops, and the
+        // console wave-counter emulation): the pointer is a `Workgroup`
+        // i32, the scope is `Scope::Workgroup` (2) -- the same constant a
+        // group barrier carries -- and the semantics `Relaxed` (0), as for
+        // a buffer atomic. The result is the value before the operation,
+        // which is what a `ds_*` op returns. The opcode table is the
+        // `Rmw` variant the lowering picked (`ds_add_u32` -> Add, etc.).
+        Op::AtomicRmw(rmw, ptr, value) => {
+            let scope = res.barrier_scope.ok_or(Unwritable::Intrinsic)?;
+            let sem = res.atomic_relaxed.ok_or(Unwritable::Intrinsic)?;
+            let opcode = match rmw {
+                Rmw::Xchg => op::ATOMIC_EXCHANGE,
+                Rmw::Add => op::ATOMIC_I_ADD,
+                Rmw::Sub => op::ATOMIC_I_SUB,
+                Rmw::And => op::ATOMIC_AND,
+                Rmw::Or => op::ATOMIC_I_OR,
+                Rmw::Xor => op::ATOMIC_XOR,
+                Rmw::Max => op::ATOMIC_S_MAX,
+                Rmw::Min => op::ATOMIC_S_MIN,
+                Rmw::UMax => op::ATOMIC_U_MAX,
+                Rmw::UMin => op::ATOMIC_U_MIN,
+            };
+            w.result(opcode, ty, id, &[operand(*ptr), scope, sem, operand(*value)]);
         }
         Op::CmpXchg(_, _, _) => {
             return Err(Unwritable::Unsupported("compare-and-exchange"));
@@ -7234,6 +7279,25 @@ mod tests {
         match validator.validate(&words, None) {
             Ok(()) => println!("spirv-val: the atomic module is valid"),
             Err(e) => panic!("spirv-val rejected the atomic module: {e}"),
+        }
+    }
+
+    /// The LDS-atomic module is valid SPIR-V: an `OpAtomicIAdd` at
+    /// `Scope::Workgroup` with `Relaxed` semantics on a `Workgroup`-class
+    /// pointer. No capability is declared: `AtomicStorage` is not allowed by
+    /// any Vulkan environment, and spirv-tools does not require it here.
+    #[test]
+    fn the_lds_atomic_module_is_valid_spirv() {
+        let bytes = super::super::lds_atomic_add_compute([1, 1, 1]);
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let validator = spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_3));
+        use spirv_tools::val::Validator;
+        match validator.validate(&words, None) {
+            Ok(()) => println!("spirv-val: the LDS-atomic module is valid"),
+            Err(e) => panic!("spirv-val rejected the LDS-atomic module: {e}"),
         }
     }
 

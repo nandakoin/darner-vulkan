@@ -862,6 +862,50 @@ pub fn atomic_compare_exchange_compute(threads: [u32; 3]) -> Vec<u8> {
         .expect("an atomic compare-exchange compute shader always writes")
 }
 
+/// A compute module that atomically adds a constant to the group-shared
+/// dword 0: `lds[0] += 7`.
+///
+/// This proves the LDS-atomic path: the lowering's `ds_add_u32` lowers to
+/// `OpAtomicIAdd` at `Scope::Workgroup` with `Relaxed` semantics, on a
+/// `Workgroup`-class pointer. No capability is declared: `AtomicStorage`
+/// (21) is an OpenCL-legacy capability the Vulkan environments reject, and
+/// spirv-tools intentionally does not require it for a Workgroup/StorageBuffer
+/// atomic (glslang#1618) — the buffer-atomic path declares none either. One
+/// thread dispatches, so the readback is the seed plus the constant — no
+/// race.
+pub fn lds_atomic_add_compute(threads: [u32; 3]) -> Vec<u8> {
+    use crate::emit::bitcode::{Module, Rmw, Term};
+    use crate::emit::spirv::writer::{write, Stage};
+    use crate::ir::{Block, Exit, Program};
+
+    let mut s = crate::emit::shader::Shader::new(false);
+    s.lds_dwords = 4;
+    let lds = s.lds();
+    let b = s.entry;
+    let zero = s.m.i32(0);
+    let ptr = s.m.element(b, lds, zero);
+    let seven = s.m.i32(7);
+    let _old = s.m.atomic(b, Rmw::Add, ptr, seven);
+    s.m.terminate(b, Term::Ret);
+
+    let m: Module = s.m;
+    let program = Program {
+        wave64: false,
+        vgprs: 4,
+        blocks: vec![Block {
+            offset: 0,
+            preds: Vec::new(),
+            phis: Vec::new(),
+            insts: Vec::new(),
+            exit: Exit::End,
+        }],
+        inputs: Vec::new(),
+    };
+    let flow = structure::structure(&program);
+    write(&m.view(), &flow, Stage::Compute { threads }, &[], &[], 0)
+        .expect("an LDS-atomic compute shader always writes")
+}
+
 /// A compute module that asks a 2D texture for its dimensions and writes the
 /// width to a root UAV: `u0[0] = GetDimensions(heap[0], 0).x`.
 ///
