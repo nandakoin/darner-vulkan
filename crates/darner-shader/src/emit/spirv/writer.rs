@@ -126,6 +126,10 @@ mod op {
     /// `OpImageSampleExplicitLod`: a sample at an explicit level. A compute
     /// stage has no derivatives, so it must use this with `Lod 0`.
     pub const IMAGE_SAMPLE_EXPLICIT_LOD: u32 = 88;
+/// `OpImageSampleImplicitLod` (95 is `OpImageFetch`; 98 per the SPIR-V
+/// grammar, assembler-derived): a sample at the computed level plus a
+/// `Bias` image operand (0x1). Used by `sampleBias` in a fragment stage.
+pub const IMAGE_SAMPLE_IMPLICIT_LOD: u32 = 98;
     /// `OpImageSampleDrefExplicitLod`: a depth comparison at an explicit level.
     pub const IMAGE_SAMPLE_DREF_EXPLICIT_LOD: u32 = 90;
     /// `OpImageGather`: four texels gathered around a coordinate.
@@ -4480,7 +4484,7 @@ fn emit_intrinsic(
         // The handle is a heap index resolved to an access chain into the
         // bare-image heap array for its dimension. The texel is unpacked into
         // the `ResRet` struct (four floats and a zero status).
-        "sample.f32" | "sampleLevel.f32" | "sampleGrad.f32" => {
+        "sample.f32" | "sampleLevel.f32" | "sampleGrad.f32" | "sampleBias.f32" => {
             let h = ops.first().copied().ok_or(Unwritable::Intrinsic)?;
             // The coordinate arity follows this handle's dimension, not a
             // shader-global one: a shader may sample several dimensions.
@@ -4550,6 +4554,22 @@ fn emit_intrinsic(
                     // the first operand after the coordinate.
                     let lod = ops.get(extra).copied().ok_or(Unwritable::Intrinsic)?;
                     w.result(op::IMAGE_SAMPLE_EXPLICIT_LOD, v4, texel, &[si, coord, 2, operand(lod)]);
+                }
+                "sampleBias.f32" => {
+                    // sampleBias(h, sh, coords…, os…, bias, clamp): the
+                    // lowering puts `[bias, clamp]` after the offset words
+                    // (extra slot, same as sampleLevel's level). SPIR-V
+                    // `OpImageSampleImplicitLod` takes a `Bias` image
+                    // operand (0x1); implicit derivatives exist only in
+                    // fragment, and the lowering emits this name only for a
+                    // pixel program.
+                    if !res.is_fragment {
+                        return Err(Unwritable::Unsupported(
+                            "sampleBias outside a fragment shader",
+                        ));
+                    }
+                    let bias = ops.get(extra).copied().ok_or(Unwritable::Intrinsic)?;
+                    w.result(op::IMAGE_SAMPLE_IMPLICIT_LOD, v4, texel, &[si, coord, 1, operand(bias)]);
                 }
                 _ => {
                     // sampleGrad(h, sh, coords…, os…, dx…, dy…, clamp): the
