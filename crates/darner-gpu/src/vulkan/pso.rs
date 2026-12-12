@@ -369,7 +369,16 @@ fn make(
     let vs_t = stage_translated(runtime, vs_hash, "vertex")?;
     let ps_t = stage_translated(runtime, ps_hash, "pixel")?;
     let vs_words = stage_words(&vs_t, "vertex", vs_hash)?;
-    let ps_words = stage_words(&ps_t, "pixel", ps_hash)?;
+    // Debug ladder (Claude MSG-0650 item 5): DARNER_VULKAN_PS_SOLID=1
+    // substitutes the solid-pair fragment shader (no inputs, constant
+    // colour out) for the guest pixel shader. Guest VS, state and
+    // descriptors stay; if the picture appears, geometry/state are
+    // fine and guest PS data (textures/CBV) is the zero source.
+    let ps_words = if ps_solid_on() {
+        super::solid_pair::SOLID_FRAG.to_vec()
+    } else {
+        stage_words(&ps_t, "pixel", ps_hash)?
+    };
     for (words, stage) in [(&vs_words, "vertex"), (&ps_words, "pixel")] {
         if let Some(cap) = unbacked_capability(runtime, words) {
             return Err(PsoRefusal::ShaderRefused {
@@ -381,7 +390,12 @@ fn make(
         }
     }
     let vs_meta = darner_shader::emit::spirv::shader_meta(&vs_t.host.spirv);
-    let ps_meta = darner_shader::emit::spirv::shader_meta(&ps_t.host.spirv);
+    let ps_meta = if ps_solid_on() {
+        let bytes: Vec<u8> = ps_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        darner_shader::emit::spirv::shader_meta(&bytes)
+    } else {
+        darner_shader::emit::spirv::shader_meta(&ps_t.host.spirv)
+    };
 
     // ---- fixed-function v1 rules (refuse named, never guess) ----
     // Blend is mapped (not refused): refusing it blocks every purple
@@ -747,6 +761,16 @@ fn make(
         structures,
     });
     Ok(out)
+}
+
+fn ps_solid_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        matches!(
+            std::env::var("DARNER_VULKAN_PS_SOLID").as_deref(),
+            Ok(v) if !v.is_empty() && v != "0"
+        )
+    })
 }
 
 fn no_blend_forced() -> bool {

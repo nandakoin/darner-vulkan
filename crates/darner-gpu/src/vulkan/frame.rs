@@ -707,14 +707,12 @@ impl Driver {
             if total.first_draw_pipeline.is_none() {
                 total.first_draw_pipeline = rep.first_draw_pipeline.clone();
             }
-            let empty = rep.drawn == 0
-                && rep.refused == 0
-                && rep.solid_replaced == 0
-                && rep.not_recorded == 0;
             seg += 1;
-            if empty && seg > 1 {
-                break;
-            }
+            // No early break on an empty segment: a blocked draw
+            // (draw_block_reason) also reports an empty segment, and
+            // suppressed counts out-of-window draws either way. The
+            // 64-segment cap bounds the debug path; trailing
+            // identical segments log changed=0% harmlessly.
             // Centre copy to this segment's staging slice.
             let to_transfer = vk::ImageMemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
