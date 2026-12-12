@@ -298,6 +298,14 @@ pub(crate) fn end_rendering(runtime: &Runtime, cmd: vk::CommandBuffer) {
 
 /// Sets the viewport (`RSSetViewports`). The pipeline declared it dynamic, so
 /// this must be issued before a draw.
+///
+/// Y-flip lives HERE, exactly once (porting guide §5): callers pass
+/// D3D-style (x, y, w, h) with y down from the top-left, and we emit
+/// a negative-height viewport (y + h, -h; core since Vulkan 1.1) so
+/// framebuffer space matches D3D's y-up NDC. With the flip here,
+/// the factory's front-face mapping stays verbatim — the a077ec8
+/// front-face flip (positive viewport) made geometry visible but
+/// upside-down; this replaces it.
 pub(crate) fn set_viewport(
     runtime: &Runtime,
     cmd: vk::CommandBuffer,
@@ -310,9 +318,9 @@ pub(crate) fn set_viewport(
 ) {
     let viewport = [vk::Viewport {
         x,
-        y,
+        y: y + height,
         width,
-        height,
+        height: -height,
         min_depth,
         max_depth,
     }];

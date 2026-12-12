@@ -654,26 +654,16 @@ fn make(
             } else {
                 return Err(PsoRefusal::CullUnsupported(d.cull_mode));
             };
+            // Verbatim mapping: the Y flip lives in the viewport
+            // (record::set_viewport negative height, porting guide
+            // §5 exactly-once), so framebuffer winding matches
+            // D3D12 NDC and front_ccw maps directly. (a077ec8 flipped
+            // front-face under positive viewports instead — visible
+            // but upside-down; superseded.)
             let front = if d.front_ccw {
                 vk::FrontFace::COUNTER_CLOCKWISE
             } else {
                 vk::FrontFace::CLOCKWISE
-            };
-            // Y-flip: D3D12 NDC is y-up; our viewports are
-            // positive-height (y-down in framebuffer space), so a
-            // D3D12 front face arrives with the opposite winding in
-            // Vulkan. Mapping front_ccw verbatim makes BACK culling
-            // cull every front-facing triangle (all-zero frames with
-            // clean validation; the solid pair is cull-none and was
-            // immune). Flip by default; DARNER_VULKAN_NO_FRONT_FLIP=1
-            // restores the verbatim mapping for the A/B run.
-            let front = if no_front_flip() {
-                front
-            } else {
-                match front {
-                    vk::FrontFace::COUNTER_CLOCKWISE => vk::FrontFace::CLOCKWISE,
-                    _ => vk::FrontFace::COUNTER_CLOCKWISE,
-                }
             };
             (cull, front)
         }
@@ -777,16 +767,6 @@ fn make(
         structures,
     });
     Ok(out)
-}
-
-fn no_front_flip() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        matches!(
-            std::env::var("DARNER_VULKAN_NO_FRONT_FLIP").as_deref(),
-            Ok(v) if !v.is_empty() && v != "0"
-        )
-    })
 }
 
 fn ps_solid_on() -> bool {
