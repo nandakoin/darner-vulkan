@@ -388,8 +388,13 @@ fn make(
     // draw (census: blend-enabled), which is worse than a bounded
     // enum mapping with named refusal on unmapped values. Logic-op
     // still refuses (no Info field for it).
+    // Debug control (Claude MSG-0650 ladder): DARNER_VULKAN_NO_BLEND=1
+    // forces blend off on guest pipelines. Null-texture fragments
+    // (alpha 0) under SRC_ALPHA blending over an alpha-0 clear stay
+    // invisible; with blend off their RGB (if any) would show. One
+    // run with it on separates erase-by-blend from zero-output.
     let blend = match desc {
-        Some(d) if d.blend_enable => Some(map_blend(d)?),
+        Some(d) if d.blend_enable && !no_blend_forced() => Some(map_blend(d)?),
         _ => None,
     };
     if let Some(d) = desc {
@@ -742,6 +747,16 @@ fn make(
         structures,
     });
     Ok(out)
+}
+
+fn no_blend_forced() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        matches!(
+            std::env::var("DARNER_VULKAN_NO_BLEND").as_deref(),
+            Ok(v) if !v.is_empty() && v != "0"
+        )
+    })
 }
 
 /// Attachment-0 blend state from the recorded descriptor, mapped
