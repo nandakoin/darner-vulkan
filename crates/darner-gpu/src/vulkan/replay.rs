@@ -2763,9 +2763,9 @@ fn record_draw(
             // set-1 binding 1276 (t252 SLOT_TABLES) — per-range
             // descriptor writes to 1026+ do not exist in the SPIR-V.
             // Contents: guest table descriptor k (byte b) -> host view
-            // slot index in list dword b/32. CBV ranges in structures
-            // mode need in-heap offset encoding (stage 3): skipped +
-            // counted unwritten. Sampler/texture ranges likewise.
+            // slot index in list dword b/32. Structures-mode CBV
+            // ranges take the plain-slot encoding too (decoder
+            // accepts both; targeted ensures below land them).
             let mut list_bases: std::collections::HashMap<u8, u32> =
                 std::collections::HashMap::new();
             // Only populated when the push/list dump instrument is on.
@@ -2811,11 +2811,14 @@ fn record_draw(
                     for (idx, tb) in ranges.iter().enumerate() {
                         let count = range_count(ranges, idx);
                         declared_total += count;
-                        if structures
-                            && tb.kind == darner_shader::native::ResourceType::Cbv
-                        {
-                            continue;
-                        }
+                        // Structures-mode CBV ranges used to skip here
+                        // ("need in-heap offset encoding, stage 3"):
+                        // their constants read as zeros, collapsing
+                        // VS transforms. The decoder accepts BOTH
+                        // encodings (top bit = in-heap offset, clear =
+                        // plain slot at byte 0 — lower.rs in_heap), so
+                        // the targeted plain-slot ensure below is a
+                        // valid encoding for them too. No skip.
                         let Some(handle) = bound else {
                             list_stats.0 += 1;
                             continue;
