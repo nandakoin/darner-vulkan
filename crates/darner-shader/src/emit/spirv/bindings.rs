@@ -82,7 +82,11 @@ impl Bindings {
         view: &crate::emit::bitcode::View<'_>,
     ) -> Vec<(usize, Handle)> {
         let mut found = Vec::new();
+        let live = super::intrinsics::live_insts(view);
         for (i, inst) in view.insts.iter().enumerate() {
+            if !live[i] {
+                continue;
+            }
             let Op::Call(f, args) = &inst.op else {
                 continue;
             };

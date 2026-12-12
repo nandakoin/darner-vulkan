@@ -143,6 +143,27 @@ pub(crate) fn is_intrinsic(view: &crate::emit::bitcode::View<'_>, op: &Op) -> bo
     matches!(op, Op::Call(f, _) if call_name(view, *f).starts_with("dx.op."))
 }
 
+/// The instruction indices that are live: present in some block's phis or body.
+///
+/// `optimise`'s `merge` removes replaced instructions from block bodies but
+/// leaves them in `insts`, and `drop_unused_functions` then compacts the func
+/// table remapping only live calls — so an orphaned instruction's callee
+/// index can alias an unrelated intrinsic (observed: a dead `unary.i32`
+/// aliasing `createHandleFromBinding`, refusing 71 compute containers by
+/// name). Every name-matching scan in this module and the writer must
+/// therefore skip non-live instructions. Index `i` is live iff `live[i]`.
+pub(crate) fn live_insts(view: &crate::emit::bitcode::View<'_>) -> Vec<bool> {
+    let mut live = vec![false; view.insts.len()];
+    for block in view.blocks {
+        for &i in block.phis.iter().chain(block.body.iter()) {
+            if let Some(slot) = live.get_mut(i as usize) {
+                *slot = true;
+            }
+        }
+    }
+    live
+}
+
 /// Whether the module makes any depth-comparison sample (`sampleCmp` /
 /// `sampleCmpLevelZero`). A compare sample needs the heap's `OpTypeImage` to be
 /// a **depth** image (`depth = 1`), because `OpImageSampleDref*` only accepts a
@@ -150,13 +171,18 @@ pub(crate) fn is_intrinsic(view: &crate::emit::bitcode::View<'_>, op: &Op) -> bo
 /// compares through the heap declares it depth. Returns `false` when no compare
 /// sample is present, so an ordinary `sample` keeps a colour image.
 pub(crate) fn samples_depth(view: &crate::emit::bitcode::View<'_>) -> bool {
-    view.insts.iter().any(|inst| match &inst.op {
-        Op::Call(f, _) => {
-            let name = short_name(call_name(view, *f));
-            name.starts_with("sampleCmp")
-        }
-        _ => false,
-    })
+    let live = live_insts(view);
+    live.iter()
+        .zip(view.insts.iter())
+        .any(|(&live, inst)| {
+            live && match &inst.op {
+                Op::Call(f, _) => {
+                    let name = short_name(call_name(view, *f));
+                    name.starts_with("sampleCmp")
+                }
+                _ => false,
+            }
+        })
 }
 
 /// The DXIL `ResourceKind` of a sampler (`props0 & 0x1F`). It is not an image
@@ -239,7 +265,11 @@ pub(crate) fn heap_kinds(
     view: &crate::emit::bitcode::View<'_>,
 ) -> std::collections::BTreeMap<u32, u32> {
     let mut kinds = std::collections::BTreeMap::new();
-    for inst in view.insts.iter() {
+    let live = live_insts(view);
+    for (i, inst) in view.insts.iter().enumerate() {
+        if !live[i] {
+            continue;
+        }
         let Op::Call(f, args) = &inst.op else { continue };
         if short_name(call_name(view, *f)) != "annotateHandle" {
             continue;
@@ -298,7 +328,11 @@ pub(crate) fn texture_uav_slots(
     view: &crate::emit::bitcode::View<'_>,
 ) -> std::collections::BTreeSet<u32> {
     let mut slots = std::collections::BTreeSet::new();
-    for inst in view.insts.iter() {
+    let live = live_insts(view);
+    for (i, inst) in view.insts.iter().enumerate() {
+        if !live[i] {
+            continue;
+        }
         let Op::Call(f, args) = &inst.op else { continue };
         if !short_name(call_name(view, *f)).starts_with("textureStore") {
             continue;
@@ -356,7 +390,11 @@ pub(crate) fn heap_store_kinds(
 ) -> std::collections::BTreeMap<u32, u32> {
     let kinds = heap_kinds(view);
     let mut stores: std::collections::BTreeMap<u32, u32> = std::collections::BTreeMap::new();
-    for inst in view.insts.iter() {
+    let live = live_insts(view);
+    for (i, inst) in view.insts.iter().enumerate() {
+        if !live[i] {
+            continue;
+        }
         let Op::Call(f, args) = &inst.op else { continue };
         if !short_name(call_name(view, *f)).starts_with("textureStore") {
             continue;

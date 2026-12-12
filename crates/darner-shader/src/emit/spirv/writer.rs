@@ -899,7 +899,11 @@ pub(crate) fn write(
         // handle reaches the variable. Without this the annotated handle would
         // keep its own (undefined) id and the access chain would name garbage —
         // the driver crashed on exactly that.
+        let live = super::intrinsics::live_insts(module);
         for (i, inst) in module.insts.iter().enumerate() {
+            if !live[i] {
+                continue;
+            }
             let Op::Call(f, args) = &inst.op else { continue };
             let name = super::intrinsics::call_name(module, *f);
             if name != "dx.op.annotateHandle" {
@@ -1470,7 +1474,11 @@ pub(crate) fn write(
     // `getDimensions` lowers to `OpImageQuerySizeLod`/`OpImageQueryLevels`,
     // which need the `ImageQuery` capability (50, assembler-derived).
     let mut want_image_query = false;
-    for inst in module.insts {
+    let live = super::intrinsics::live_insts(module);
+    for (i, inst) in module.insts.iter().enumerate() {
+        if !live[i] {
+            continue;
+        }
         if let crate::emit::bitcode::Op::Call(f, _) = &inst.op {
             let name = super::intrinsics::short_name(super::intrinsics::call_name(module, *f));
             if name.starts_with("waveGetLaneIndex") {
@@ -1552,7 +1560,10 @@ pub(crate) fn write(
             _ => None,
         }
     };
-    for inst in module.insts {
+    for (i, inst) in module.insts.iter().enumerate() {
+        if !live[i] {
+            continue;
+        }
         if let crate::emit::bitcode::Op::Call(f, args) = &inst.op {
             let name = super::intrinsics::short_name(super::intrinsics::call_name(module, *f));
             if name.starts_with("loadInput") {
@@ -1625,8 +1636,9 @@ pub(crate) fn write(
     // `unary.f32` lowers to `GLSL.std.450` extended instructions (SPIR-V has no
     // core `OpFAbs`/`OpSqrt`/…). The import's id is allocated here, before the
     // module is written, because `OpExtInstImport` precedes the entry point.
-    let want_glsl = module.insts.iter().any(|inst| {
-        if let crate::emit::bitcode::Op::Call(f, _) = &inst.op {
+    let want_glsl = module.insts.iter().enumerate().any(|(i, inst)| {
+        live[i]
+            && if let crate::emit::bitcode::Op::Call(f, _) = &inst.op {
             let name = super::intrinsics::short_name(super::intrinsics::call_name(module, *f));
             name.starts_with("unary.f32") || name.starts_with("unaryBits.i32")
         } else {
@@ -1637,8 +1649,9 @@ pub(crate) fn write(
     // DXIL `Saturate` (`unary.f32` opcode 7) needs scalar f32 0.0/1.0 bounds
     // for GLSL.std.450 `FClamp`. Declared in the type section below, only when
     // such an op is present (the image-heap zero is a separate declaration).
-    let want_saturate = module.insts.iter().any(|inst| {
-        if let crate::emit::bitcode::Op::Call(f, args) = &inst.op {
+    let want_saturate = module.insts.iter().enumerate().any(|(i, inst)| {
+        live[i]
+            && if let crate::emit::bitcode::Op::Call(f, args) = &inst.op {
             let name = super::intrinsics::short_name(super::intrinsics::call_name(module, *f));
             name.starts_with("unary.f32")
                 && args.first().and_then(|a| super::intrinsics::const_int(module, *a)) == Some(7)
@@ -1717,7 +1730,10 @@ pub(crate) fn write(
     // A `waveActiveBallot` result is a `uvec4`; the others are scalars, so the
     // vector type is declared only when the ballot is used.
     let mut ballot_result = false;
-    for inst in module.insts {
+    for (i, inst) in module.insts.iter().enumerate() {
+        if !live[i] {
+            continue;
+        }
         if let crate::emit::bitcode::Op::Call(f, _) = &inst.op {
             let name = super::intrinsics::short_name(super::intrinsics::call_name(module, *f));
             if name.starts_with("waveAnyTrue") || name.starts_with("waveAllTrue") {
