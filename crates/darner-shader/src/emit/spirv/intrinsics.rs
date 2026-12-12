@@ -206,6 +206,13 @@ pub(crate) const KIND_SAMPLER: u32 = 14;
 #[allow(dead_code)]
 pub(crate) const KIND_TYPED_BUFFER: u32 = 10;
 
+/// The DXIL `ResourceKind` of a **cbuffer** (`container.rs`: 13 cbuffer,
+/// 14 sampler). A cbuffer reached through the descriptor heap
+/// (`createHandleFromHeap` annotated kind 13) resolves to the buffer heap
+/// exactly like a raw buffer: `cbufferLoadLegacy` indexes `[block, 0,
+/// dword]` in the `StorageBuffer` class (see the arm in `writer.rs`).
+pub(crate) const KIND_CBUFFER: u32 = 13;
+
 /// The DXIL `ResourceKind` of a raw buffer (`Buffer` / `RWByteAddressBuffer`),
 /// which really is a `StorageBuffer` read with `OpLoad`, so treating it as one
 /// is correct rather than a shortcut. Named so the difference from

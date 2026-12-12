@@ -830,6 +830,7 @@ pub(crate) fn write(
     let has_buffer_heap = heap_kinds.values().any(|&kind| {
         kind == super::intrinsics::KIND_TYPED_BUFFER
             || kind == super::intrinsics::KIND_RAW_BUFFER
+            || kind == super::intrinsics::KIND_CBUFFER
     });
     // ---- pass 2b: the resource variables the handles name -----------------
     //
@@ -4235,7 +4236,8 @@ fn emit_intrinsic(
                 // (see `bufferLoad`), so this is consistent, not a new gap.
                 // To-do 8.3a tracks the typed-image form.
                 None if kind == Some(super::intrinsics::KIND_TYPED_BUFFER)
-                    || kind == Some(super::intrinsics::KIND_RAW_BUFFER) =>
+                    || kind == Some(super::intrinsics::KIND_RAW_BUFFER)
+                    || kind == Some(super::intrinsics::KIND_CBUFFER) =>
                 {
                     let index = ops.first().copied().ok_or(Unwritable::Intrinsic)?;
                     let var = res.buffer_heap_var.ok_or(Unwritable::Intrinsic)?;
@@ -4453,9 +4455,24 @@ fn emit_intrinsic(
         "cbufferLoadLegacy.i32" => {
             let h = ops.first().copied().ok_or(Unwritable::Intrinsic)?;
             let row = ops.get(1).copied().ok_or(Unwritable::Intrinsic)?;
-            let (ptr_ty, class) = res
-                .const_ptr_for(operand(h))
-                .ok_or(Unwritable::Intrinsic)?;
+            // A heap cbuffer handle (kind 13) is not in `const_vars` (root
+            // CBV / push only): it reads dwords through the buffer heap's
+            // `StorageBuffer` pointer, the same shape a heap raw buffer's
+            // `[block, 0, dword]` chain uses.
+            let (ptr_ty, class) = match res.const_ptr_for(operand(h)) {
+                Some(v) => v,
+                None => match res
+                    .heap_kind_of
+                    .iter()
+                    .find(|(id, _)| *id == operand(h))
+                    .map(|&(_, k)| k)
+                {
+                    Some(super::intrinsics::KIND_CBUFFER) => {
+                        (res.storage_i32_ptr.ok_or(Unwritable::Intrinsic)?, SC_STORAGE_BUFFER)
+                    }
+                    _ => return Err(Unwritable::Intrinsic),
+                },
+            };
             let four = res.four.ok_or(Unwritable::Intrinsic)?;
             let zero = res.zero.ok_or(Unwritable::Intrinsic)?;
             // The row index is a dword index: `row * 4`.
