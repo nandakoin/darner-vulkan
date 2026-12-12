@@ -576,6 +576,314 @@ impl Driver {
         }
     }
 
+    /// Segmented debug present switch (`DARNER_VULKAN_DRAW_READBACK=1`).
+    pub(crate) fn segmented_on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            matches!(
+                std::env::var("DARNER_VULKAN_DRAW_READBACK").as_deref(),
+                Ok(v) if !v.is_empty() && v != "0"
+            )
+        })
+    }
+
+    /// Per-draw readback segmentation (Claude MSG-0650 item 4):
+    /// replay one draw per rendering segment into the acquired
+    /// image, copying the centre 64x64 region to staging after
+    /// each segment in the same submit, then log centre pixel +
+    /// changed-vs-previous per segment after the fence. Names the
+    /// first draw that changes the picture (or proves none do).
+    /// Debug only; segment cap 64.
+    pub(crate) fn present_segmented<F>(
+        &mut self,
+        runtime: &Runtime,
+        clear: Clear,
+        mut record: F,
+    ) -> Option<super::replay::ExecReport>
+    where
+        F: FnMut(
+            &Runtime,
+            vk::CommandBuffer,
+            vk::Extent2D,
+            Option<(u32, u32)>,
+        ) -> super::replay::ExecReport,
+    {
+        let (Some(present), Some(frame), Some(pool)) =
+            (self.present.as_mut(), self.frame.as_mut(), self.pool.as_mut())
+        else {
+            return None;
+        };
+        if present.extent.width == 0 || present.extent.height == 0 {
+            return None;
+        }
+        if !frame.wait_slot_fence(runtime) {
+            return None;
+        }
+        let index = match frame.acquire(runtime, present) {
+            Ok(index) => index,
+            Err(_) => return None,
+        };
+        let image = present.image(index);
+        let view = present.view(index);
+        let extent = present.extent;
+        let device = runtime.device();
+        let seg_w = extent.width.min(64);
+        let seg_h = extent.height.min(64);
+        let seg_bytes = u64::from(seg_w) * u64::from(seg_h) * 4;
+        let (staging_buf, staging_mem) = Self::readback_staging(runtime, seg_bytes * 64)?;
+        let cmd = pool.begin(runtime)?;
+        let range = vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+        // UNDEFINED -> COLOR_ATTACHMENT_OPTIMAL (as drawn_frame).
+        let to_colour = vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
+            .src_access_mask(vk::AccessFlags2::empty())
+            .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+            .dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+            .old_layout(vk::ImageLayout::UNDEFINED)
+            .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(image)
+            .subresource_range(range);
+        let dependency =
+            vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&to_colour));
+        // SAFETY: `cmd` is recording and the barrier names a live image.
+        unsafe { device.cmd_pipeline_barrier2(cmd, &dependency) };
+        let area = vk::Rect2D {
+            offset: vk::Offset2D { x: 0, y: 0 },
+            extent,
+        };
+        let centre_x = ((extent.width - seg_w) / 2) as i32;
+        let centre_y = ((extent.height - seg_h) / 2) as i32;
+        let mut total = super::replay::ExecReport::default();
+        let mut seg = 0u32;
+        loop {
+            let colour = record::Colour {
+                view,
+                resolve: vk::ImageView::null(),
+                load: if seg == 0 {
+                    vk::AttachmentLoadOp::CLEAR
+                } else {
+                    vk::AttachmentLoadOp::LOAD
+                },
+                store: vk::AttachmentStoreOp::STORE,
+                layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                clear: vk::ClearValue {
+                    color: vk::ClearColorValue {
+                        float32: clear.colour,
+                    },
+                },
+            };
+            record::begin_rendering(runtime, cmd, area, &[colour], None);
+            record::set_viewport(
+                runtime,
+                cmd,
+                0.0,
+                0.0,
+                extent.width as f32,
+                extent.height as f32,
+                0.0,
+                1.0,
+            );
+            record::set_scissor(runtime, cmd, 0, 0, extent.width, extent.height);
+            let rep = record(runtime, cmd, extent, Some((seg, seg + 1)));
+            record::end_rendering(runtime, cmd);
+            total.drawn += rep.drawn;
+            total.solid_replaced += rep.solid_replaced;
+            total.refused += rep.refused;
+            total.not_recorded += rep.not_recorded;
+            total.clears_replayed += rep.clears_replayed;
+            total.pushes_replayed += rep.pushes_replayed;
+            total.roots_written += rep.roots_written;
+            total.skipped_refused_dispatches += rep.skipped_refused_dispatches;
+            total.suppressed += rep.suppressed;
+            total.approximate |= rep.approximate;
+            if total.first_draw_pipeline.is_none() {
+                total.first_draw_pipeline = rep.first_draw_pipeline.clone();
+            }
+            let empty = rep.drawn == 0
+                && rep.refused == 0
+                && rep.solid_replaced == 0
+                && rep.not_recorded == 0;
+            seg += 1;
+            if empty && seg > 1 {
+                break;
+            }
+            // Centre copy to this segment's staging slice.
+            let to_transfer = vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)
+                .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(image)
+                .subresource_range(range);
+            let back = vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                .src_access_mask(vk::AccessFlags2::TRANSFER_READ)
+                .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                .dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+                .old_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(image)
+                .subresource_range(range);
+            // SAFETY: pass ended above; barriers + copy ride this
+            // same recording command buffer.
+            unsafe {
+                let dep = vk::DependencyInfo::default()
+                    .image_memory_barriers(std::slice::from_ref(&to_transfer));
+                device.cmd_pipeline_barrier2(cmd, &dep);
+                let region = vk::BufferImageCopy::default()
+                    .buffer_offset((seg - 1) as u64 * seg_bytes)
+                    .buffer_row_length(0)
+                    .buffer_image_height(0)
+                    .image_subresource(vk::ImageSubresourceLayers {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        mip_level: 0,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    })
+                    .image_offset(vk::Offset3D {
+                        x: centre_x,
+                        y: centre_y,
+                        z: 0,
+                    })
+                    .image_extent(vk::Extent3D {
+                        width: seg_w,
+                        height: seg_h,
+                        depth: 1,
+                    });
+                device.cmd_copy_image_to_buffer(
+                    cmd,
+                    image,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    staging_buf,
+                    &[region],
+                );
+                let dep = vk::DependencyInfo::default()
+                    .image_memory_barriers(std::slice::from_ref(&back));
+                device.cmd_pipeline_barrier2(cmd, &dep);
+            }
+            if seg >= 64 {
+                break;
+            }
+        }
+        // COLOR_ATTACHMENT -> PRESENT_SRC (as drawn_frame).
+        let from_colour = vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+            .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::BOTTOM_OF_PIPE)
+            .dst_access_mask(vk::AccessFlags2::empty())
+            .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+            .new_layout(vk::ImageLayout::PRESENT_SRC_KHR)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(image)
+            .subresource_range(range);
+        let dependency =
+            vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&from_colour));
+        // SAFETY: `cmd` is recording and the barrier names a live image.
+        unsafe { device.cmd_pipeline_barrier2(cmd, &dependency) };
+        if !pool.end(runtime, cmd) {
+            tracing::error!("vulkan: a segmented frame's command buffer did not close");
+            return None;
+        }
+        if !frame.reset_slot_fence(runtime) {
+            pool.give_back(cmd);
+            return None;
+        }
+        let queued = super::sync::submit_frame(
+            runtime,
+            self.family,
+            cmd,
+            frame.wait_semaphore(),
+            frame.signal_semaphore(index),
+            frame.slot_fence(),
+        );
+        pool.give_back_fenced(cmd, frame.slot_fence());
+        if !queued {
+            return None;
+        }
+        // SAFETY: the fence was just signalled by the submit above.
+        let _ = unsafe {
+            runtime
+                .device()
+                .wait_for_fences(&[frame.slot_fence()], true, u64::MAX)
+        };
+        Self::log_segments(runtime, staging_mem, seg, seg_w, seg_h, seg_bytes);
+        match frame.present(runtime, present, self.family) {
+            Ok(()) => Some(total),
+            Err(_) => None,
+        }
+    }
+
+    /// Per-segment centre-region stats from the segmented staging
+    /// buffer: centre pixel, mean, and % bytes changed vs the
+    /// previous segment (the per-draw dump Claude asked for).
+    fn log_segments(
+        runtime: &Runtime,
+        memory: vk::DeviceMemory,
+        segs: u32,
+        seg_w: u32,
+        seg_h: u32,
+        seg_bytes: u64,
+    ) {
+        let device = runtime.device();
+        let total_bytes = seg_bytes * u64::from(segs.max(1));
+        // SAFETY: staging is host-visible; caller waited the fence.
+        let Ok(mapped) = (unsafe {
+            device.map_memory(memory, 0, total_bytes, vk::MemoryMapFlags::empty())
+        }) else {
+            return;
+        };
+        let px = unsafe { std::slice::from_raw_parts(mapped as *const u8, total_bytes as usize) };
+        let sb = seg_bytes as usize;
+        let mut prev: Option<&[u8]> = None;
+        for s in 0..segs as usize {
+            let slice = &px[s * sb..(s + 1) * sb];
+            let ci = (((seg_h / 2) as usize) * (seg_w as usize) + (seg_w / 2) as usize) * 4;
+            let center = [slice[ci], slice[ci + 1], slice[ci + 2], slice[ci + 3]];
+            let changed_pct = match prev {
+                Some(p) => {
+                    let diff = p.iter().zip(slice.iter()).filter(|(a, b)| a != b).count();
+                    100.0 * diff as f64 / slice.len().max(1) as f64
+                }
+                None => 100.0,
+            };
+            let mut sum = [0u64; 4];
+            let mut n = 0u64;
+            for c in slice.chunks_exact(4) {
+                for i in 0..4 {
+                    sum[i] += u64::from(c[i]);
+                }
+                n += 1;
+            }
+            let mean = [
+                sum[0] / n.max(1),
+                sum[1] / n.max(1),
+                sum[2] / n.max(1),
+                sum[3] / n.max(1),
+            ];
+            tracing::info!(
+                "vulkan: drawseg seg={s} center={center:?} mean={mean:?} changed_vs_prev={changed_pct:.2}%"
+            );
+            prev = Some(slice);
+        }
+        // SAFETY: mapping above is live.
+        unsafe { device.unmap_memory(memory) };
+    }
+
     /// Rebuilds the swapchain at the current size after a resize or a stale
     /// surface.
     ///

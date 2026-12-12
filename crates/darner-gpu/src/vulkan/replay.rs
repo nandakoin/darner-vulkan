@@ -2129,6 +2129,7 @@ pub fn execute(
     cmd: vk::CommandBuffer,
     extent: vk::Extent2D,
     stream: &[Record],
+    draw_window: Option<(u32, u32)>,
 ) -> ExecReport {
     let mut rep = ExecReport::default();
     let mut state = ReplayState::default();
@@ -2148,6 +2149,10 @@ pub fn execute(
     // list fill gates its slot indices on this (see HeapWritten).
     let mut heap_written: std::collections::HashMap<(String, u64), HeapWritten> =
         std::collections::HashMap::new();
+    // Per-execute draw index for the segmented debug path
+    // (DARNER_VULKAN_DRAW_READBACK): draws outside the window are
+    // counted suppressed, never recorded.
+    let mut draw_idx = 0u32;
 
     let solid_on = solid_draw_asked();
     let suppressed = draws_suppressed();
@@ -2295,6 +2300,7 @@ pub fn execute(
                 instances,
                 ..
             } if suppressed => {
+                draw_idx += 1;
                 // Negative control: count the resolvable draw, record
                 // nothing; the guest clear presents alone.
                 if state.draw_block_reason(false).is_none() {
@@ -2309,6 +2315,11 @@ pub fn execute(
                 start_instance,
                 ..
             } => {
+                let this_draw = draw_idx;
+                draw_idx += 1;
+                if draw_window.is_some_and(|(lo, hi)| !(lo..hi).contains(&this_draw)) {
+                    rep.suppressed += 1;
+                } else {
                 record_draw(
                     runtime,
                     cmd,
@@ -2329,12 +2340,14 @@ pub fn execute(
                     &mut recorded_first,
                     &mut rep,
                 );
+                }
             }
             Record::DrawIndexed {
                 indices,
                 instances,
                 ..
             } if suppressed => {
+                draw_idx += 1;
                 if state.draw_block_reason(true).is_none() {
                     rep.suppressed += 1;
                     coverage::skipped(DRAW_SUPPRESSED);
@@ -2348,6 +2361,11 @@ pub fn execute(
                 start_instance,
                 ..
             } => {
+                let this_draw = draw_idx;
+                draw_idx += 1;
+                if draw_window.is_some_and(|(lo, hi)| !(lo..hi).contains(&this_draw)) {
+                    rep.suppressed += 1;
+                } else {
                 // The solid pair reads no buffers, so an indexed draw's
                 // index count is the vertex count to record: the triangle
                 // is drawn either way, which is the kill-switch's point.
@@ -2371,6 +2389,7 @@ pub fn execute(
                     &mut recorded_first,
                     &mut rep,
                 );
+                }
             }
             Record::Dispatch { .. } | Record::DispatchMesh { .. } => {
                 if let Some(key) = &state.pipeline
@@ -3730,7 +3749,7 @@ mod tests {
         let area = vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent };
         super::super::record::begin_rendering(runtime, cmd, area, &[colour], None);
 
-        let rep = execute(runtime, cmd, extent, stream);
+        let rep = execute(runtime, cmd, extent, stream, None);
 
         super::super::record::end_rendering(runtime, cmd);
 

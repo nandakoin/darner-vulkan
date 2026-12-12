@@ -240,11 +240,25 @@ pub(crate) fn show() -> Option<bool> {
     // escapes through the cell; the present result is the
     // `Option<bool>` the rest of `show` consumes.
     let mut captured: Option<super::replay::ExecReport> = None;
-    let shown = driver.present_drawn(runtime, clear, |rt, cmd, extent| {
-        let rep = super::replay::execute(rt, cmd, extent, stream_ref);
-        captured = Some(rep.clone());
-        rep
-    });
+    let shown = if super::frame::Driver::segmented_on() {
+        // Per-draw readback segmentation (Claude MSG-0650 item 4):
+        // debug path only; the aggregate report feeds the same log.
+        match driver.present_segmented(runtime, clear, |rt, cmd, extent, window| {
+            super::replay::execute(rt, cmd, extent, stream_ref, window)
+        }) {
+            Some(rep) => {
+                captured = Some(rep);
+                Some(true)
+            }
+            None => None,
+        }
+    } else {
+        driver.present_drawn(runtime, clear, |rt, cmd, extent| {
+            let rep = super::replay::execute(rt, cmd, extent, stream_ref, None);
+            captured = Some(rep.clone());
+            rep
+        })
+    };
     if let Some(rep) = &captured {
         tracing::info!(
             frame = n,
