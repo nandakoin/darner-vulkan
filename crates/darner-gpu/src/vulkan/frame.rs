@@ -301,14 +301,21 @@ impl Driver {
     /// the presented image to staging before present and log
     /// min/max/mean + centre pixel — ground truth for "on screen"
     /// independent of screenshot capture (Claude MSG-0650 item 1).
-    fn readback_on() -> bool {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| {
-            matches!(
-                std::env::var("DARNER_VULKAN_READBACK").as_deref(),
-                Ok(v) if !v.is_empty() && v != "0"
-            )
+    /// Readback interval in frames: `DARNER_VULKAN_READBACK=N` copies
+    /// every Nth frame (the per-frame fence wait otherwise serializes
+    /// the pipeline and starves phase advancement in short windows);
+    /// `=1`/bare = every frame; unset/0 = off.
+    fn readback_interval() -> u64 {
+        static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        *N.get_or_init(|| match std::env::var("DARNER_VULKAN_READBACK").as_deref() {
+            Ok("1" | "true" | "on" | "yes") => 1,
+            Ok(v) => v.trim().parse().unwrap_or(0),
+            Err(_) => 0,
         })
+    }
+
+    fn readback_on() -> bool {
+        Self::readback_interval() > 0
     }
 
     /// Grow-only staging buffer for the readback copy (replaced
@@ -530,7 +537,14 @@ impl Driver {
         record::drawn_frame(runtime, cmd, image, view, extent, clear, |rt, c| {
             let _ = record(rt, c, extent);
         });
-        let staging = if Self::readback_on() {
+        let staging = if Self::readback_on()
+            && {
+                static SEQ: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(0);
+                SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    % Self::readback_interval()
+                    == 0
+            } {
             Self::record_readback(runtime, cmd, image, extent, present.format)
         } else {
             None
