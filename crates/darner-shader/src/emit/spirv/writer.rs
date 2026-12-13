@@ -57,10 +57,14 @@ use super::structure::{Flow, Node, Refusal};
 
 /// `0x07230203`, little-endian: the first word of every SPIR-V module.
 const MAGIC: u32 = 0x0723_0203;
-/// SPIR-V 1.3, which every Vulkan 1.1+ driver accepts. 1.3 is chosen over 1.0
-/// because `OpExecutionModeId` and the subgroup capabilities this needs are
-/// clean here; 1.6 would force a newer driver than the floor allows.
-const VERSION: u32 = (1 << 16) | (3 << 8);
+/// SPIR-V 1.5, the version the Vulkan 1.3 floor (`device.rs`'s
+/// `API_VERSION_1_3`) admits. 1.5 over 1.3 because `OpGroupNonUniformBroadcast`
+/// takes a runtime lane id only from 1.5 on ("before SPIR-V 1.5, Id must be a
+/// constant instruction" — spirv-val), which is what `waveReadLaneAt` with a
+/// `waveGetLaneIndex`-derived lane needs; the subgroup capabilities this
+/// already used are clean at 1.5. 1.6 would force a newer driver than the
+/// floor allows.
+const VERSION: u32 = (1 << 16) | (5 << 8);
 /// The generator word: the low 16 bits are a tool id, the high 16 a version.
 /// Zero is "unknown", which is honest — this is not a registered tool.
 const GENERATOR: u32 = 0;
@@ -433,6 +437,9 @@ mod dec {
 
 // Storage classes.
 const SC_UNIFORM_CONSTANT: u32 = 0;
+/// No variable is emitted in the `Uniform` class any more (the root CBV is a
+/// `StorageBuffer`); kept for the null-class legality test.
+#[allow(dead_code)]
 const SC_UNIFORM: u32 = 2;
 const SC_STORAGE_BUFFER: u32 = 12;
 const SC_PUSH_CONSTANT: u32 = 9;
@@ -923,9 +930,10 @@ pub(crate) fn write(
             }
         }
     }
-    // The entry point's interface would list resource variables, but SPIR-V 1.3
-    // does not allow it (only 1.4+ does), so they are reached through their
-    // bindings instead.
+    // The entry point's interface lists every global variable (SPIR-V 1.4+
+    // requires it; this module's header is 1.5). The resource variable ids
+    // allocated here join that list at the `OpEntryPoint` emission below;
+    // resources are still reached through their binding decorations.
 
     // One label id per block, so a branch can name a block not yet written.
     // The bitcode Module may have more blocks than the IR Program's `flow.order`
@@ -1457,9 +1465,9 @@ pub(crate) fn write(
     // Several DXIL intrinsics are SPIR-V *built-in input variables*, not
     // opcodes: `waveGetLaneIndex` (`SubgroupLocalInvocationId`) and the compute
     // thread ids (`WorkgroupId`, `LocalInvocationId`). Their ids are allocated
-    // here, before the entry point, because SPIR-V 1.3 *does* list such an Input
-    // variable in `OpEntryPoint`'s interface -- unlike the descriptor variables,
-    // which are reached through their binding. One flag per built-in, scanned
+    // here, before the entry point, because `OpEntryPoint`'s interface *does*
+    // list such an Input variable -- unlike the descriptor variables, which are
+    // reached through their binding. One flag per built-in, scanned
     // from the calls the lowering emitted.
     let mut wave_lane_id = false;
     let mut want_group_id = false;
@@ -1648,8 +1656,24 @@ pub(crate) fn write(
             }
         });
     }
+    // Position and FragCoord are single vec4 built-ins. Collapse their
+    // component calls before allocating the OpEntryPoint interface IDs.
+    let mut position = None;
+    let mut frag_coord = None;
+    for (vars, signature, input, seen) in [
+        (&mut input_vars, inputs, true, &mut frag_coord),
+        (&mut output_vars, outputs, false, &mut position),
+    ] {
+        vars.retain(|iv| {
+            let Some(el) = signature.get(iv.elem as usize) else { return true };
+            if !matches!(builtin_for(el, stage, input), Some(0 | 15)) {
+                return true;
+            }
+            seen.replace(iv.elem).is_none()
+        });
+    }
     // Allocate variable ids for each input and output variable, before the
-    // entry point (SPIR-V 1.3 lists Input/Output variables in the interface).
+    // entry point (the interface lists Input/Output variables).
     let input_var_ids: Vec<Id> = input_vars.iter().map(|_| ids.take()).collect();
     let output_var_ids: Vec<Id> = output_vars.iter().map(|_| ids.take()).collect();
 
@@ -1899,21 +1923,58 @@ pub(crate) fn write(
     // imports section comes before the memory model), so it is emitted just above
     // rather than here -- see the `if want_glsl` block before the memory model.
 
-    // The entry point: `main`. SPIR-V 1.3's `OpEntryPoint` may only list
-    // Input/Output variables in its interface; descriptor variables (Uniform,
-    // StorageBuffer) are listed only from 1.4. This targets 1.3, so the
-    // interface is empty and the resources are reached through their binding,
-    // not the interface list.
+    // The entry point: `main`. From SPIR-V 1.4 on (this module's header is
+    // 1.5), every global variable the entry point uses must be listed in
+    // `OpEntryPoint`'s interface: spirv-tools' `is_interface_variable`
+    // (validate_interfaces.cpp) counts every non-`Function` `OpVariable` as
+    // an interface variable from 1.4 on, so the descriptor, heap, and LDS
+    // variables are listed too, not just Input/Output. This is exactly what
+    // glslang/DXC emit for a 1.4+ module. Resources are still reached
+    // through their binding decorations -- the interface list only names
+    // the variables.
+    //
+    // The heap variables are emitted in the scaffolding section below, but
+    // this instruction's word count is fixed here, so their ids are
+    // pre-allocated now and the emission sites use these ids.
+    let mut heap_image_vars: Vec<Id> = Vec::new();
+    if !image_dims.is_empty() {
+        for _ in &image_dims {
+            heap_image_vars.push(ids.take());
+        }
+    }
+    let pre_sampler_heap_var = if !image_dims.is_empty() {
+        Some(ids.take())
+    } else {
+        None
+    };
+    let mut heap_store_vars: Vec<Id> = Vec::new();
+    if !store_dims.is_empty() {
+        for _ in &store_dims {
+            heap_store_vars.push(ids.take());
+        }
+    }
+    let pre_buffer_heap_var = if has_buffer_heap {
+        Some(ids.take())
+    } else {
+        None
+    };
+
     let name_words = string_words("main");
     // Word count includes the opcode word itself: opcode, model, function id,
-    // then the name words, then any interface variables. SPIR-V 1.3 lists
-    // Input and Output variables in the interface; descriptor variables
-    // (Uniform, StorageBuffer) are listed only from 1.4.
+    // then the name words, then every global variable id.
     let builtin_count = [wave_lane_id, want_group_id, want_local_id, want_helper]
         .iter()
         .filter(|&&b| b)
         .count();
-    let interface = builtin_count + input_var_ids.len() + output_var_ids.len();
+    let interface = builtin_count
+        + input_var_ids.len()
+        + output_var_ids.len()
+        + bindings.variables.len()
+        + heap_image_vars.len()
+        + usize::from(pre_sampler_heap_var.is_some())
+        + heap_store_vars.len()
+        + usize::from(pre_buffer_heap_var.is_some())
+        + global_ids.len();
     let count = (3 + name_words.len() + interface) as u32;
     w.word((count << 16) | op::ENTRY_POINT);
     w.word(entry_model(stage));
@@ -1935,6 +1996,27 @@ pub(crate) fn write(
         w.word(id);
     }
     for &id in &output_var_ids {
+        w.word(id);
+    }
+    // The resource variables (root CBV/SRV/UAV, push constants, the shared
+    // immediate-sampler array), the descriptor-heap variables, and the LDS
+    // globals -- every non-`Function` variable the entry point can reach.
+    for var in &bindings.variables {
+        w.word(var.id);
+    }
+    for &id in &heap_image_vars {
+        w.word(id);
+    }
+    if let Some(id) = pre_sampler_heap_var {
+        w.word(id);
+    }
+    for &id in &heap_store_vars {
+        w.word(id);
+    }
+    if let Some(id) = pre_buffer_heap_var {
+        w.word(id);
+    }
+    for &id in &global_ids {
         w.word(id);
     }
     if let Stage::Compute { threads } = stage {
@@ -2326,6 +2408,7 @@ pub(crate) fn write(
         || !store_dims.is_empty()
         || has_buffer_heap
         || lds_atomic
+        || position.is_some() // indices for scalar stores into BuiltIn Position
     {
         // The `i32` type: `module.types` almost always has one, but a shader
         // that touches no integer could not, so it is made if missing.
@@ -2495,11 +2578,20 @@ pub(crate) fn write(
                         res.push_i32_ptr = Some(p);
                     }
                 }
-                // A root CBV: the same shape as a root UAV, but `Uniform` and
-                // read-only. The title reads it as dwords, so an `i32` runtime
-                // array is the layout. A `Uniform` block with a runtime array
-                // must use the `BufferBlock` decoration, not `Block` (Vulkan
-                // rule VUID-04680); `StorageBuffer` uses `Block`.
+                // A root CBV: the same shape as a root SRV/UAV, in the
+                // `StorageBuffer` storage class, `Block`-decorated. The
+                // title reads it as dwords, so an `i32` runtime array is the
+                // layout. StorageBuffer is the agreed host contract
+                // (`vulkan/descriptor.rs`: the set-1 `b<i>` bindings are
+                // declared `STORAGE_BUFFER`), and it is the only legal home
+                // for a runtime array at this module's SPIR-V 1.5 header:
+                // a `Uniform` block holding a runtime array must be
+                // `BufferBlock`-decorated (VUID-04680, as spirv-tools
+                // enforces it), but `BufferBlock`'s grammar entry has
+                // `lastVersion 1.3`, so it is illegal above SPIR-V 1.3; and
+                // `Block`+runtime-array in `Uniform` needs the
+                // `shaderUniformBufferUnsizedArray` device feature
+                // (VUID-11806), which the host does not enable.
                 // The immediate samplers: one immutable `OpTypeSampler`
                 // array at set 0 binding 0, sized to what the host declares
                 // (the `static_samplers` parameter, from
@@ -2543,18 +2635,18 @@ pub(crate) fn write(
                     decos.inst(op::DECORATE, &[arr, dec::ARRAY_STRIDE, 4]);
                     let block = ids.take();
                     w.inst(op::TYPE_STRUCT, &[block, arr]);
-                    decos.inst(op::DECORATE, &[block, dec::BUFFER_BLOCK]);
+                    decos.inst(op::DECORATE, &[block, dec::BLOCK]);
                     decos.inst(op::MEMBER_DECORATE, &[block, 0, dec::OFFSET, 0]);
                     let ptr = ids.take();
-                    w.inst(op::TYPE_POINTER, &[ptr, SC_UNIFORM, block]);
-                    w.inst(op::VARIABLE, &[ptr, var.id, SC_UNIFORM]);
+                    w.inst(op::TYPE_POINTER, &[ptr, SC_STORAGE_BUFFER, block]);
+                    w.inst(op::VARIABLE, &[ptr, var.id, SC_STORAGE_BUFFER]);
                     if let Some((set, binding)) = super::bindings::set_binding(var.handle) {
                         decos.inst(op::DECORATE, &[var.id, dec::DESCRIPTOR_SET, set]);
                         decos.inst(op::DECORATE, &[var.id, dec::BINDING, binding]);
                     }
                     if res.cbv_i32_ptr.is_none() {
                         let p = ids.take();
-                        w.inst(op::TYPE_POINTER, &[p, SC_UNIFORM, i32_id]);
+                        w.inst(op::TYPE_POINTER, &[p, SC_STORAGE_BUFFER, i32_id]);
                         res.cbv_i32_ptr = Some(p);
                     }
                 }
@@ -2622,7 +2714,7 @@ pub(crate) fn write(
             // the `RuntimeDescriptorArray` capability, declared above). It
             // carries no `ArrayStride`: an opaque descriptor array has no
             // explicit layout (VUID-10684).
-            for &(dim, arrayed) in &image_dims {
+            for (k, &(dim, arrayed)) in image_dims.iter().enumerate() {
                 let img = ids.take();
                 w.inst(
                     op::TYPE_IMAGE,
@@ -2634,7 +2726,9 @@ pub(crate) fn write(
                 w.inst(op::TYPE_RUNTIME_ARRAY, &[arr, img]);
                 let ptr = ids.take();
                 w.inst(op::TYPE_POINTER, &[ptr, SC_UNIFORM_CONSTANT, arr]);
-                let var = ids.take();
+                // The variable id was pre-allocated before the entry point so
+                // the interface could list it (SPIR-V 1.4+).
+                let var = heap_image_vars[k];
                 w.inst(op::VARIABLE, &[ptr, var, SC_UNIFORM_CONSTANT]);
                 decos.inst(op::DECORATE, &[var, dec::DESCRIPTOR_SET, SET_HEAPS]);
                 decos.inst(op::DECORATE, &[var, dec::BINDING, HEAP_IMAGES]);
@@ -2685,7 +2779,11 @@ pub(crate) fn write(
             w.inst(op::TYPE_RUNTIME_ARRAY, &[samp_arr, samp_ty]);
             let samp_ptr = ids.take();
             w.inst(op::TYPE_POINTER, &[samp_ptr, SC_UNIFORM_CONSTANT, samp_arr]);
-            let samp_var = ids.take();
+            // The variable id was pre-allocated before the entry point so the
+            // interface could list it (SPIR-V 1.4+). This block runs exactly
+            // when `image_dims` is non-empty, which is when the id exists.
+            let samp_var = pre_sampler_heap_var
+                .expect("the sampler-heap interface id was pre-allocated");
             w.inst(op::VARIABLE, &[samp_ptr, samp_var, SC_UNIFORM_CONSTANT]);
             decos.inst(op::DECORATE, &[samp_var, dec::DESCRIPTOR_SET, SET_HEAPS]);
             decos.inst(op::DECORATE, &[samp_var, dec::BINDING, HEAP_SAMPLERS]);
@@ -2723,7 +2821,7 @@ pub(crate) fn write(
                 w.inst(op::TYPE_VECTOR, &[i3, res.i32, 3]);
                 res.i32_vec3 = Some(i3);
             }
-            for &(dim, arrayed) in &store_dims {
+            for (k, &(dim, arrayed)) in store_dims.iter().enumerate() {
                 let img = ids.take();
                 w.inst(
                     op::TYPE_IMAGE,
@@ -2733,7 +2831,9 @@ pub(crate) fn write(
                 w.inst(op::TYPE_RUNTIME_ARRAY, &[arr, img]);
                 let ptr = ids.take();
                 w.inst(op::TYPE_POINTER, &[ptr, SC_UNIFORM_CONSTANT, arr]);
-                let var = ids.take();
+                // The variable id was pre-allocated before the entry point so
+                // the interface could list it (SPIR-V 1.4+).
+                let var = heap_store_vars[k];
                 w.inst(op::VARIABLE, &[ptr, var, SC_UNIFORM_CONSTANT]);
                 decos.inst(op::DECORATE, &[var, dec::DESCRIPTOR_SET, SET_HEAPS]);
                 decos.inst(op::DECORATE, &[var, dec::BINDING, HEAP_UAV_IMAGES]);
@@ -2772,7 +2872,11 @@ pub(crate) fn write(
             w.inst(op::TYPE_RUNTIME_ARRAY, &[heap_arr, bblock]);
             let heap_ptr = ids.take();
             w.inst(op::TYPE_POINTER, &[heap_ptr, SC_STORAGE_BUFFER, heap_arr]);
-            let heap_var = ids.take();
+            // The variable id was pre-allocated before the entry point so the
+            // interface could list it (SPIR-V 1.4+). This block runs exactly
+            // when `has_buffer_heap`, which is when the id exists.
+            let heap_var = pre_buffer_heap_var
+                .expect("the buffer-heap interface id was pre-allocated");
             w.inst(op::VARIABLE, &[heap_ptr, heap_var, SC_STORAGE_BUFFER]);
             decos.inst(op::DECORATE, &[heap_var, dec::DESCRIPTOR_SET, SET_HEAPS]);
             decos.inst(op::DECORATE, &[heap_var, dec::BINDING, HEAP_VIEWS]);
@@ -2964,7 +3068,36 @@ pub(crate) fn write(
             w.inst(op::TYPE_POINTER, &[ptr, SC_INPUT, v3]);
             w.inst(op::VARIABLE, &[ptr, var_id, SC_INPUT]);
             decos.inst(op::DECORATE, &[var_id, dec::BUILT_IN, builtin]);
-            res.bary_vars.push((ei as u32, var_id, v3));
+            res.vector_inputs.push((ei as u32, var_id, v3));
+        }
+    }
+
+    if position.is_some() || frag_coord.is_some() {
+        let f32_ty = res.f32_ty.ok_or(Unwritable::Intrinsic)?;
+        let vec4 = *res.f32_vec4.get_or_insert_with(|| {
+            let id = ids.take();
+            w.inst(op::TYPE_VECTOR, &[id, f32_ty, 4]);
+            id
+        });
+        if let Some(elem) = position {
+            let var = output_vars.iter().position(|v| v.elem == elem)
+                .map(|i| output_var_ids[i]).ok_or(Unwritable::Intrinsic)?;
+            let ptr = ids.take();
+            let scalar_ptr = ids.take();
+            w.inst(op::TYPE_POINTER, &[ptr, SC_OUTPUT, vec4]);
+            w.inst(op::TYPE_POINTER, &[scalar_ptr, SC_OUTPUT, f32_ty]);
+            w.inst(op::VARIABLE, &[ptr, var, SC_OUTPUT]);
+            decos.inst(op::DECORATE, &[var, dec::BUILT_IN, 0]);
+            res.position_output = Some((elem, var, scalar_ptr));
+        }
+        if let Some(elem) = frag_coord {
+            let var = input_vars.iter().position(|v| v.elem == elem)
+                .map(|i| input_var_ids[i]).ok_or(Unwritable::Intrinsic)?;
+            let ptr = ids.take();
+            w.inst(op::TYPE_POINTER, &[ptr, SC_INPUT, vec4]);
+            w.inst(op::VARIABLE, &[ptr, var, SC_INPUT]);
+            decos.inst(op::DECORATE, &[var, dec::BUILT_IN, 15]);
+            res.vector_inputs.push((elem, var, vec4));
         }
     }
 
@@ -2975,6 +3108,9 @@ pub(crate) fn write(
     let mut input_var_map: Vec<(u32, u32, u32, Id, Id)> = Vec::new();
     for (iv, &var_id) in input_vars.iter().zip(input_var_ids.iter()) {
         let el = &inputs[iv.elem as usize];
+        if frag_coord == Some(iv.elem) {
+            continue;
+        }
         // Barycentrics are declared whole above; their scalar io vars are
         // read through the vec3 (see the `loadInput` arm).
         if stage == Stage::Fragment && el.kind == 28 && el.row.is_none() {
@@ -3010,6 +3146,9 @@ pub(crate) fn write(
     res.input_vars = input_var_map;
     let mut output_var_map: Vec<(u32, u32, u32, Id, Id)> = Vec::new();
     for (iv, &var_id) in output_vars.iter().zip(output_var_ids.iter()) {
+        if position == Some(iv.elem) {
+            continue;
+        }
         let el = &outputs[iv.elem as usize];
         let ty_id = io_scalar_ty(&res, &type_ids, module, el)?;
         let ptr = ids.take();
@@ -4311,11 +4450,10 @@ fn emit_intrinsic(
                 .ok_or(Unwritable::Intrinsic)? as u32;
             let col = super::intrinsics::const_int(module, ops[2])
                 .ok_or(Unwritable::Intrinsic)? as u32;
-            // `SV_Barycentrics` is one vec3 built-in variable: load it whole
-            // and extract this channel. (rowidx is 0 for a rowless element.)
-            if let Some(&(_, var_id, vec3_ty)) = res.bary_vars.iter().find(|&&(e, _, _)| e == elem) {
+            // Barycentrics and FragCoord are vector built-ins.
+            if let Some(&(_, var_id, vector_ty)) = res.vector_inputs.iter().find(|&&(e, _, _)| e == elem) {
                 let whole = ids.take();
-                w.result(op::LOAD, vec3_ty, whole, &[var_id]);
+                w.result(op::LOAD, vector_ty, whole, &[var_id]);
                 w.result(op::COMPOSITE_EXTRACT, _ty, _id, &[whole, col]);
                 return Ok(());
             }
@@ -4341,6 +4479,15 @@ fn emit_intrinsic(
             let col = super::intrinsics::const_int(module, ops[2])
                 .ok_or(Unwritable::Intrinsic)? as u32;
             let value = ops.get(3).copied().ok_or(Unwritable::Intrinsic)?;
+            if let Some((e, var, scalar_ptr)) = res.position_output
+                && e == elem
+            {
+                let index = *res.dword_offsets.get(col as usize).ok_or(Unwritable::Intrinsic)?;
+                let component = ids.take();
+                w.result(op::ACCESS_CHAIN, scalar_ptr, component, &[var, index]);
+                w.inst(op::STORE, &[component, operand(value)]);
+                return Ok(());
+            }
             let var_id = res
                 .output_vars
                 .iter()
@@ -5046,19 +5193,12 @@ fn emit_intrinsic(
             Ok(())
         }
         "waveReadLaneAt.i32" => {
-            // SPIR-V before 1.5 requires `OpGroupNonUniformBroadcast`'s lane
-            // operand to be a constant instruction (spirv-val: "Before
-            // SPIR-V 1.5, Id must be a constant instruction"). The lowering
-            // calls this with a runtime lane (`waveGetLaneIndex`-derived), so
-            // only a literal-constant lane can be emitted legally; a runtime
-            // lane refuses by name instead of emitting INVALID words.
+            // `OpGroupNonUniformBroadcast`'s lane operand may be a runtime id
+            // from SPIR-V 1.5 on (before 1.5 it had to be a constant
+            // instruction — spirv-val), and the module header is 1.5, so a
+            // `waveGetLaneIndex`-derived lane emits directly. The lowering
+            // feeds it `(lane & ~3) | k` from the quad-op emulation.
             let lane = ops.get(1).copied().ok_or(Unwritable::Intrinsic)?;
-            let Some(lane_const) = super::intrinsics::const_int(module, lane) else {
-                return Err(Unwritable::Unsupported(
-                    "waveReadLaneAt with a non-constant lane (OpGroupNonUniformBroadcast needs a constant lane before SPIR-V 1.5)",
-                ));
-            };
-            let _ = lane_const;
             let scope = res.wave_scope.ok_or(Unwritable::Intrinsic)?;
             let value = ops.first().copied().ok_or(Unwritable::Intrinsic)?;
             w.result(
@@ -5528,30 +5668,50 @@ fn emit_intrinsic(
             Ok(())
         }
 
-        // A raw buffer load: `rawBufferLoad.f32(handle, at, undef, mask, align)`
-        // reads the dwords at byte offset `at` and returns them as the 5-field
-        // result struct (f32, f32, f32, f32, i32). Only element 0 is usually
-        // used; the rest are the same value so a component-select never reads
-        // garbage.
+        // The mask selects consecutive dword lanes starting at the byte
+        // address. A constant-buffer row needs all four distinct values,
+        // while a descriptor-table lookup can have just one word in range.
         "rawBufferLoad.f32" | "rawBufferLoad.i32" => {
             let h = ops.first().copied().ok_or(Unwritable::Intrinsic)?;
             let at = ops.get(1).copied().ok_or(Unwritable::Intrinsic)?;
+            let mask = ops.get(3).and_then(|&v| super::intrinsics::const_int(module, v))
+                .ok_or(Unwritable::Intrinsic)? as u32;
+            if !(1..=15).contains(&mask) || res.dword_offsets.len() != 4 {
+                return Err(Unwritable::Intrinsic);
+            }
             let ptr = res.storage_i32_ptr.ok_or(Unwritable::Intrinsic)?;
             let shift = res.shift_two.ok_or(Unwritable::Intrinsic)?;
             let zero = res.zero.ok_or(Unwritable::Intrinsic)?;
-            let dword = ids.take();
-            w.result(op::SHIFT_RIGHT_ARITHMETIC, res.i32, dword, &[operand(at), shift]);
-            let chain = ids.take();
-            w.result(op::ACCESS_CHAIN, ptr, chain, &[operand(h), zero, dword]);
-            let v = ids.take();
-            w.result(op::LOAD, res.i32, v, &[chain]);
-            // The result struct is (f32, f32, f32, f32, i32): bitcast the dword
-            // for the float fields, and use the same value for all of them so a
-            // component select never reads garbage.
-            let f = res.f32_ty.ok_or(Unwritable::Intrinsic)?;
-            let fv = ids.take();
-            w.result(op::BITCAST, f, fv, &[v]);
-            w.result(op::COMPOSITE_CONSTRUCT, _ty, _id, &[fv, fv, fv, fv, v]);
+            let base = ids.take();
+            w.result(op::SHIFT_RIGHT_LOGICAL, res.i32, base, &[operand(at), shift]);
+            let mut fields = [zero; 5];
+            for (lane, &off) in res.dword_offsets.iter().enumerate() {
+                let raw = if mask & (1 << lane) == 0 {
+                    zero
+                } else {
+                    let index = if lane == 0 {
+                        base
+                    } else {
+                        let index = ids.take();
+                        w.result(op::I_ADD, res.i32, index, &[base, off]);
+                        index
+                    };
+                    let chain = ids.take();
+                    w.result(op::ACCESS_CHAIN, ptr, chain, &[operand(h), zero, index]);
+                    let word = ids.take();
+                    w.result(op::LOAD, res.i32, word, &[chain]);
+                    word
+                };
+                fields[lane] = if name == "rawBufferLoad.f32" {
+                    let f = res.f32_ty.ok_or(Unwritable::Intrinsic)?;
+                    let fv = ids.take();
+                    w.result(op::BITCAST, f, fv, &[raw]);
+                    fv
+                } else {
+                    raw
+                };
+            }
+            w.result(op::COMPOSITE_CONSTRUCT, _ty, _id, &fields);
             Ok(())
         }
 
@@ -5889,7 +6049,9 @@ struct Res {
     /// variables by element index, when declared. A scalar `loadInput` of
     /// one loads the vec3 and extracts the channel (the built-ins are a
     /// single variable, not per-component scalars).
-    bary_vars: Vec<(u32, Id, Id)>,
+    vector_inputs: Vec<(u32, Id, Id)>,
+    /// Signature element, Output vec4 variable and Output float pointer.
+    position_output: Option<(u32, Id, Id)>,
     /// Whether this module's entry point is a fragment stage. Set from the
     /// write's stage, so fragment-only intrinsics (`calculateLOD.f32`) can
     /// refuse by name outside fragment instead of emitting INVALID.
@@ -6018,7 +6180,7 @@ impl Res {
         let (_, handle) = self.const_vars.iter().find(|(v, _)| *v == id)?;
         match handle {
             super::intrinsics::Handle::UserData => Some((self.push_i32_ptr?, SC_PUSH_CONSTANT)),
-            super::intrinsics::Handle::RootCbv(_) => Some((self.cbv_i32_ptr?, SC_UNIFORM)),
+            super::intrinsics::Handle::RootCbv(_) => Some((self.cbv_i32_ptr?, SC_STORAGE_BUFFER)),
             _ => None,
         }
     }
@@ -6134,12 +6296,11 @@ fn builtin_for(
         // keep the row the pipeline binds; a rowless one is a real builtin).
         (1, _, true) if el.row.is_none() => 42,
         (2, _, true) if el.row.is_none() => 43,
-        // SV_Position: builtin only when the element has no register row
-        // (rowless inputs are the pipeline's position; `kind 3` with a row
-        // is a user attribute that happens to share the semantic number).
-        // A VS *input* position is never a builtin.
-        (3, Stage::Vertex, false) if el.row.is_none() => 0,
-        (3, Stage::Fragment, true) if el.row.is_none() => 15,
+        // DXIL assigns SV_Position a signature row. That row identifies
+        // the element in the lowered program, not a Vulkan user location.
+        // An ordinary vertex input remains a vertex attribute.
+        (3, Stage::Vertex, false) => 0,
+        (3, Stage::Fragment, true) => 15,
         // SV_PrimitiveID (PS in) and SV_IsFrontFace (PS in), rowless.
         (10, Stage::Fragment, true) if el.row.is_none() => 7,
         (13, Stage::Fragment, true) if el.row.is_none() => 17,
@@ -7127,7 +7288,7 @@ mod tests {
         assert_eq!(word(0), MAGIC, "the magic word");
         let version = word(1);
         assert_eq!(version >> 16, 1, "SPIR-V 1.x");
-        assert_eq!((version >> 8) & 0xFF, 3, "SPIR-V 1.3");
+        assert_eq!((version >> 8) & 0xFF, 5, "SPIR-V 1.5");
         assert!(word(3) > 0, "the bound is past every id");
         assert_eq!(word(4), 0, "the reserved word");
         println!(
@@ -7875,6 +8036,24 @@ mod tests {
         match validator.validate(&words, None) {
             Ok(()) => println!("spirv-val: the wave-read-first module is valid"),
             Err(e) => panic!("spirv-val rejected the wave-read-first module: {e}"),
+        }
+    }
+
+    /// The runtime-lane broadcast module is valid SPIR-V:
+    /// `OpGroupNonUniformBroadcast` with a `SubgroupLocalInvocationId`-derived
+    /// lane operand, legal from SPIR-V 1.5 on (the module header's version).
+    #[test]
+    fn the_wave_read_lane_at_module_is_valid_spirv() {
+        let bytes = super::super::wave_read_lane_at_to_uav_compute([1, 1, 1]);
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let validator = spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_3));
+        use spirv_tools::val::Validator;
+        match validator.validate(&words, None) {
+            Ok(()) => println!("spirv-val: the wave-read-lane-at module is valid"),
+            Err(e) => panic!("spirv-val rejected the wave-read-lane-at module: {e}"),
         }
     }
 
@@ -8713,6 +8892,101 @@ mod tests {
             .filter_map(|(v, _)| dec_of(&decos, *v, 30))
             .collect();
         assert_eq!(locs, vec![0], "only the user input has a location");
+    }
+
+    /// Vulkan validation checks that Position/FragCoord have the required
+    /// float4 type. Also verify the decoration explicitly, because a module
+    /// with four ordinary scalar varyings instead can pass validation.
+    fn check_position_builtin(bytes: &[u8], storage: u32, builtin: u32) {
+        use spirv_tools::val::Validator;
+        let vars: Vec<_> = io_variables(bytes).into_iter()
+            .filter(|&(_, class)| class == storage)
+            .collect();
+        assert_eq!(vars.len(), 1, "all four components share one interface variable");
+        let decos = decorations(bytes);
+        let var = vars[0].0;
+        assert_eq!(dec_of(&decos, var, 11), Some(builtin));
+        assert_eq!(dec_of(&decos, var, 30), None, "no Location on a built-in");
+        assert_eq!(dec_of(&decos, var, 31), None, "no Component on a built-in");
+        let words: Vec<_> = bytes.chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let validator = spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_3));
+        validator.validate(&words, None).expect("valid Vulkan position interface");
+    }
+
+    #[test]
+    fn row_assigned_position_is_one_vertex_builtin() {
+        use crate::emit::bitcode::Attr;
+        let mut position = sig(3, 9, Some(0), 0, 4);
+        position.name = "SV_Position".into();
+        let bytes = io_module(false, &[], &[position], &|s, b| {
+            for col in 0..4 {
+                let v = s.m.f32((col as f32 + 1.0).to_bits());
+                let args = [s.m.i32(0), s.m.i32(0), s.m.i8(col), v];
+                s.op(b, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &args);
+            }
+            Ok(())
+        }).expect("write a row-assigned vertex position");
+        check_position_builtin(&bytes, 3, 0);
+    }
+
+    #[test]
+    fn row_assigned_position_is_one_fragment_builtin() {
+        use crate::emit::bitcode::Attr;
+        let mut position = sig(3, 9, Some(4), 0, 4);
+        position.name = "SV_Position".into();
+        position.interp = 4;
+        let bytes = io_module(true, &[position], &[], &|s, b| {
+            for col in 0..4 {
+                let args = [s.m.i32(0), s.m.i32(0), s.m.i8(col), s.m.undef(s.t.i32)];
+                s.op(b, "loadInput.f32", Attr::ReadNone, s.t.f32, 4, &args);
+            }
+            Ok(())
+        }).expect("read a row-assigned fragment position");
+        check_position_builtin(&bytes, 1, 15);
+    }
+
+    #[test]
+    fn raw_buffer_load_reads_only_the_masked_dwords() {
+        use crate::emit::bitcode::Attr;
+        use spirv_tools::val::Validator;
+        for (name, mask) in [
+            ("rawBufferLoad.f32", 15u8),
+            ("rawBufferLoad.f32", 1),
+            ("rawBufferLoad.i32", 3),
+        ] {
+            let bytes = io_module(false, &[], &[], &|s, b| {
+                let srv = s.root_srv_handle(0);
+                let args = [srv, s.m.i32(32), s.m.undef(s.t.i32), s.m.i8(mask), s.m.i32(4)];
+                let ty = if name == "rawBufferLoad.f32" {
+                    s.t.res_ret
+                } else {
+                    s.m.named_struct("dx.types.ResRet.i32", vec![s.t.i32; 5])
+                };
+                s.op(b, name, Attr::ReadOnly, ty, 139, &args);
+                Ok(())
+            }).expect("emit a masked raw load");
+            let words: Vec<_> = bytes.chunks_exact(4)
+                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            let validator = spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_3));
+            validator.validate(&words, None).expect("valid raw load result types");
+            let mut indices = std::collections::HashSet::new();
+            let mut loads = 0;
+            let mut at = 5;
+            while at < words.len() {
+                let count = (words[at] >> 16) as usize;
+                match words[at] & 0xffff {
+                    op::ACCESS_CHAIN => { indices.insert(words[at + count - 1]); }
+                    op::LOAD => loads += 1,
+                    _ => {}
+                }
+                at += count;
+            }
+            assert_eq!(loads, mask.count_ones(), "{name} mask {mask}");
+            assert_eq!(indices.len(), loads as usize, "distinct addresses for the selected lanes");
+        }
     }
 }
 
