@@ -1907,7 +1907,15 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             if hosted.made().is_none() {
                 let _ = hosted.texture(crate::texevents::Maker::Thread);
             }
-            let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false);
+            let d = detile(shape, hosted, (0, mips), 0, bytes, true, None, LOADED_BYTES, false);
+            // Keep level 0's plain slices: a CPU sampler view of this
+            // texture asks for them later (`cpu_image`), and a loaded
+            // handle's range is never `cpu_read`, so nothing else in
+            // this record would ever populate them.
+            for (slice, image) in &d.cpu {
+                record.cpu_slices.insert(*slice, image.clone());
+            }
+            record.cpu_image = cpu_image_of(&mut record, shape);
             let layout = shape.layout();
             let slices = if layout.desc.dimension == darner_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
             let missing = (mips * slices) as usize - d.done.len().min((mips * slices) as usize);
@@ -1997,8 +2005,22 @@ pub(crate) enum AtHandle {
     /// A loaded handle: an object whose texture is this one, in this
     /// resting state (a host resource state).
     Loaded(ID3D12Resource, u32),
-    /// Refused (said).
-    Refused,
+    /// A loaded handle under the Vulkan back end: no D3D12 host texture
+    /// can be made (`crate::host::host` is `None` there by design), so
+    /// the object is handed out with none; the resting state it would
+    /// have had, as `Loaded`'s. The handle stays named until
+    /// [`object_gone`], exactly as `Loaded`'s does.
+    NoHostTexture(u32),
+    /// Refused by one of the explicit eligibility or creation checks.
+    Refused(AtHandleRefusal),
+}
+
+/// Why a loaded mip handle could not be exposed as a D3D12 resource.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AtHandleRefusal {
+    Description,
+    MissingShownTexture,
+    HostTextureUnavailable,
 }
 
 /// An object of description `words` in initial layout `layout` (the title's
@@ -2040,7 +2062,7 @@ pub(crate) fn object_asked(handle: u64, words: &[u32; 14], layout: u32) -> AtHan
                     r.key
                 )
             });
-            return Err(AtHandle::Refused);
+            return Err(AtHandle::Refused(AtHandleRefusal::Description));
         }
         // The layouts that write: render target, unordered access, depth
         // write, copy and resolve destination, and the queue-specific
@@ -2055,8 +2077,18 @@ pub(crate) fn object_asked(handle: u64, words: &[u32; 14], layout: u32) -> AtHan
             });
         }
         let Some((_, _, hosted)) = r.shown.clone() else {
-            premise(PLACE, || format!("a resource object asked for at loaded handle {handle:#x}, which has no texture: refused"));
-            return Err(AtHandle::Refused);
+            premise(PLACE, || format!("a resource object asked for at loaded handle {handle:#x}, which has no texture yet (deferred under Vulkan, refused on D3D12)"));
+            if matches!(crate::backend::active(), Ok(crate::backend::Backend::Vulkan)) {
+                // Vulkan: the texture is still streaming in (`shown` is
+                // set by the upload paths); defer like an unloaded mip
+                // handle (S_OK + null, record retained for the retry)
+                // instead of the fatal refusal. Live evidence: handle
+                // 0x40000000010000f8 at Enter (MissingShownTexture, then
+                // Breakpad ~0.2s later) — the ask raced the show.
+                // D3D12 keeps the refusal below.
+                return Err(AtHandle::Mip);
+            }
+            return Err(AtHandle::Refused(AtHandleRefusal::MissingShownTexture));
         };
         if let Some(l) = r.loaded.as_mut() {
             l.objects += 1;
@@ -2075,9 +2107,19 @@ pub(crate) fn object_asked(handle: u64, words: &[u32; 14], layout: u32) -> AtHan
             AtHandle::Loaded(texture.clone(), hosted.rest().0 as u32)
         }
         None => {
+            // Under Vulkan there is no D3D12 host to make the texture with
+            // (`host()` is `None` there by design, so this is every loaded
+            // handle's answer, not an OOM): the object is handed out with
+            // no host texture and names the handle until `object_gone`,
+            // exactly as `Loaded`'s does (the increment above stands).
+            // On D3D12 a texture the host did not make is a real refusal.
+            if matches!(crate::backend::active(), Ok(crate::backend::Backend::Vulkan)) {
+                add(OBJECTS_NO_HOST, 1);
+                return AtHandle::NoHostTexture(hosted.rest().0 as u32);
+            }
             premise(PLACE, || format!("a resource object asked for at loaded handle {handle:#x}, whose texture the host did not make: refused"));
             object_gone(handle);
-            AtHandle::Refused
+            AtHandle::Refused(AtHandleRefusal::HostTextureUnavailable)
         }
     }
 }
@@ -2592,7 +2634,8 @@ const NOT_INDEXED: usize = 40;
 const CHECK_COMPARED: usize = 41;
 const CHECK_DIFFERENT: usize = 42;
 const CHECK_UNCOMPARED: usize = 43;
-const COUNTS: usize = 44;
+const OBJECTS_NO_HOST: usize = 44;
+const COUNTS: usize = 45;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -2646,12 +2689,13 @@ pub(crate) fn line(frames: f64) {
             );
             let images = c[IMAGES_CARD].max(f64::MIN_POSITIVE);
             tracing::debug!(
-                "loaded handles per frame: handed out {:.2}, released {:.2} ({:.2} named by nothing when made); detiled at the place {:.2} MB; resource objects made at a handle {:.2}; level images from upload memory {:.2}, read back from the card {:.2} (waited {:.3} ms each); pages given up {:.3} MB (discarded {:.3}, reset {:.3}); texture bytes on shared pages {:.3} MB; textures outside the arena {:.2} ({:.3} MB); noted textures not taken (released, or outside the place's chunks) {:.2}",
+                "loaded handles per frame: handed out {:.2}, released {:.2} ({:.2} named by nothing when made); detiled at the place {:.2} MB; resource objects made at a handle {:.2} ({:.2} of them with no host texture, Vulkan); level images from upload memory {:.2}, read back from the card {:.2} (waited {:.3} ms each); pages given up {:.3} MB (discarded {:.3}, reset {:.3}); texture bytes on shared pages {:.3} MB; textures outside the arena {:.2} ({:.3} MB); noted textures not taken (released, or outside the place's chunks) {:.2}",
                 c[LOADED_HANDED],
                 c[LOADED_RELEASED],
                 c[UNNAMED],
                 mb(LOADED_BYTES),
                 c[OBJECTS_MADE],
+                c[OBJECTS_NO_HOST],
                 c[IMAGES_UPLOAD],
                 c[IMAGES_CARD],
                 c[WAIT_US] / 1e3 / images,

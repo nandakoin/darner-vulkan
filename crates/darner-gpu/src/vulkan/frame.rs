@@ -71,6 +71,22 @@ pub(crate) struct Driver {
     height: u32,
     /// Whether the present mode does not pace to the refresh rate (mailbox).
     uncapped: bool,
+    /// The last drawn frame, retained so an empty-stream present can
+    /// re-present it instead of flashing the clear colour (flicker guard
+    /// in `present_drawn`). Made lazily at the swapchain's extent/format.
+    retained: Option<Retained>,
+}
+
+/// The retained copy of the last drawn swapchain frame.
+struct Retained {
+    image: vk::Image,
+    memory: vk::DeviceMemory,
+    extent: vk::Extent2D,
+    format: vk::Format,
+    /// Whether a drawn frame has been copied in yet.
+    filled: bool,
+    /// Whether the one-time UNDEFINED → GENERAL transition has run.
+    general: bool,
 }
 
 impl Driver {
@@ -138,6 +154,7 @@ impl Driver {
             width,
             height,
             uncapped,
+            retained: None,
         })
     }
 
@@ -479,8 +496,21 @@ impl Driver {
             + (extent.width / 2) as usize)
             * 4;
         let center = [px[ci], px[ci + 1], px[ci + 2], px[ci + 3]];
+        // Optional visual evidence from the very same pixels as the statistics.
+        // Keep only the latest sampled frame, including when it goes black again.
+        let snapshot = std::env::var_os("DARNER_VULKAN_READBACK_PNG")
+            .filter(|path| !path.is_empty())
+            .map(|path| {
+                let bgra = matches!(format, vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB);
+                (path, crate::screenshot::swapchain_png(extent.width, extent.height, bgra, px))
+            });
         // SAFETY: mapping above is live.
         unsafe { device.unmap_memory(memory) };
+        if let Some((path, png)) = snapshot
+            && let Err(error) = std::fs::write(&path, png)
+        {
+            tracing::warn!(?path, %error, "vulkan: readback PNG could not be saved");
+        }
         tracing::info!(
             "vulkan: readback {}x{} fmt={:#x} min={mn:?} max={mx:?} mean={mean:?} center={center:?}",
             extent.width,
@@ -509,8 +539,17 @@ impl Driver {
     where
         F: FnOnce(&Runtime, vk::CommandBuffer, vk::Extent2D) -> super::replay::ExecReport,
     {
+        let Self {
+            present,
+            frame,
+            pool,
+            retained,
+            family,
+            ..
+        } = self;
+        let family = *family;
         let (Some(present), Some(frame), Some(pool)) =
-            (self.present.as_mut(), self.frame.as_mut(), self.pool.as_mut())
+            (present.as_mut(), frame.as_mut(), pool.as_mut())
         else {
             return Some(false);
         };
@@ -534,9 +573,21 @@ impl Driver {
         let view = present.view(index);
         let extent = present.extent;
         let cmd = pool.begin(runtime)?;
+        let mut drawn_here = 0u32;
         record::drawn_frame(runtime, cmd, image, view, extent, clear, |rt, c| {
-            let _ = record(rt, c, extent);
+            drawn_here = record(rt, c, extent).drawn;
         });
+        if Self::hold_last_frame_on() {
+            Self::hold_step(
+                runtime,
+                cmd,
+                image,
+                extent,
+                present.format,
+                drawn_here,
+                retained,
+            );
+        }
         let staging = if Self::readback_on()
             && {
                 static SEQ: std::sync::atomic::AtomicU64 =
@@ -559,7 +610,7 @@ impl Driver {
         }
         let queued = super::sync::submit_frame(
             runtime,
-            self.family,
+            family,
             cmd,
             frame.wait_semaphore(),
             frame.signal_semaphore(index),
@@ -580,13 +631,271 @@ impl Driver {
             };
             Self::log_readback(runtime, memory, extent, present.format);
         }
-        match frame.present(runtime, present, self.family) {
+        match frame.present(runtime, present, family) {
             Ok(()) => Some(true),
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => Some(false),
             Err(e) => {
                 tracing::warn!("vulkan: presenting a frame failed ({e})");
                 None
             }
+        }
+    }
+
+    /// Whether an empty-stream present re-presents the last drawn frame
+    /// instead of the clear colour (`DARNER_VULKAN_HOLD_LAST_FRAME=0`
+    /// restores the clear-only frame for A/B).
+    fn hold_last_frame_on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            !matches!(
+                std::env::var("DARNER_VULKAN_HOLD_LAST_FRAME").as_deref(),
+                Ok("0" | "false" | "off" | "no")
+            )
+        })
+    }
+
+    fn drop_retained(&mut self, runtime: &Runtime) {
+        if let Some(r) = self.retained.take() {
+            // SAFETY: the driver owns the image; `destroy` waits idle first.
+            unsafe {
+                runtime.device().destroy_image(r.image, None);
+                super::memory::free(runtime, r.memory);
+            }
+        }
+    }
+
+    fn make_retained(
+        runtime: &Runtime,
+        extent: vk::Extent2D,
+        format: vk::Format,
+    ) -> Option<Retained> {
+        let device = runtime.device();
+        let info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(format)
+            .extent(vk::Extent3D {
+                width: extent.width,
+                height: extent.height,
+                depth: 1,
+            })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(
+                vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST,
+            )
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        // SAFETY: plain creation.
+        let image = unsafe { device.create_image(&info, None) }.ok()?;
+        let req = unsafe { device.get_image_memory_requirements(image) };
+        let Some((memory, _)) = super::memory::allocate(
+            runtime,
+            &req,
+            super::memory::Kind::Default,
+            false,
+            false,
+            "hold-retained",
+        ) else {
+            // SAFETY: the image was just made and is ours.
+            unsafe { device.destroy_image(image, None) };
+            return None;
+        };
+        // SAFETY: requirements queried before binding.
+        if unsafe { device.bind_image_memory(image, memory, 0) }.is_err() {
+            // SAFETY: both handles are ours and unused yet.
+            unsafe {
+                device.destroy_image(image, None);
+                super::memory::free(runtime, memory);
+            }
+            return None;
+        }
+        Some(Retained {
+            image,
+            memory,
+            extent,
+            format,
+            filled: false,
+            general: false,
+        })
+    }
+
+    fn hold_barrier(
+        runtime: &Runtime,
+        cmd: vk::CommandBuffer,
+        image: vk::Image,
+        from: vk::ImageLayout,
+        to: vk::ImageLayout,
+        src_stage: vk::PipelineStageFlags2,
+        src_access: vk::AccessFlags2,
+        dst_stage: vk::PipelineStageFlags2,
+        dst_access: vk::AccessFlags2,
+    ) {
+        let barrier = vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(src_stage)
+            .src_access_mask(src_access)
+            .dst_stage_mask(dst_stage)
+            .dst_access_mask(dst_access)
+            .old_layout(from)
+            .new_layout(to)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(image)
+            .subresource_range(
+                vk::ImageSubresourceRange::default()
+                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                    .base_mip_level(0)
+                    .level_count(1)
+                    .base_array_layer(0)
+                    .layer_count(1),
+            );
+        let dependency = vk::DependencyInfo::default()
+            .image_memory_barriers(std::slice::from_ref(&barrier));
+        // SAFETY: `cmd` is recording and the barrier names a live image.
+        unsafe { runtime.device().cmd_pipeline_barrier2(cmd, &dependency) };
+    }
+
+    /// Flicker guard: guest presents sometimes drain an empty stream
+    /// (drawn=0) between drawn frames; presenting the clear colour then
+    /// flashes black. Retain each drawn frame and copy it over empty
+    /// presents instead. No-op until the first drawn frame exists.
+    fn hold_step(
+        runtime: &Runtime,
+        cmd: vk::CommandBuffer,
+        image: vk::Image,
+        extent: vk::Extent2D,
+        format: vk::Format,
+        drawn: u32,
+        retained: &mut Option<Retained>,
+    ) {
+        let stale = match retained {
+            Some(r) => r.extent != extent || r.format != format,
+            None => true,
+        };
+        if stale {
+            if let Some(old) = retained.take() {
+                let device = runtime.device();
+                // SAFETY: the previous submit is fence-complete (slot wait
+                // at the top of `present_drawn`) before anything reuses it.
+                unsafe {
+                    device.destroy_image(old.image, None);
+                    super::memory::free(runtime, old.memory);
+                }
+            }
+            *retained = Self::make_retained(runtime, extent, format);
+        }
+        let Some(r) = retained.as_mut() else {
+            return;
+        };
+        let device = runtime.device();
+        let copy = vk::ImageCopy::default()
+            .src_subresource(
+                vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                    ..Default::default()
+                },
+            )
+            .dst_subresource(
+                vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                    ..Default::default()
+                },
+            )
+            .extent(vk::Extent3D {
+                width: extent.width,
+                height: extent.height,
+                depth: 1,
+            });
+        if !r.general {
+            Self::hold_barrier(
+                runtime,
+                cmd,
+                r.image,
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::GENERAL,
+                vk::PipelineStageFlags2::TOP_OF_PIPE,
+                vk::AccessFlags2::empty(),
+                vk::PipelineStageFlags2::TRANSFER,
+                vk::AccessFlags2::TRANSFER_READ | vk::AccessFlags2::TRANSFER_WRITE,
+            );
+            r.general = true;
+        }
+        if drawn > 0 {
+            Self::hold_barrier(
+                runtime,
+                cmd,
+                image,
+                vk::ImageLayout::PRESENT_SRC_KHR,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                vk::PipelineStageFlags2::TRANSFER,
+                vk::AccessFlags2::TRANSFER_READ,
+            );
+            // SAFETY: layouts match the copy; both images are live.
+            unsafe {
+                device.cmd_copy_image(
+                    cmd,
+                    image,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    r.image,
+                    vk::ImageLayout::GENERAL,
+                    &[copy],
+                )
+            };
+            Self::hold_barrier(
+                runtime,
+                cmd,
+                image,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                vk::ImageLayout::PRESENT_SRC_KHR,
+                vk::PipelineStageFlags2::TRANSFER,
+                vk::AccessFlags2::TRANSFER_READ,
+                vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                vk::AccessFlags2::empty(),
+            );
+            r.filled = true;
+        } else if r.filled {
+            Self::hold_barrier(
+                runtime,
+                cmd,
+                image,
+                vk::ImageLayout::PRESENT_SRC_KHR,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                vk::PipelineStageFlags2::TRANSFER,
+                vk::AccessFlags2::TRANSFER_WRITE,
+            );
+            // SAFETY: layouts match the copy; both images are live.
+            unsafe {
+                device.cmd_copy_image(
+                    cmd,
+                    r.image,
+                    vk::ImageLayout::GENERAL,
+                    image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &[copy],
+                )
+            };
+            Self::hold_barrier(
+                runtime,
+                cmd,
+                image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::ImageLayout::PRESENT_SRC_KHR,
+                vk::PipelineStageFlags2::TRANSFER,
+                vk::AccessFlags2::TRANSFER_WRITE,
+                vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                vk::AccessFlags2::empty(),
+            );
         }
     }
 
@@ -982,6 +1291,8 @@ impl Driver {
         // that paced it, the semaphores before the pool, and the surface last
         // of all. Nothing else is in flight: `destroy` is called between
         // frames.
+        self.drop_retained(runtime);
+        // SAFETY: see above; the retained image is ours and now idle.
         unsafe {
             if let Some(present) = self.present.take() {
                 present.destroy(runtime);

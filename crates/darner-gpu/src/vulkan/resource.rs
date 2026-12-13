@@ -290,7 +290,17 @@ fn create_image(
     let is_typeless = format::is_typeless(dxgi);
 
     let mut usage = vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
-    if is_depth {
+    if matches!(crate::resource::element(desc.format), Some((_, 4))) {
+        // BC formats are sampleable, but cannot serve as storage images
+        // or colour attachments. The usual over-declaration is invalid.
+        if !runtime.features.texture_compression_bc
+            || desc.flags & (FLAG_ALLOW_RENDER_TARGET | FLAG_ALLOW_DEPTH_STENCIL | FLAG_ALLOW_UNORDERED_ACCESS) != 0
+        {
+            tracing::warn!(dxgi, "vulkan: unsupported block-compressed image request");
+            return None;
+        }
+        usage |= vk::ImageUsageFlags::SAMPLED;
+    } else if is_depth {
         // A depth image is never sampled as colour; it is an attachment or a
         // sampled depth texture.
         usage |= vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
@@ -308,6 +318,45 @@ fn create_image(
             usage |= vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
         }
     }
+    // Format-feature gate: the over-declared usage combo is not supported
+    // for every format in OPTIMAL tiling (e.g. E5B9G9R9_UFLOAT_PACK32
+    // lacks STORAGE/COLOR_ATTACHMENT), and creating anyway only buys
+    // FORMAT_NOT_SUPPORTED plus validation cascades in callers. Refuse
+    // here, named, before any handle exists.
+    {
+        let props = unsafe {
+            runtime
+                .instance()
+                .get_physical_device_format_properties(runtime.physical(), format)
+        };
+        let mut want = vk::FormatFeatureFlags::empty();
+        if usage.contains(vk::ImageUsageFlags::SAMPLED) {
+            want |= vk::FormatFeatureFlags::SAMPLED_IMAGE;
+        }
+        if usage.contains(vk::ImageUsageFlags::STORAGE) {
+            want |= vk::FormatFeatureFlags::STORAGE_IMAGE;
+        }
+        if usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT) {
+            want |= vk::FormatFeatureFlags::COLOR_ATTACHMENT;
+        }
+        if usage.contains(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT) {
+            want |= vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT;
+        }
+        if usage.contains(vk::ImageUsageFlags::TRANSFER_SRC) {
+            want |= vk::FormatFeatureFlags::TRANSFER_SRC;
+        }
+        if usage.contains(vk::ImageUsageFlags::TRANSFER_DST) {
+            want |= vk::FormatFeatureFlags::TRANSFER_DST;
+        }
+        if props.optimal_tiling_features & want != want {
+            tracing::warn!(
+                dxgi,
+                "vulkan: image format lacks optimal-tiling usage features; skipped"
+            );
+            return None;
+        }
+    }
+
     let _ = FLAG_ALLOW_RENDER_TARGET;
     let _ = FLAG_DENY_SHADER_RESOURCE;
 
@@ -972,6 +1021,26 @@ mod tests {
         );
         // SAFETY: nothing was submitted.
         unsafe {
+            destroy(runtime, &allocator, resource, slot);
+            allocator.destroy(runtime);
+        }
+    }
+
+    #[test]
+    fn a_bc3_texture_supports_packed_upload() {
+        let Some(runtime) = Runtime::get() else { return };
+        if !runtime.features.texture_compression_bc {
+            return;
+        }
+        let allocator = Allocator::new(runtime);
+        let (resource, slot) = create(
+            runtime, &allocator, &texture_desc(64, 64, 77, 0), Kind::Default, false,
+        ).expect("a BC3 image");
+        let Resource::Image { image, format } = resource else { panic!("expected an image") };
+        assert_eq!(format.as_raw(), vk::Format::BC3_UNORM_BLOCK.as_raw());
+        // SAFETY: the new image has 16 by 16 BC3 blocks of 16 bytes.
+        unsafe {
+            assert!(upload_image_packed(runtime, &allocator, image, 64, 64, &[0x55; 4096]));
             destroy(runtime, &allocator, resource, slot);
             allocator.destroy(runtime);
         }

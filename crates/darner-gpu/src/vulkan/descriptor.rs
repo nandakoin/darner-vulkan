@@ -192,10 +192,8 @@ impl Layout {
     ) -> Option<Layout> {
         let device = runtime.device();
 
-        // ---- set 0: the immediate samplers, immutable ----------------------
-        // A D3D12 static sampler has no mutable state, so every one of them is
-        // an immutable sampler here: no sampler object is ever created for
-        // them, and the pipeline layout carries the state.
+        // Set 0 is populated once, before the first bind. No immutable
+        // handles are baked into this layout, so the PSO must write it.
         let sampler_bindings: Vec<vk::DescriptorSetLayoutBinding> = if samplers == 0 {
             Vec::new()
         } else {
@@ -257,14 +255,8 @@ impl Layout {
                     .descriptor_count(1),
             );
         }
-        // Set 1 is shadow-written per draw AFTER the previous draw in
-        // the same recording command buffer already bound it (roots
-        // change per draw) — without UPDATE_AFTER_BIND that update
-        // invalidates the whole command buffer (1fe253c run: one
-        // cascade at purple entry frame 161, every later command in
-        // the buffer silently dropped). PARTIALLY_BOUND because not
-        // every declared root is present on every draw; the coverage
-        // counter still names the unwritten ones.
+        // Replay snapshots each draw's roots separately. Sparse bindings
+        // remain legal when a draw does not access every declared root.
         let root_flags = vec![
             vk::DescriptorBindingFlags::PARTIALLY_BOUND
                 | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND;
@@ -483,6 +475,40 @@ pub(crate) struct Pool {
 }
 
 impl Pool {
+    /// Allocate only the requested set kind. Root snapshots never reserve
+    /// the tens of thousands of heap descriptors in a full pipeline pool.
+    pub(crate) fn batch(
+        runtime: &Runtime,
+        layout: vk::DescriptorSetLayout,
+        count: u32,
+        per_set: &[(vk::DescriptorType, u32)],
+    ) -> Option<(Self, Vec<vk::DescriptorSet>)> {
+        let sizes: Vec<_> = per_set.iter().filter(|(_, n)| *n > 0)
+            .map(|&(kind, n)| vk::DescriptorPoolSize::default()
+                .ty(kind).descriptor_count(n * count))
+            .collect();
+        let info = vk::DescriptorPoolCreateInfo::default()
+            .pool_sizes(&sizes)
+            .max_sets(count)
+            .flags(vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND);
+        // SAFETY: the sizing array lives through creation.
+        let pool = unsafe { runtime.device().create_descriptor_pool(&info, None) }
+            .map_err(|e| tracing::error!("vulkan: snapshot pool creation failed ({e})")).ok()?;
+        let layouts = vec![layout; count as usize];
+        let alloc = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(pool).set_layouts(&layouts);
+        // SAFETY: all layouts and the newly created pool are live.
+        match unsafe { runtime.device().allocate_descriptor_sets(&alloc) } {
+            Ok(sets) => Some((Self { pool }, sets)),
+            Err(e) => {
+                tracing::error!("vulkan: snapshot allocation failed ({e})");
+                // SAFETY: no allocated set has escaped.
+                unsafe { runtime.device().destroy_descriptor_pool(pool, None) };
+                None
+            }
+        }
+    }
+
     /// Makes a pool able to hand out `sets` of each of the three set kinds.
     pub(crate) fn new(runtime: &Runtime, sets: u32) -> Option<Pool> {
         let views = runtime.features.max_sampled_images.max(1);
@@ -685,6 +711,21 @@ pub(crate) fn write_sampled_image(
     // after binding.
     unsafe { runtime.device().update_descriptor_sets(&[write], &[]) };
 }
+pub(crate) fn write_static_samplers(runtime: &Runtime, set: vk::DescriptorSet, samplers: &[vk::Sampler]) {
+    let info: Vec<_> = samplers.iter()
+        .map(|&sampler| vk::DescriptorImageInfo::default().sampler(sampler))
+        .collect();
+    // SPIR-V StaticSampler(n) is array element n of set 0 binding 0.
+    // Dynamic samplers use a different binding, HEAP_SAMPLERS, in set 2.
+    let write = vk::WriteDescriptorSet::default()
+        .dst_set(set)
+        .dst_binding(0)
+        .descriptor_type(vk::DescriptorType::SAMPLER)
+        .image_info(&info);
+    // SAFETY: called for the nonempty array of a newly allocated set.
+    unsafe { runtime.device().update_descriptor_sets(&[write], &[]) };
+}
+
 pub(crate) fn write_sampler(
     runtime: &Runtime,
     set: vk::DescriptorSet,
@@ -1052,7 +1093,7 @@ mod tests {
             .min_filter(vk::Filter::NEAREST);
         // SAFETY: plain creation.
         let sampler = unsafe { runtime.device().create_sampler(&sampler_info, None) }.expect("sampler");
-        write_sampler(runtime, set0, 0, sampler);
+        write_static_samplers(runtime, set0, &[sampler]);
         // The heap set exists but has nothing to write in this test; touching
         // it is enough to prove the write path reaches it.
         let _ = set2;

@@ -203,6 +203,12 @@ impl Present {
             }
         };
 
+        // A minimize between window selection and surface query can
+        // leave a fixed zero extent. Retry once the client is drawable.
+        if extent.width == 0 || extent.height == 0 {
+            return None;
+        }
+
         // One more than the title asked for, up to what the surface allows, so
         // that the present path can have one image queued while the next is
         // being drawn.

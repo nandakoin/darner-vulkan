@@ -133,7 +133,7 @@ Write-Host "proof run: backend=$Backend commit=$headFull folder=$folder"
 
 # Environment for the game child (inherited by the helper window).
 $env:DARNER_GAME_DIR = 'E:\Games\GTA6'
-$env:DARNER_LOG = 'info'
+if (-not $env:DARNER_LOG) { $env:DARNER_LOG = 'info' }
 if ($Backend -eq 'vulkan') {
     $env:DARNER_BACKEND = 'vulkan'
     $env:DARNER_VULKAN_BRINGUP = '1'

@@ -2117,6 +2117,7 @@ pub(crate) fn host() -> Option<&'static Host> {
                 // Bring-up is asked for. If M0's present bridge is not built,
                 // say so in the terms of the gate rather than handing back
                 // something with no device behind it.
+                #[cfg(feature = "vulkan")]
                 if !crate::vulkan::bringup::READY {
                     tracing::error!("{}", crate::vulkan::bringup::NOT_READY);
                     return None;

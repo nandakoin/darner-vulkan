@@ -104,6 +104,14 @@ pub(crate) fn save(path: PathBuf, buffer: &ID3D12Resource, footprint: &D3D12_PLA
     }
 }
 
+/// Encode a tightly packed 8-bit swapchain readback before it is unmapped.
+#[cfg(feature = "vulkan")]
+pub(crate) fn swapchain_png(width: u32, height: u32, bgra: bool, rows: &[u8]) -> Vec<u8> {
+    let kind = if bgra { Kind::Bgra8 } else { Kind::Rgba8 };
+    let raw = filtered_rgb(kind, width as usize, height as usize, width as usize * 4, rows);
+    encode_png(width, height, &raw)
+}
+
 /// PNG scanlines of 8-bit RGB (filter byte 0, then the pixels) from rows of
 /// four-byte pixels `pitch` bytes apart.
 fn filtered_rgb(kind: Kind, width: usize, height: usize, pitch: usize, rows: &[u8]) -> Vec<u8> {

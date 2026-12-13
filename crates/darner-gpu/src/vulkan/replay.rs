@@ -1156,36 +1156,29 @@ fn trace_first_cbv(state: &ReplayState) {
     );
 }
 
-/// Rect-expansion scratch: one grow-only host-visible buffer holding
-/// the latest expanded rects (previous contents leaked process-wide
-/// on growth — destroying one a prior submit may still read is UB,
-/// and rect draws are the loading draw only today).
-static RECT_SCRATCH: LazyLock<Mutex<Option<(vk::Buffer, vk::DeviceMemory, u64)>>> =
-    LazyLock::new(|| Mutex::new(None));
-
-/// The list-buffer twin of [`rect_scratch_buffer`]: SEPARATE storage.
-/// Rect vertices and list contents are both recorded into the same
-/// command buffer and read at execution time — sharing one buffer
-/// meant loading rects read list dwords (and vice versa), the
-/// ff89702/8b86d5f device-lost interaction.
-fn list_buffer(runtime: &Runtime, bytes: &[u8]) -> Option<vk::Buffer> {
-    static SCRATCH: LazyLock<Mutex<Option<(vk::Buffer, vk::DeviceMemory, u64)>>> =
-        LazyLock::new(|| Mutex::new(None));
-    scratch_buffer(runtime, &SCRATCH, bytes)
+// Command buffers return to the recording pool only after their fence
+// signals. Every draw keeps its own upload bytes until then. Separate
+// namespaces prevent a rectangle upload from replacing its own list.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+enum UploadKind {
+    List,
+    Rect,
 }
 
-fn rect_scratch_buffer(runtime: &Runtime, bytes: &[u8]) -> Option<vk::Buffer> {
-    scratch_buffer(runtime, &RECT_SCRATCH, bytes)
-}
+type ScratchKey = (vk::CommandBuffer, u32, UploadKind);
+type Scratch = (vk::Buffer, vk::DeviceMemory, u64);
 
 fn scratch_buffer(
     runtime: &Runtime,
-    slot: &LazyLock<Mutex<Option<(vk::Buffer, vk::DeviceMemory, u64)>>>,
+    key: ScratchKey,
     bytes: &[u8],
 ) -> Option<vk::Buffer> {
+    static UPLOADS: LazyLock<Mutex<std::collections::HashMap<ScratchKey, Scratch>>> =
+        LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
     let device = runtime.device();
-    let mut held = slot.lock().unwrap_or_else(|e| e.into_inner());
-    let (buffer, memory, capacity) = match *held {
+    let mut uploads = UPLOADS.lock().unwrap_or_else(|e| e.into_inner());
+    let held = uploads.get(&key).copied();
+    let (buffer, memory, capacity) = match held {
         Some((b, m, cap)) if cap >= bytes.len() as u64 => (b, m, cap),
         _ => {
             let info = vk::BufferCreateInfo::default()
@@ -1203,13 +1196,24 @@ fn scratch_buffer(
                 super::memory::Kind::Upload,
                 false,
                 false,
-                "replay rect scratch",
-            )?;
-            // SAFETY: fresh buffer, fits its requirements. A replaced
-            // scratch buffer is leaked, never destroyed (in-flight use).
-            unsafe { device.bind_buffer_memory(buffer, memory.0, 0) }.ok()?;
+                "replay draw scratch",
+            );
+            let Some(memory) = memory else {
+                unsafe { device.destroy_buffer(buffer, None) };
+                return None;
+            };
+            // SAFETY: fresh buffer, fits its requirements.
+            if unsafe { device.bind_buffer_memory(buffer, memory.0, 0) }.is_err() {
+                unsafe { device.destroy_buffer(buffer, None) };
+                super::memory::free(runtime, memory.0);
+                return None;
+            }
             let cap = bytes.len() as u64;
-            *held = Some((buffer, memory.0, cap));
+            if let Some((old, mem, _)) = uploads.insert(key, (buffer, memory.0, cap)) {
+                // SAFETY: this precise command buffer has been recycled.
+                unsafe { device.destroy_buffer(old, None) };
+                super::memory::free(runtime, mem);
+            }
             (buffer, memory.0, cap)
         }
     };
@@ -1231,7 +1235,7 @@ fn scratch_buffer(
 /// memory into the scratch buffer via the host's own
 /// `primitive::expand_rects`. `None` = named refusal upstream (no
 /// view/elements/unreadable guest bytes).
-fn expand_rects_guest(runtime: &Runtime, state: &ReplayState) -> Option<vk::Buffer> {
+fn expand_rects_guest(runtime: &Runtime, state: &ReplayState, key: ScratchKey) -> Option<vk::Buffer> {
     let (addr, size, stride) = state.vertex_buffers.first().and_then(|v| *v)?;
     if stride == 0 || size < stride * 3 {
         return None;
@@ -1262,7 +1266,7 @@ fn expand_rects_guest(runtime: &Runtime, state: &ReplayState) -> Option<vk::Buff
     .to_vec();
     let mut dst = vec![0u8; rects * 6 * stride as usize];
     crate::primitive::expand_rects(&src, &mut dst, stride as usize, &elements);
-    rect_scratch_buffer(runtime, &dst)
+    scratch_buffer(runtime, key, &dst)
 }
 
 /// Fills set-2 HEAP_VIEWS slots from one guest descriptor heap
@@ -1288,6 +1292,87 @@ struct HeapWritten {
     /// Host slot 0 stays the null slot; remaps start at 1.
     remap: std::collections::HashMap<u32, u32>,
     next_host: u32,
+    dense_hosts: std::collections::HashSet<u32>,
+    index: usize,
+}
+
+impl HeapWritten {
+    fn dense_slot(&mut self, guest: u32, cap: u32) -> Option<u32> {
+        if let Some(&host) = self.remap.get(&guest) {
+            return (host < cap).then_some(host);
+        }
+        let mut host = self.next_host.max(1);
+        while host < cap && (self.buffers.contains(&host)
+            || self.sampled.contains(&host) || self.storage.contains(&host))
+        {
+            host += 1;
+        }
+        if host >= cap {
+            return None;
+        }
+        self.next_host = host + 1;
+        self.remap.insert(guest, host);
+        self.dense_hosts.insert(host);
+        Some(host)
+    }
+}
+
+type SetBatch = (super::descriptor::Pool, Vec<vk::DescriptorSet>);
+
+#[derive(Default)]
+struct Snapshots {
+    roots: std::collections::HashMap<(vk::DescriptorSetLayout, u32), SetBatch>,
+    heaps: Vec<SetBatch>,
+}
+
+const ROOT_BATCH: u32 = 16;
+
+fn root_position(draw: u32) -> (u32, usize) {
+    (draw / ROOT_BATCH, (draw % ROOT_BATCH) as usize)
+}
+
+/// Set 1 is unique per draw. Set 2's layout is identical for every
+/// pipeline on this runtime, so one set per guest heap pair per command
+/// suffices. The ordinal bounds memory even if guest handles churn.
+fn snapshot_sets(
+    runtime: &Runtime,
+    cmd: vk::CommandBuffer,
+    draw: u32,
+    heap_index: usize,
+    made: &super::pso::Made,
+) -> Option<[vk::DescriptorSet; 3]> {
+    use std::collections::hash_map::Entry;
+    use super::descriptor::Pool;
+    static CACHE: LazyLock<Mutex<std::collections::HashMap<vk::CommandBuffer, Snapshots>>> =
+        LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let snapshots = cache.entry(cmd).or_default();
+    let root = if made.roots.any() {
+        let (batch, slot) = root_position(draw);
+        let sets = match snapshots.roots.entry((made.root_layout, batch)) {
+            Entry::Occupied(e) => e.into_mut(),
+            Entry::Vacant(e) => {
+                let images = made.roots.uav_images.len() as u32;
+                e.insert(Pool::batch(runtime, made.root_layout, ROOT_BATCH, &[
+                    (vk::DescriptorType::STORAGE_BUFFER, made.roots.count() - images),
+                    (vk::DescriptorType::STORAGE_IMAGE, images),
+                ])?)
+            }
+        };
+        sets.1[slot]
+    } else {
+        vk::DescriptorSet::null()
+    };
+    while snapshots.heaps.len() <= heap_index {
+        let f = &runtime.features;
+        snapshots.heaps.push(Pool::batch(runtime, made.heap_layout, 1, &[
+            (vk::DescriptorType::STORAGE_BUFFER, f.max_sampled_images.max(1)),
+            (vk::DescriptorType::SAMPLER, f.max_sampler_descriptors.max(1)),
+            (vk::DescriptorType::SAMPLED_IMAGE, f.max_sampled_images.max(1)),
+            (vk::DescriptorType::STORAGE_IMAGE, f.max_storage_images.max(1)),
+        ])?);
+    }
+    Some([made.sampler_set, root, snapshots.heaps[heap_index].1[0]])
 }
 
 /// Rotating scan window for the prefix fills: successive calls
@@ -1593,6 +1678,50 @@ fn transition_general(
     }
 }
 
+/// The view words use the native D3D12 layout (descriptor::host::srv_desc
+/// and uav_desc). Resource dimension 3 is Texture2D, but *view* dimension
+/// 3 is Texture1DArray. The SRV's component mapping also moves its union
+/// past a padding word, unlike the UAV.
+fn mirror_view_type(
+    dimension: u32,
+    desc: Option<&[u32]>,
+    unordered: bool,
+) -> Option<vk::ImageViewType> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let (kind, srv, uav) = match dimension {
+        2 => (vk::ImageViewType::TYPE_1D, D3D12_SRV_DIMENSION_TEXTURE1D, D3D12_UAV_DIMENSION_TEXTURE1D),
+        3 => (vk::ImageViewType::TYPE_2D, D3D12_SRV_DIMENSION_TEXTURE2D, D3D12_UAV_DIMENSION_TEXTURE2D),
+        _ => return None,
+    };
+    if let Some(words) = desc {
+        let (expected, offset) = if unordered {
+            (uav.0, std::mem::offset_of!(D3D12_UNORDERED_ACCESS_VIEW_DESC, Anonymous))
+        } else {
+            (srv.0, std::mem::offset_of!(D3D12_SHADER_RESOURCE_VIEW_DESC, Anonymous))
+        };
+        // Only mip zero is uploaded. Check before looking up a cached view.
+        if *words.get(1)? != expected as u32 || *words.get(offset / 4)? != 0 {
+            return None;
+        }
+    }
+    Some(kind)
+}
+
+#[test]
+fn mirror_uses_view_dimensions_and_the_native_mip_offsets() {
+    let mut words = [77, 4, 5768, 252, 0, 1, 0, 0, 0, 0];
+    assert!(mirror_view_type(3, Some(&words), false) == Some(vk::ImageViewType::TYPE_2D));
+    words[4] = 1;
+    assert!(mirror_view_type(3, Some(&words), false).is_none());
+    words[2] = 0;
+    assert!(mirror_view_type(3, Some(&words), true) == Some(vk::ImageViewType::TYPE_2D));
+    words[2] = 1;
+    assert!(mirror_view_type(3, Some(&words), true).is_none());
+    words[4] = 0;
+    words[1] = 3;
+    assert!(mirror_view_type(3, Some(&words), false).is_none());
+}
+
 /// Builds (or fetches) the mirrored image for one guest texture view.
 /// `None` — the slot stays unwritten, counted by the caller's
 /// unwritten accounting — for buffers, non-1D/2D-single-layer shapes,
@@ -1614,8 +1743,7 @@ fn make_mirrored_image(
     samples: u32,
     flags: u32,
     view_format: u32,
-    srv_dim: Option<u32>,
-    base_mip: u32,
+    view_dim: vk::ImageViewType,
     desc_layout: u32,
 ) -> Option<GuestImage> {
     use windows::Win32::Graphics::Direct3D12::{
@@ -1630,10 +1758,10 @@ fn make_mirrored_image(
         }
         return None;
     }
-    if depth_or_array != 1 || samples > 1 || width == 0 || base_mip != 0 {
+    if depth_or_array != 1 || samples > 1 || width == 0 {
         if trace_images_on() {
             tracing::info!(
-                "vulkan: image skip shape depth_or_array={depth_or_array} samples={samples} width={width} base_mip={base_mip} dxgi={view_format}"
+                "vulkan: image skip shape depth_or_array={depth_or_array} samples={samples} width={width} dxgi={view_format}"
             );
         }
         return None;
@@ -1749,14 +1877,6 @@ fn make_mirrored_image(
     if view_format_vk == vk::Format::UNDEFINED {
         return None;
     }
-    // SRV dimension word: 2 = TEXTURE1D, 3 = TEXTURE2D (v1 scope).
-    let view_dim = match srv_dim {
-        Some(2) => vk::ImageViewType::TYPE_1D,
-        Some(3) => vk::ImageViewType::TYPE_2D,
-        Some(_) => return None,
-        None if dimension == TEX1D => vk::ImageViewType::TYPE_1D,
-        None => vk::ImageViewType::TYPE_2D,
-    };
     // The image: typeless resources take the view's format (the one
     // format actually read); typed resources keep their own.
     let image_format = if super::format::is_typeless(res_format as i32) {
@@ -1872,7 +1992,7 @@ fn make_mirrored_image(
         };
         return None;
     };
-    let storage = if is_depth {
+    let storage = if is_depth || block_compressed {
         None
     } else {
         make_view(view_dim)
@@ -1897,6 +2017,7 @@ static PLACED_IMAGES: LazyLock<
 /// heap view kind in-game (placed=32 of the first 65 slots).
 fn mirrored_placed(
     runtime: &Runtime,
+    unordered: bool,
     res_words: &[u32; 14],
     desc_words: &[u32; 16],
 ) -> Option<(vk::ImageView, Option<vk::ImageView>)> {
@@ -1933,6 +2054,7 @@ fn mirrored_placed(
     } else {
         res_format
     };
+    let view_dim = mirror_view_type(dimension, Some(desc_words), unordered)?;
     let key = (addr, view_format);
     {
         let held = PLACED_IMAGES.lock().unwrap_or_else(|e| e.into_inner());
@@ -1954,8 +2076,7 @@ fn mirrored_placed(
         samples,
         flags,
         view_format,
-        Some(desc_words[1]),
-        desc_words[3],
+        view_dim,
         desc_layout,
     );
     // Only successes are cached: a texture whose pages have not
@@ -1982,8 +2103,8 @@ fn mirrored_image(
     if let Some(out) = mirrored_image_registry(runtime, view) {
         return Some(out);
     }
-    if let crate::descriptor::View::Placed(_, res_words, desc_words) = view {
-        return mirrored_placed(runtime, res_words, desc_words);
+    if let crate::descriptor::View::Placed(unordered, res_words, desc_words) = view {
+        return mirrored_placed(runtime, *unordered, res_words, desc_words);
     }
     None
 }
@@ -2019,8 +2140,11 @@ fn mirrored_image_registry(
         .map(|d| d[0])
         .filter(|f| *f != 0)
         .unwrap_or(res_format);
-    let srv_dim = desc_words.map(|d| d[1]);
-    let base_mip = desc_words.map(|d| d[3]).unwrap_or(0);
+    let view_dim = mirror_view_type(
+        dimension,
+        desc_words.as_ref().map(|d| d.as_slice()),
+        matches!(shown, View::Unordered(..)),
+    )?;
     let key = (res, view_format);
     {
         let held = GUEST_IMAGES.lock().unwrap_or_else(|e| e.into_inner());
@@ -2042,8 +2166,7 @@ fn mirrored_image_registry(
         samples,
         flags,
         view_format,
-        srv_dim,
-        base_mip,
+        view_dim,
         desc_layout,
     );
     // Only successes are cached (see mirrored_placed): failures
@@ -2097,9 +2220,9 @@ fn fill_heap_images(
         match resolved {
             Some((view, (sampled, storage))) => {
                 consecutive_none = 0;
-                written += 1;
                 match view {
-                    crate::descriptor::View::Shader(..) => {
+                    crate::descriptor::View::Shader(..) | crate::descriptor::View::Placed(false, ..) => {
+                        written += 1;
                         sampled_slots.push(i);
                         super::descriptor::write_sampled_image(
                             runtime,
@@ -2109,11 +2232,10 @@ fn fill_heap_images(
                             vk::ImageLayout::GENERAL,
                         );
                     }
-                    crate::descriptor::View::Unordered(..) => {
-                        if storage.is_some() && i < storage_cap {
-                            storage_slots.push(i);
-                        }
+                    crate::descriptor::View::Unordered(..) | crate::descriptor::View::Placed(true, ..) => {
                         if let Some(storage) = storage.filter(|_| i < storage_cap) {
+                            written += 1;
+                            storage_slots.push(i);
                             super::descriptor::write_image(
                                 runtime,
                                 set,
@@ -2222,12 +2344,9 @@ pub fn execute(
     // other draw state and pushed at draw time with the drawing
     // pipeline's own layout (see `record_draw`).
     let mut push_scratch = [0u32; 64];
-    // (pipeline key, heap handle) pairs already heap-filled this execute.
-    let mut heap_done: Vec<(String, u64)> = Vec::new();
-    // Slots those fills wrote, per (pipeline key, heap handle): the
-    // list fill gates its slot indices on this (see HeapWritten).
-    let mut heap_written: std::collections::HashMap<(String, u64), HeapWritten> =
-        std::collections::HashMap::new();
+    // All draws binding the same guest heap pair share the same dense
+    // remap and descriptor set for this recording.
+    let mut heap_written = std::collections::HashMap::new();
     // Per-execute draw index for the segmented debug path
     // (DARNER_VULKAN_DRAW_READBACK): draws outside the window are
     // counted suppressed, never recorded.
@@ -2415,7 +2534,7 @@ pub fn execute(
                     solid_on,
                     cap_first_only,
                     &push_scratch,
-                    &mut heap_done,
+                    this_draw,
                     &mut heap_written,
                     &mut recorded_first,
                     &mut rep,
@@ -2464,7 +2583,7 @@ pub fn execute(
                     solid_on,
                     cap_first_only,
                     &push_scratch,
-                    &mut heap_done,
+                    this_draw,
                     &mut heap_written,
                     &mut recorded_first,
                     &mut rep,
@@ -2523,8 +2642,8 @@ fn record_draw(
     solid_on: bool,
     cap_first_only: bool,
     push_scratch: &[u32; 64],
-    heap_done: &mut Vec<(String, u64)>,
-    heap_written: &mut std::collections::HashMap<(String, u64), HeapWritten>,
+    this_draw: u32,
+    heap_written: &mut std::collections::HashMap<(Option<u64>, Option<u64>), HeapWritten>,
     recorded_first: &mut bool,
     rep: &mut ExecReport,
 ) {
@@ -2608,11 +2727,17 @@ fn record_draw(
         current_present_format(runtime),
     ) {
         Ok(made) => {
+            let heaps = (state.heaps.first().copied(), state.heaps.get(1).copied());
+            let index = heap_written.get(&heaps).map_or(heap_written.len(), |w| w.index);
+            let Some(sets) = snapshot_sets(runtime, cmd, this_draw, index, &made) else {
+                coverage::skipped("replay::bind::snapshot-allocation-failed");
+                rep.refused += 1;
+                return;
+            };
             let (
                 pipe,
                 layout,
                 range,
-                sets,
                 bind_mask,
                 synth,
                 roots,
@@ -2623,7 +2748,6 @@ fn record_draw(
                 made.pipeline,
                 made.layout,
                 made.push_range,
-                made.sets,
                 made.bind_mask,
                 made.synth,
                 made.roots,
@@ -2641,45 +2765,23 @@ fn record_draw(
             if bind_mask & 4 != 0 {
                 super::record::bind_descriptor_set(runtime, cmd, layout, 2, &sets[2..3]);
             }
-            // Heap buffer fills (B3 stage 3a), once per pipeline+heap
-            // per execute: guest CBV/SRV/UAV heap buffer records into
-            // set-2 HEAP_VIEWS slots.
-            if bind_mask & 4 != 0
-                && b3_buffers_on()
-                && let Some(h) = state.heaps.first().copied()
-                && !heap_done.contains(&(key.clone(), h))
-            {
-                let slots = fill_heap_buffers(runtime, sets[2], h);
-                heap_written
-                    .entry((key.clone(), h))
-                    .or_default()
-                    .buffers
-                    .extend(slots);
-                heap_done.push((key.clone(), h));
-            }
-            // Sampler heap fills (stage 3b): second shader-visible heap.
-            if bind_mask & 4 != 0
-                && let Some(h) = state.heaps.get(1).copied()
-                && !heap_done.contains(&(key.clone(), h))
-            {
-                fill_sampler_heap(runtime, sets[2], h);
-                heap_done.push((key.clone(), h));
-            }
-            // Texture heap fills (stage 3b): same first heap as the
-            // buffers, image slots 2 (sampled) and 3 (storage). The
-            // "#img" key keeps its once-per-heap gating separate from
-            // the buffer fill's.
-            if bind_mask & 4 != 0
-                && b3_images_on()
-                && let Some(h) = state.heaps.first().copied()
-                && !heap_done.contains(&(format!("{key}#img"), h))
-            {
-                let (sampled, storage) = fill_heap_images(runtime, sets[2], h);
-                let entry = heap_written.entry((key.clone(), h)).or_default();
-                entry.sampled.extend(sampled);
-                entry.storage.extend(storage);
-                heap_done.push((format!("{key}#img"), h));
-            }
+            let written_ref = heap_written.entry(heaps).or_insert_with(|| {
+                let mut slots = HeapWritten { index, ..Default::default() };
+                if let Some(h) = heaps.0 {
+                    if b3_buffers_on() {
+                        slots.buffers.extend(fill_heap_buffers(runtime, sets[2], h));
+                    }
+                    if b3_images_on() {
+                        let (sampled, storage) = fill_heap_images(runtime, sets[2], h);
+                        slots.sampled.extend(sampled);
+                        slots.storage.extend(storage);
+                    }
+                }
+                if let Some(h) = heaps.1 {
+                    fill_sampler_heap(runtime, sets[2], h);
+                }
+                slots
+            });
             // Set-1 shadow writes: direct roots (stage 1, engine-known
             // sizes via rootsize::bound, consumed per bind) + root
             // tables (stage 2 below, guest heap records parsed at draw).
@@ -2768,6 +2870,10 @@ fn record_draw(
             // accepts both; targeted ensures below land them).
             let mut list_bases: std::collections::HashMap<u8, u32> =
                 std::collections::HashMap::new();
+            // Sampler-table first-descriptor byte offsets (index * 16),
+            // recorded in the list loop for the push synth below.
+            let mut sampler_bases: std::collections::HashMap<u8, u64> =
+                std::collections::HashMap::new();
             // Only populated when the push/list dump instrument is on.
             let mut list_head: Vec<u32> = Vec::new();
             // (bound-missing, words-missing, view-missing, written,
@@ -2775,8 +2881,6 @@ fn record_draw(
             // step starves the list fill, and how many slot indices
             // were held back because no fill wrote that descriptor.
             let mut list_stats = (0u32, 0u32, 0u32, 0u32, 0u32);
-            let heap_obj = state.heaps.first().copied().unwrap_or(0);
-            let written_ref = heap_written.entry((key.clone(), heap_obj)).or_default();
             if b3_list_on() && roots.srvs.contains(&252) && !tables.is_empty() {
                 // Fixed-size zeroed list buffer: shader reads past the
                 // filled span land on zeros (null slot), never past the
@@ -2808,6 +2912,26 @@ fn record_draw(
                         .iter()
                         .find(|(c, s, _)| !*c && *s == *slot as u32)
                         .map(|(_, _, h)| *h);
+                    // Sampler tables never enter `list_bases` (no t252
+                    // list for them): record the first descriptor's byte
+                    // offset in the sampler heap for the push synth
+                    // (emitter contract: descriptor index * 16).
+                    if ranges
+                        .iter()
+                        .any(|tb| tb.kind == darner_shader::native::ResourceType::Sampler)
+                    {
+                        let sampler_base = state
+                            .heaps
+                            .get(1)
+                            .copied()
+                            .and_then(crate::descriptor::start_of)
+                            .unwrap_or(0);
+                        if let (Some(h), true) = (bound, sampler_base != 0)
+                            && h >= sampler_base
+                        {
+                            sampler_bases.insert(*slot, h - sampler_base);
+                        }
+                    }
                     for (idx, tb) in ranges.iter().enumerate() {
                         let count = range_count(ranges, idx);
                         declared_total += count;
@@ -2896,7 +3020,9 @@ fn record_draw(
                                         Sampled,
                                         Storage,
                                     }
-                                    let kind = if view.is_buffer() {
+                                    let kind = if matches!(&view, View::Placed(true, resource, _) if resource[0] != 1) {
+                                        Some(Kind::Storage)
+                                    } else if view.is_buffer() {
                                         Some(Kind::Buffer)
                                     } else {
                                         match &view {
@@ -2907,9 +3033,14 @@ fn record_draw(
                                             _ => None,
                                         }
                                     };
-                                    let cap = runtime.features.max_sampled_images.max(1);
+                                    let cap = if kind == Some(Kind::Storage) {
+                                        runtime.features.max_storage_images.max(1)
+                                    } else {
+                                        runtime.features.max_sampled_images.max(1)
+                                    };
                                     let direct_ok = kind.is_some_and(|k| {
                                         guest_slot < cap
+                                            && !written_ref.dense_hosts.contains(&guest_slot)
                                             && match k {
                                                 Kind::Buffer => {
                                                     written_ref.buffers.contains(&guest_slot)
@@ -2926,15 +3057,7 @@ fn record_draw(
                                         None => None,
                                         Some(_) if direct_ok => Some(guest_slot),
                                         Some(k) => {
-                                            let host = match written_ref.remap.get(&guest_slot) {
-                                                Some(h) => *h,
-                                                None => {
-                                                    let h = written_ref.next_host.max(1);
-                                                    written_ref.next_host = h + 1;
-                                                    written_ref.remap.insert(guest_slot, h);
-                                                    h
-                                                }
-                                            };
+                                            let host = written_ref.dense_slot(guest_slot, cap).unwrap_or(cap);
                                             if host >= cap {
                                                 None
                                             } else {
@@ -3072,7 +3195,7 @@ fn record_draw(
                     for d in &list {
                         bytes.extend_from_slice(&d.to_le_bytes());
                     }
-                    if let Some(buf) = list_buffer(runtime, &bytes) {
+                    if let Some(buf) = scratch_buffer(runtime, (cmd, this_draw, UploadKind::List), &bytes) {
                         super::descriptor::write_buffer(
                             runtime,
                             sets[1],
@@ -3111,8 +3234,16 @@ fn record_draw(
                             continue;
                         }
                         if e.root == darner_shader::native::RootType::Table {
-                            synth[e.index as usize] =
-                                list_bases.get(&e.slot).copied().map(|b| b * 8).unwrap_or(0);
+                            synth[e.index as usize] = match list_bases.get(&e.slot) {
+                                Some(b) => b * 8,
+                                // Sampler table: byte offset of its first
+                                // descriptor (index * 16) in the sampler
+                                // heap; absent -> 0 (previous behaviour).
+                                None => sampler_bases
+                                    .get(&e.slot)
+                                    .map(|o| *o as u32)
+                                    .unwrap_or(0),
+                            };
                         }
                     }
                     if let Some((lo, hi)) = dump_pushlist_range() {
@@ -3172,7 +3303,7 @@ fn record_draw(
                 return;
             }
             let rect_scratch = if state.topology == 17 && !indexed {
-                match expand_rects_guest(runtime, state) {
+                match expand_rects_guest(runtime, state, (cmd, this_draw, UploadKind::Rect)) {
                     Some(b) => Some(b),
                     None => {
                         coverage::skipped(BIND_RECT_UNRESOLVED);
@@ -3318,6 +3449,28 @@ pub fn is_loading(key: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dense_slots_skip_prefix_descriptors_and_keep_guest_identity() {
+        let mut w = HeapWritten::default();
+        w.buffers.insert(1);
+        w.sampled.insert(2);
+        w.storage.insert(3);
+        assert_eq!(w.dense_slot(999_999, 6), Some(4));
+        w.sampled.insert(4);
+        assert_eq!(w.dense_slot(999_999, 6), Some(4));
+        assert!(w.dense_hosts.contains(&4));
+        assert_eq!(w.dense_slot(4, 6), Some(5));
+        assert_eq!(w.dense_slot(888_888, 6), None);
+    }
+
+    #[test]
+    fn root_snapshots_are_distinct_across_draws_and_batches() {
+        let positions: std::collections::HashSet<_> =
+            (0..ROOT_BATCH * 3).map(root_position).collect();
+        assert_eq!(positions.len(), ROOT_BATCH as usize * 3);
+        assert_eq!(root_position(ROOT_BATCH), (1, 0));
+    }
 
     /// A frame shaped like the steady menu frame Claude described: one
     /// pipeline, targets bound, VB+IB set, then indexed draws with an

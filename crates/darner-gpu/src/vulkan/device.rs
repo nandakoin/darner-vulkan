@@ -133,6 +133,8 @@ pub(crate) struct Features {
     /// `anisotropyEnable` when this was reported (validation ERROR
     /// otherwise — surfaced by the d67d060 firsthand run).
     pub(crate) sampler_anisotropy: bool,
+    /// Native BC1–BC7 sampling for compressed guest images.
+    pub(crate) texture_compression_bc: bool,
     /// `VkPhysicalDeviceFeatures::shaderStorageImageWriteWithoutFormat`: a
     /// shader may write a storage image whose format it does not know.
     ///
@@ -535,6 +537,7 @@ impl Runtime {
             // core robustBufferAccess bit (firsthand run ERROR).
             .robust_buffer_access(robust_on(features.robust_buffer_access2))
             .sampler_anisotropy(features.sampler_anisotropy)
+            .texture_compression_bc(features.texture_compression_bc)
             .shader_storage_image_write_without_format(
                 features.storage_image_write_without_format,
             )
@@ -940,6 +943,7 @@ unsafe fn read_features(
             robust_image_access2: robustness2.robust_image_access2 == vk::TRUE,
             null_descriptor: robustness2.null_descriptor == vk::TRUE,
             sampler_anisotropy: core_features.sampler_anisotropy == vk::TRUE,
+            texture_compression_bc: core_features.texture_compression_bc == vk::TRUE,
             ray_query: has("VK_KHR_acceleration_structure") && has("VK_KHR_ray_query"),
             mesh_shader: has("VK_EXT_mesh_shader"),
             swapchain: has("VK_KHR_swapchain"),

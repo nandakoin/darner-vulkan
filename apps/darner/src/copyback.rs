@@ -145,6 +145,7 @@ fn buffer_of(resource: usize, case: Case) -> u64 {
     match buffers::texture_buffer(resource, case) {
         Ok(address) => address as u64,
         Err(why) => {
+            #[cfg(feature = "vulkan")]
             if darner_gpu::backend::bringup() {
                 return darner_gpu::vulkan::bringup_buffer(resource, case as u32);
             }
@@ -414,6 +415,7 @@ pub(crate) fn card_written(resource: usize) -> bool {
 /// getter just made for it.
 pub(crate) unsafe fn item_block(item: usize, resource: usize, layout: usize) -> u64 {
     if layout == 0 {
+        #[cfg(feature = "vulkan")]
         if darner_gpu::backend::bringup() {
             // Bring-up: the title made no layout for this description, so there is
             // no block to give it. The item's copy destination (+0x50) stays at the
@@ -449,6 +451,7 @@ pub(crate) unsafe fn item_block(item: usize, resource: usize, layout: usize) -> 
         let block = match buffers::item_block(resource, level, slice, pitch, want) {
             Ok(block) => block as u64,
             Err(why) => {
+                #[cfg(feature = "vulkan")]
                 if darner_gpu::backend::bringup() {
                     // Bring-up: the layer cannot make a block of the item's, but the
                     // title will read this address. Give it a zeroed block of the
@@ -473,6 +476,10 @@ pub(crate) unsafe fn item_block(item: usize, resource: usize, layout: usize) -> 
                     darner_gpu::vulkan::count_skipped("readback item: the layer made no block, zeroed");
                     darner_gpu::vulkan::bringup_buffer(resource, Case::Item as u32)
                 } else {
+                    stop("no block for a readback item of a texture the card writes", why)
+                }
+                #[cfg(not(feature = "vulkan"))]
+                {
                     stop("no block for a readback item of a texture the card writes", why)
                 }
             }

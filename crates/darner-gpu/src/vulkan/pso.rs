@@ -19,6 +19,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex};
 
 use ash::vk;
+use darner_shader::emit::StaticSampler;
 
 use super::descriptor;
 use super::device::Runtime;
@@ -169,7 +170,9 @@ pub(crate) struct Made {
     pub pipeline: vk::Pipeline,
     pub layout: vk::PipelineLayout,
     pub push_range: u32,
-    pub sets: [vk::DescriptorSet; 3],
+    pub sampler_set: vk::DescriptorSet,
+    pub root_layout: vk::DescriptorSetLayout,
+    pub heap_layout: vk::DescriptorSetLayout,
     pub bind_mask: u32,
     pub synth: Option<(u32, vk::Buffer)>,
     pub roots: RootBindings,
@@ -189,10 +192,10 @@ struct CachedPipe {
     /// Synthetic zero-fill binding (slot, dummy buffer) when the VS
     /// uses locations the recorded layout lacks.
     synth: Option<(u32, vk::Buffer)>,
-    /// This pipeline's allocated descriptor sets (pool-owned,
-    /// process-lifetime like the pipeline itself).
-    pool: descriptor::Pool,
-    sets: [vk::DescriptorSet; 3],
+    // Only set 0 is immutable across command buffers.
+    _sampler_pool: Option<descriptor::Pool>,
+    _samplers: Vec<vk::Sampler>,
+    sampler_set: vk::DescriptorSet,
     /// Sets the consumer binds per draw: bit0 = set 0 (only when the
     /// layout declares immutable samplers), bit2 = heap set 2.
     /// Set 1 joins when shadow writes land (binding rung B3).
@@ -354,7 +357,9 @@ fn make(
                 pipeline: cached.pipeline.pipeline(),
                 layout: cached.layout.pipeline_layout(),
                 push_range: range,
-                sets: cached.sets,
+                sampler_set: cached.sampler_set,
+                root_layout: cached.layout.set_layout(descriptor::SET_ROOTS),
+                heap_layout: cached.layout.set_layout(descriptor::SET_HEAPS),
                 bind_mask: cached.bind_mask,
                 synth: cached.synth,
                 roots: cached.roots.clone(),
@@ -530,20 +535,7 @@ fn make(
                         synth = Some((slot, buf));
                     }
                 }
-                // Format authority is the VS words themselves: validation
-                // compares attribute format against the Input variable
-                // pointee type in the module, and meta kinds disagreed
-                // with the words at Loc3/4 (measured: meta-driven
-                // R32_SFLOAT vs uint32). Scan wins; meta kind is the
-                // fallback for locations the scan cannot classify.
-                let scanned = vs_input_formats(&vs_words);
-                for attr in attributes.iter_mut() {
-                    if let Some(f) = scanned.get(&attr.location) {
-                        attr.format = *f;
-                    } else if let Some((width, kind)) = by_loc.get(&attr.location) {
-                        attr.format = synth_format(*kind, *width);
-                    }
-                }
+                refine_synthetic_formats(&mut attributes, d.elements.len(), &vs_words);
             }
             (bindings, attributes)
         }
@@ -615,7 +607,11 @@ fn make(
         }
     }
     let structures = vs_t.plan().structures || ps_t.plan().structures;
-    let samplers = (vs_t.host.samplers.len()).max(ps_t.host.samplers.len()) as u32;
+    let static_samplers = merge_samplers(
+        &vs_t.host.static_samplers,
+        if ps_solid_on() { &[] } else { &ps_t.host.static_samplers },
+    )?;
+    let samplers = static_samplers.len() as u32;
     // Fixed 256 B block whenever either stage declares user data
     // (emitter guarantee, draft §2); refused named on <256 B devices.
     let constants = if vs_t.host.user_data.is_empty() && ps_t.host.user_data.is_empty() {
@@ -715,37 +711,55 @@ fn make(
         unsafe { layout.destroy(runtime) };
         return Err(PsoRefusal::CreationRefused);
     };
-    // Descriptor sets for this pipeline (allocated after creation, so
-    // a refused creation leaks no pool): set 0 only when the layout
-    // declares immutable samplers, set 2 (heaps) always; set 1 binds
-    // when shadow writes land (B3).
-    let Some(pool) = descriptor::Pool::new(runtime, 1) else {
+    let (sampler_pool, sampler_set) = if samplers == 0 {
+        (None, vk::DescriptorSet::null())
+    } else if let Some((pool, sets)) = descriptor::Pool::batch(
+        runtime, layout.set_layout(descriptor::SET_SAMPLERS), 1,
+        &[(vk::DescriptorType::SAMPLER, samplers)],
+    ) {
+        (Some(pool), sets[0])
+    } else {
         // SAFETY: nothing submitted yet.
         unsafe {
             pipeline.destroy(runtime);
             layout.destroy(runtime);
         }
-        return Err(PsoRefusal::LayoutFailed(
-            "descriptor pool could not be made".into(),
-        ));
+        return Err(PsoRefusal::LayoutFailed("sampler allocation failed".into()));
     };
-    let Some(sets) = pool.allocate(runtime, &layout) else {
-        // SAFETY: nothing submitted yet.
-        unsafe {
-            pipeline.destroy(runtime);
-            layout.destroy(runtime);
+    let mut handles = Vec::with_capacity(samplers as usize);
+    for sampler in static_samplers {
+        let info = static_sampler_info(sampler, runtime.features.sampler_anisotropy);
+        // SAFETY: the info owns no borrowed pointers.
+        match unsafe { runtime.device().create_sampler(&info, None) } {
+            Ok(handle) => handles.push(handle),
+            Err(e) => {
+                // SAFETY: none of these objects have been submitted.
+                unsafe {
+                    for handle in handles {
+                        runtime.device().destroy_sampler(handle, None);
+                    }
+                    if let Some(mut pool) = sampler_pool {
+                        pool.destroy(runtime);
+                    }
+                    pipeline.destroy(runtime);
+                    layout.destroy(runtime);
+                }
+                return Err(PsoRefusal::LayoutFailed(format!("static sampler creation failed ({e})")));
+            }
         }
-        return Err(PsoRefusal::LayoutFailed(
-            "descriptor sets could not be allocated".into(),
-        ));
-    };
+    }
+    if !handles.is_empty() {
+        descriptor::write_static_samplers(runtime, sampler_set, &handles);
+    }
     let bind_mask = (if samplers > 0 { 1 } else { 0 }) | 0b100;
     let range = push_range_of(&layout);
     let out = Made {
         pipeline: pipeline.pipeline(),
         layout: layout.pipeline_layout(),
         push_range: range,
-        sets,
+        sampler_set,
+        root_layout: layout.set_layout(descriptor::SET_ROOTS),
+        heap_layout: layout.set_layout(descriptor::SET_HEAPS),
         bind_mask,
         synth,
         roots: roots.clone(),
@@ -758,8 +772,9 @@ fn make(
         pipeline,
         layout,
         synth,
-        pool,
-        sets,
+        _sampler_pool: sampler_pool,
+        _samplers: handles,
+        sampler_set,
         bind_mask,
         roots,
         tables,
@@ -767,6 +782,50 @@ fn make(
         structures,
     });
     Ok(out)
+}
+
+/// Both stages index the same set 0 array. A conflicting register needs
+/// shader-side remapping before that pair can be represented faithfully.
+fn merge_samplers<'a>(
+    vs: &'a [StaticSampler],
+    ps: &'a [StaticSampler],
+) -> Result<&'a [StaticSampler], PsoRefusal> {
+    if let Some(n) = vs.iter().zip(ps).position(|(v, p)| v != p) {
+        return Err(PsoRefusal::LayoutFailed(format!("conflicting static samplers at s{n}")));
+    }
+    Ok(if vs.len() > ps.len() { vs } else { ps })
+}
+
+fn static_sampler_info(s: &StaticSampler, anisotropy: bool) -> vk::SamplerCreateInfo<'static> {
+    // emit::StaticSampler has already decoded SQ_IMG_SAMP and marked
+    // comparison operations, which cannot be inferred from the raw words.
+    let address = |mode| match mode {
+        1 => vk::SamplerAddressMode::REPEAT,
+        2 => vk::SamplerAddressMode::MIRRORED_REPEAT,
+        4 => vk::SamplerAddressMode::CLAMP_TO_BORDER,
+        // Mirror-clamp requires an optional feature not enabled by device.rs.
+        _ => vk::SamplerAddressMode::CLAMP_TO_EDGE,
+    };
+    let filter = |bit: u32| if s.filter & bit != 0 { vk::Filter::LINEAR } else { vk::Filter::NEAREST };
+    vk::SamplerCreateInfo::default()
+        .address_mode_u(address(s.address[0]))
+        .address_mode_v(address(s.address[1]))
+        .address_mode_w(address(s.address[2]))
+        .mag_filter(filter(4))
+        .min_filter(filter(16))
+        .mipmap_mode(if s.filter & 1 != 0 { vk::SamplerMipmapMode::LINEAR } else { vk::SamplerMipmapMode::NEAREST })
+        .mip_lod_bias(s.mip_lod_bias)
+        .min_lod(s.min_lod)
+        .max_lod(s.max_lod.max(s.min_lod))
+        .anisotropy_enable(anisotropy && s.filter & 0x55 == 0x55 && s.max_anisotropy > 1)
+        .max_anisotropy(s.max_anisotropy.clamp(1, 16) as f32)
+        .compare_enable(s.filter & 0x180 == 0x80)
+        .compare_op(compare_op(s.comparison).unwrap_or(vk::CompareOp::ALWAYS))
+        .border_color(match s.border {
+            1 => vk::BorderColor::FLOAT_OPAQUE_BLACK,
+            2 => vk::BorderColor::FLOAT_OPAQUE_WHITE,
+            _ => vk::BorderColor::FLOAT_TRANSPARENT_BLACK,
+        })
 }
 
 fn ps_solid_on() -> bool {
@@ -920,6 +979,25 @@ fn zero_vertex_buffer(runtime: &Runtime) -> Option<vk::Buffer> {
     Some(buffer)
 }
 
+/// Only the appended dummy attributes can be inferred from shader types.
+/// A scalar Input at Component 1 still reads Y from a multichannel vertex,
+/// and e.g. normalized RGBA8 is delivered to the shader as four floats.
+fn refine_synthetic_formats(
+    attributes: &mut [pipeline::Attribute],
+    recorded_count: usize,
+    words: &[u32],
+) {
+    if attributes.len() <= recorded_count {
+        return;
+    }
+    let scanned = vs_input_formats(words);
+    for attr in &mut attributes[recorded_count..] {
+        if let Some(f) = scanned.get(&attr.location) {
+            attr.format = *f;
+        }
+    }
+}
+
 /// Location -> VkFormat read straight off the VS words: Input
 /// variables' pointee scalar type + width (the exact comparison the
 /// validation layer performs). Only 16/32-bit scalar families map;
@@ -938,6 +1016,7 @@ fn vs_input_formats(words: &[u32]) -> std::collections::HashMap<u32, vk::Format>
     }
     let mut types: std::collections::HashMap<u32, Ty> = std::collections::HashMap::new();
     let mut loc_of: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+    let mut component_of = HashMap::new();
     let mut inputs: Vec<(u32, u32)> = Vec::new(); // (variable id, pointee type id)
     let mut i = 5usize;
     while i < words.len() {
@@ -964,6 +1043,9 @@ fn vs_input_formats(words: &[u32]) -> std::collections::HashMap<u32, vk::Format>
             71 if ops.len() >= 3 && ops[1] == 30 => {
                 loc_of.insert(ops[0], ops[2]);
             }
+            71 if ops.len() >= 3 && ops[1] == 31 => {
+                component_of.insert(ops[0], ops[2]);
+            }
             59 if ops.len() >= 3 && ops[2] == 1 => {
                 if let Some(Ty::Pointer(pointee)) = types.get(&ops[0]).copied() {
                     inputs.push((ops[1], pointee));
@@ -974,6 +1056,7 @@ fn vs_input_formats(words: &[u32]) -> std::collections::HashMap<u32, vk::Format>
         i += wc;
     }
     let mut out = std::collections::HashMap::new();
+    let mut widths = HashMap::new();
     for (id, pointee) in inputs {
         let Some(&loc) = loc_of.get(&id) else { continue };
         // (is_float, bits, count); integer signedness split below.
@@ -987,6 +1070,9 @@ fn vs_input_formats(words: &[u32]) -> std::collections::HashMap<u32, vk::Format>
             },
             _ => continue,
         };
+        // A single location can be split over several scalar inputs.
+        let width = component_of.get(&id).copied().unwrap_or(0) + count;
+        let count = *widths.entry(loc).and_modify(|n: &mut u32| *n = (*n).max(width)).or_insert(width);
         let fmt = match (class, bits, count) {
             (0, 32, 1) => vk::Format::R32_SFLOAT,
             (0, 32, 2) => vk::Format::R32G32_SFLOAT,
@@ -1051,6 +1137,12 @@ fn stage_words(
     stage: &'static str,
     _hash: &str,
 ) -> Result<Vec<u32>, PsoRefusal> {
+    if let Some(dir) = std::env::var_os("DARNER_VULKAN_DUMP_SPIRV") {
+        let file = std::path::PathBuf::from(dir).join(format!("{_hash}.{stage}.spv"));
+        if let Err(e) = std::fs::write(&file, &t.host.spirv) {
+            tracing::warn!(?file, %e, "vulkan: could not write translated shader");
+        }
+    }
     crate::vulkan::shader::words(&t.host).map_err(|r| PsoRefusal::ShaderRefused {
         stage,
         reason: r.reason(),
@@ -1126,6 +1218,47 @@ fn unbacked_capability(runtime: &Runtime, words: &[u32]) -> Option<&'static str>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recorded_vertex_formats_survive_scalar_spirv_inputs() {
+        // All three locations are seen as scalars by the shader. Location
+        // 2's dummy inputs deliberately appear in descending component order.
+        let mut words = vec![0x0723_0203, 0x0001_0000, 0, 12, 0];
+        words.extend([(3 << 16) | 22, 1, 32, (4 << 16) | 32, 2, 1, 1]);
+        for (id, loc, component) in [(3, 0, 0), (4, 1, 0), (5, 2, 2), (6, 2, 0)] {
+            words.extend([(4 << 16) | 71, id, 30, loc, (4 << 16) | 71, id, 31, component]);
+            words.extend([(4 << 16) | 59, 2, id, 1]);
+        }
+        let mut attrs = [
+            vk::Format::R32G32B32_SFLOAT,
+            vk::Format::R8G8B8A8_UNORM,
+            vk::Format::R32_UINT,
+        ].into_iter().enumerate().map(|(i, format)| pipeline::Attribute {
+            location: i as u32, binding: 0, format, offset: 0,
+        }).collect::<Vec<_>>();
+        refine_synthetic_formats(&mut attrs, 2, &words);
+        assert!(attrs[0].format == vk::Format::R32G32B32_SFLOAT);
+        assert!(attrs[1].format == vk::Format::R8G8B8A8_UNORM);
+        assert!(attrs[2].format == vk::Format::R32G32B32_SFLOAT);
+    }
+
+    #[test]
+    fn static_sampler_slots_keep_stage_indices_and_comparison_state() {
+        let point = StaticSampler::from_words([0; 4]);
+        let mut linear = StaticSampler::from_words([2 | (3 << 12), 0, 0x0850_0000, 0]);
+        linear.filter |= 0x80;
+        let ps = [point, linear];
+        let slots = merge_samplers(&ps[..1], &ps).unwrap();
+        assert_eq!(slots, &ps);
+        assert!(merge_samplers(&[linear], &ps).is_err());
+        let info = static_sampler_info(&slots[1], false);
+        assert!(info.address_mode_u == vk::SamplerAddressMode::CLAMP_TO_EDGE);
+        assert!(info.mag_filter == vk::Filter::LINEAR);
+        assert!(info.min_filter == vk::Filter::LINEAR);
+        assert!(info.mipmap_mode == vk::SamplerMipmapMode::LINEAR);
+        assert_eq!(info.compare_enable, vk::TRUE);
+        assert!(info.compare_op == vk::CompareOp::LESS_OR_EQUAL);
+    }
 
     /// The word scan must read OpTypeInt=21 / OpTypeFloat=22 (spirv.hpp;
     /// writer.rs TYPE_INT/TYPE_FLOAT). Swapped once in DS1's scan —

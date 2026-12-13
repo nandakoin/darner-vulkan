@@ -2850,7 +2850,7 @@ pub(crate) extern "system" fn create_at_address(
 fn at_handle(handle: u64, desc: ResourceDesc, layout: u32, clear: *const c_void, iid: *const Iid, out: *mut This) -> HRESULT {
     // SAFETY: 56 bytes in the description's layout.
     let words = unsafe { std::ptr::from_ref(&desc).cast::<[u32; 14]>().read_unaligned() };
-    let (texture, rest) = match crate::mips::object_asked(handle, &words, layout) {
+    let texture = match crate::mips::object_asked(handle, &words, layout) {
         crate::mips::AtHandle::Mip => {
             if !out.is_null() {
                 // SAFETY: the title's out pointer.
@@ -2858,8 +2858,30 @@ fn at_handle(handle: u64, desc: ResourceDesc, layout: u32, clear: *const c_void,
             }
             return S_OK;
         }
-        crate::mips::AtHandle::Refused => return E_OUTOFMEMORY,
-        crate::mips::AtHandle::Loaded(texture, rest) => (texture, rest),
+        crate::mips::AtHandle::Refused(reason) => {
+            // Said for the first few of each reason; the rest are counted.
+            static REFUSED_SAID: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+            let reason_idx = match reason {
+                crate::mips::AtHandleRefusal::Description => 0,
+                crate::mips::AtHandleRefusal::MissingShownTexture => 1,
+                crate::mips::AtHandleRefusal::HostTextureUnavailable => 2,
+            };
+            if REFUSED_SAID[reason_idx].fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3 {
+                tracing::error!(
+                    handle = format_args!("{handle:#x}"),
+                    ?reason,
+                    layout,
+                    desc = ?desc,
+                    "resource at loaded mip handle refused"
+                );
+            }
+            return E_OUTOFMEMORY;
+        }
+        crate::mips::AtHandle::Loaded(texture, rest) => Some((texture, rest)),
+        // Vulkan: no D3D12 host texture exists to wrap; the object stands
+        // on its handle and replay resolves it through the Vulkan
+        // registry. `made` stays None, as `new_resource` leaves it.
+        crate::mips::AtHandle::NoHostTexture(_rest) => None,
     };
     const COMMON: u32 = 0;
     const DEFAULT: HeapProperties = HeapProperties {
@@ -2870,8 +2892,15 @@ fn at_handle(handle: u64, desc: ResourceDesc, layout: u32, clear: *const c_void,
         visible_nodes: 1,
     };
     let mut resource = new_resource(desc, DEFAULT, 0, Backing::Handle(handle), COMMON, clear, &[]);
-    let host = std::sync::Arc::new(HostTexture::at_handle(texture, rest));
-    *resource.host.made.get_mut().unwrap_or_else(|e| e.into_inner()) = Some((host, None));
+    if let Some((texture, rest)) = texture {
+        let host = std::sync::Arc::new(HostTexture::at_handle(texture, rest));
+        *resource.host.made.get_mut().unwrap_or_else(|e| e.into_inner()) = Some((host, None));
+    } else {
+        // No host texture by design under Vulkan (`NoHostTexture`): record
+        // the same refused state a failed make records (`hosted` above),
+        // so `host_waits` does not report this object waiting forever.
+        resource.host.refused.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     resource.host.host_written.store(true, std::sync::atomic::Ordering::Relaxed);
     // (Refused, the object is dropped here, and names the handle no more.)
     object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)

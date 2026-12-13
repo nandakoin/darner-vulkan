@@ -54,7 +54,57 @@ use super::record::Clear;
 /// with a window handle that only exists once the title has a window: the first
 /// present may come before the window is enumerable, and the next must retry.
 /// A `OnceLock` would latch the first failure forever.
-static DRIVER: Mutex<Option<Driver>> = Mutex::new(None);
+static DRIVER: Mutex<Option<WindowDriver>> = Mutex::new(None);
+
+struct WindowDriver {
+    driver: Driver,
+    has_frame: bool,
+}
+
+fn hold_previous_frame(
+    has_frame: bool,
+    stream: &[super::guest_cmds::Record],
+    diagnostic_clear: bool,
+) -> bool {
+    has_frame && stream.is_empty() && !diagnostic_clear
+}
+
+/// A visible helper window can precede the title in the Z order. Use the
+/// largest drawable client area, measuring the very HWND the surface will use.
+fn drawable_window() -> Option<(windows::Win32::Foundation::HWND, u32, u32)> {
+    use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetClientRect, GetPropW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    };
+    type Candidate = Option<(HWND, u32, u32)>;
+    extern "system" fn visit(hwnd: HWND, param: LPARAM) -> windows::core::BOOL {
+        let mut pid = 0;
+        let mut rect = RECT::default();
+        // SAFETY: EnumWindows is synchronous. The parameter points to the
+        // caller's live Candidate for the duration of this enumeration.
+        unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == std::process::id() && IsWindowVisible(hwnd).as_bool()
+                // The HLE tags guest windows in lifecycle::CreateWindowExW.
+                && !GetPropW(hwnd, windows::core::w!("darner.wndproc")).is_invalid()
+                && !IsIconic(hwnd).as_bool() && GetClientRect(hwnd, &mut rect).is_ok()
+            {
+                let best = &mut *(param.0 as *mut Candidate);
+                let w = (rect.right - rect.left).max(0) as u32;
+                let h = (rect.bottom - rect.top).max(0) as u32;
+                let area = u64::from(w) * u64::from(h);
+                if area > best.map_or(0, |(_, x, y)| u64::from(x) * u64::from(y)) {
+                    *best = Some((hwnd, w, h));
+                }
+            }
+        }
+        true.into()
+    }
+    let mut best: Candidate = None;
+    // SAFETY: visit receives only the address of this local during the call.
+    let _ = unsafe { EnumWindows(Some(visit), LPARAM(&raw mut best as isize)) };
+    best
+}
 
 /// How many frames have been shown through this path. Also the phase the clear
 /// colour advances on, so the two cannot disagree.
@@ -140,24 +190,22 @@ pub(crate) fn show() -> Option<bool> {
     let runtime = Runtime::get()?;
     let mut held = DRIVER.lock().unwrap_or_else(|e| e.into_inner());
     if held.is_none() {
-        let Some(hwnd) = crate::host::title_window() else {
-            // The title has no window yet; the next present will try again.
-            // Not an error: at boot the window appears a frame or two in.
-            return None;
+        let Some((hwnd, width, height)) = drawable_window() else {
+            // Do not accumulate stale commands while waiting for a window.
+            let _ = super::guest_cmds::take_frame_stream();
+            return Some(false);
         };
-        let (width, height) = crate::host::title_client_size().unwrap_or((1280, 720));
         // SAFETY: `hwnd` is the title's live window on this thread, and the
         // driver is dropped before the window is (the process outlives both).
         let driver = unsafe { Driver::new(runtime, hwnd.0 as isize, width, height, true) }?;
         tracing::info!(
             width,
             height,
-            "vulkan: M0 present bridge up on the title's window; the frame is a clear, \
-             not the title's picture (the draws are counted no-ops)"
+            "vulkan: replay surface ready on the title window"
         );
-        *held = Some(driver);
+        *held = Some(WindowDriver { driver, has_frame: false });
     }
-    let Some(driver) = held.as_mut() else {
+    let Some(WindowDriver { driver, has_frame }) = held.as_mut() else {
         return None;
     };
     // The format the executor's pipelines must be made for: this driver's
@@ -182,6 +230,12 @@ pub(crate) fn show() -> Option<bool> {
     // that recorded but was never submitted this frame).
     let stream = super::guest_cmds::take_frame_stream();
     let fc = super::guest_cmds::frame_counts();
+    // The guest sometimes presents again without submitting work. Acquiring
+    // another image here would replace the last picture with a stale clear.
+    // Keep the queue's Present hook running, and preserve explicit clears.
+    if hold_previous_frame(*has_frame, &stream, super::replay::magenta_clear_on()) {
+        return Some(false);
+    }
     // Replay scaffold: walk the drained stream once (state + blocked-reason
     // counts into coverage) and optionally dump it. This decides nothing
     // about the picture yet — the clear below is what shows — but it is
@@ -259,6 +313,16 @@ pub(crate) fn show() -> Option<bool> {
             rep
         })
     };
+    // A new or rebuilt swapchain needs a successful present of its own.
+    *has_frame = shown == Some(true);
+    // The drawn path returns false on an out-of-date swapchain. Without
+    // a rebuild it would keep skipping every subsequent frame as well.
+    if shown == Some(false)
+        && let Some((_, width, height)) = drawable_window()
+    {
+        driver.resize(width, height);
+        driver.rebuild(runtime);
+    }
     if let Some(rep) = &captured {
         tracing::info!(
             frame = n,
@@ -388,7 +452,7 @@ pub(crate) fn shutdown() {
         return;
     };
     let mut held = DRIVER.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(driver) = held.take() {
+    if let Some(WindowDriver { driver, .. }) = held.take() {
         driver.destroy(runtime);
     }
 }
@@ -457,6 +521,22 @@ pub(crate) fn bringup_buffer(resource: usize, case: u32) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_empty_present_only_holds_a_successfully_shown_frame() {
+        assert!(!hold_previous_frame(false, &[], false));
+        assert!(hold_previous_frame(true, &[], false));
+    }
+
+    #[test]
+    fn explicit_and_diagnostic_clears_still_present() {
+        let clear = super::super::guest_cmds::Record::ClearRtv {
+            handle: 1,
+            colour: [0.0; 4],
+        };
+        assert!(!hold_previous_frame(true, &[clear], false));
+        assert!(!hold_previous_frame(true, &[], true));
+    }
 
     /// The colour advances with the frame, so a live window cannot be mistaken
     /// for a still one: two frames apart the colour must differ.
